@@ -1,59 +1,51 @@
 # RustRec
 
-Linux (Wayland ve X11 uyumlu) için tamamen yerel (offline), hesapsız ve telemetrisiz oyun klibi (instant replay) masaüstü uygulaması.
+Linux (Wayland/X11) ve Windows x64 için tamamen yerel (offline), hesapsız ve telemetrisiz anlık oyun klibi (instant replay) ve klip düzenleyici.
 
-Arka planda `gpu-screen-recorder` replay buffer modunu yönetir, PipeWire üzerinden oyun/masaüstü sesi ve mikrofonu **ayrı ses kanallarında** kaydeder, aktif oyun/program adına göre klasörler ve GTK4 + Libadwaita + gömülü `libmpv` arayüzüyle önizleme, kırpma ve Discord (< 10 MB) dışa aktarma sağlar.
+---
+
+## Neden RustRec?
+
+Piyasadaki oyun klibi araçlarının çoğu (Medal, SteelSeries Moments, ShadowPlay vb.) kullanıcıyı hesap açmaya veya buluta yüklemeye zorluyor, telemetri topluyor, ağır Electron/overlay katmanlarıyla arka planda gereksiz kaynak tüketiyor ya da Linux (özellikle Wayland ve Hyprland) tarafında eksik kalıyor.
+
+**RustRec'in motivasyonu basit:** oyun oynarken arka planda sessizce son birkaç dakikayı tutmak, tek bir kısayolla kaydetmek, klipleri oyun adına göre otomatik klasörlemek ve Discord `< 10 MB` sınırına saniyeler içinde sığdırmak — hem de hiçbir sunucuya bağlanmadan, hesap istemeden ve Windows'ta DLL hatasıyla uğraştırmadan.
 
 ---
 
 ## Özellikler
 
-- **Replay Buffer Daemon:** 60/120/300 sn (veya `2..=86400` sn) tampon, 30/60/120 FPS, dinamik GPU codec keşfi (H.264 / HEVC / AV1), RAM veya disk tamponu.
-- **Çoklu Ses Kanalı:** PipeWire üzerinden oyun/masaüstü sesi ve mikrofon ayrı `-a` kanallarında.
-- **Global Kısayollar & Sistem Tepsisi:**
-  - `ksni` (StatusNotifierItem) tepsi ikonu (kayıt aktif/pasif durumu, Klip Kaydet, Başlat/Durdur, Arayüzü Aç, Çıkış).
-  - Wayland (`xdg-desktop-portal` GlobalShortcuts) ve X11 (`x11rb` `GrabKey`).
-  - Masaüstü ortamı kısayol yöneticilerine doğrudan bağlanabilen CLI (`rustrec save`).
-- **Oyun / Program Algılama & Klasörleme:**
-  - Hyprland (`hyprctl`), Sway (`swaymsg`) ve X11 (`x11rb`) aktif pencere algılama.
-  - `/proc/<pid>/environ` ve yerel Steam `libraryfolders.vdf` / `appmanifest_<id>.acf` üzerinden tamamen çevrimdışı oyun adı çözümleme.
-  - Klipler doğrudan `~/Videos/<ProgramAdı>/<ProgramAdı>-GG-AA-YY.mp4` yoluna kaydedilir (aynı gün çakışmalarında `_2`, `_3` eklenir).
-  - Metadata ve küçük resimler klip klasörlerini temiz tutmak için `~/.cache/rustrec/` içinde tutulur.
-- **Gömülü Oynatıcı & Düzenleyici:**
-  - `libmpv` + `gtk4::GLArea` ile donanım destekli önizleme, çoklu ses kanalı miks/tekil seçimi ve A-B döngü.
-  - Başlangıç/bitiş kırpma zaman çizelgesi: hızlı kayıpsız (`-c copy`) veya hassas yeniden kodlama (ayrı ses / stereo miks).
-  - **Discord (< 10 MB):** Süreye göre dinamik bitrate hesaplama (`9.5 MB` hedef), uzun kliplerde otomatik 720p/480p 30fps ölçekleme, 2-pass H.264 + tek stereo AAC ve `+faststart`.
-
-## Gizlilik Garantisi
-
-- Hiçbir harici sunucuya bağlantı, hesap sistemi, güncelleme kontrolü veya telemetri yoktur.
-- `Cargo.lock` içinde hiçbir HTTP, TLS veya analitik crate'i bulunmaz.
-- Tüm ayarlar yalnızca `~/.config/rustrec/config.toml` içinde tutulur.
+- **Anlık Kayıt Tamponu (Instant Replay):**
+  - **Linux:** `gpu-screen-recorder` replay buffer + PipeWire üzerinden oyun/masaüstü sesi ve mikrofon **ayrı ses kanallarında**.
+  - **Windows:** FFmpeg DXGI (`ddagrab` / `gdigrab` yedeği, NVENC/AMF/QSV/x264) + WASAPI loopback/mikrofon 2 saniyelik MPEG-TS halka tamponu.
+- **Otomatik Oyun Algılama ve Klasörleme:**
+  - Aktif pencereyi ve çevrimdışı Steam kütüphanesini (`libraryfolders.vdf` / `appmanifest_*.acf`) okuyarak klipleri doğrudan `Videos/<ProgramAdı>/<ProgramAdı>-GG-AA-YY-SS-DD-SN.mp4` yoluna kaydeder (Linux'ta saat ayırıcısı `:`, Windows'ta dosya sistemi uyumlu ayırıcı).
+  - Küçük resimler ve metadata klip klasörünü kirletmemek için önbellek dizininde tutulur.
+- **Kütüphane ve Düzenleyici:**
+  - 4 sütunlu tarih gruplu galeri, oyun adına göre arama/filtreleme, üzerine gelince (hover) önizleme şeridi ve toplu seçim.
+  - Başlangıç/bitiş kırpma: hızlı kayıpsız (`-c copy`) veya hassas yeniden kodlama; oyun ve mikrofon ses düzeylerini ayrı ayrı ayarlama.
+- **Tek Seferlik Discord (< 10 MB) Dışa Aktarım:**
+  - Klibin süresine göre dinamik 2-pass sıkıştırma (gerekirse otomatik ölçekleme).
+  - Kütüphanede yeni bir klip gibi yer kaplamayan geçici dosya üretir; sürükle-bırak veya panodan yapıştırma (`Ctrl+V`) ile doğrudan paylaşılır.
+- **Global Kısayollar, Tepsi ve Bildirimler:**
+  - Varsayılan kısayollar: `Alt+F10` (klip kaydet), `Alt+F9` (kaydı başlat/durdur).
+  - Sistem tepsisi ikonu, özel bildirim sesi seçimi ve ayarlanabilir kayıt profili.
+- **Gizlilik ve Sıfır Sürpriz:**
+  - `Cargo.lock` içinde hiçbir HTTP, TLS veya telemetri crate'i yoktur.
+  - Ayarlar yalnızca yerel `config.toml` dosyasında saklanır (`~/.config/rustrec/config.toml` veya `%APPDATA%\rustrec\config.toml`).
+  - Windows sürümü `+crt-static` ve saf Rust `eframe`/`egui` (`glow`) ile derlenir; `VCRUNTIME140.dll`, `MSVCP140.dll` veya başka bir harici DLL gerektirmez.
 
 ---
 
-## Sistem Gereksinimleri
+## Kurulum
 
-- `gpu-screen-recorder` (replay buffer & `--ipc` destekli, önerilen ≥ 6.x)
-- `ffmpeg` ve `ffprobe` (≥ 8.1 önerilir; çökme korumalı hybrid fragmented `.mp4`)
-- PipeWire
-- GTK4 (`gtk4`), Libadwaita (`libadwaita-1`), `libmpv` (`mpv`), `EGL`, `GL` geliştirme kütüphaneleri
+### Linux (GTK4 + Libadwaita + `libmpv`)
 
-## Derleme ve Kurulum
+Gerekli araçlar: `gpu-screen-recorder`, `ffmpeg`, `ffprobe`, PipeWire, `gtk4`, `libadwaita-1`, `mpv`.
 
 ```bash
-cd rustrec
-cargo build --release --workspace --offline
+cargo build --release --workspace --exclude rustrec-gui-win
 ./assets/install.sh
-```
-
-`install.sh` root/sudo gerektirmez; ikilileri `~/.local/bin/`, başlatıcıyı `~/.local/share/applications/`, ikonu `~/.local/share/icons/hicolor/scalable/apps/` ve servis şablonunu `~/.config/systemd/user/` altına kurar.
-
-Arka plan servisini oturumla başlatmak için:
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now rustrec.service
+rustrec-gui
 ```
 
 Kaldırmak için (ayarlar ve klipler korunur):
@@ -62,71 +54,52 @@ Kaldırmak için (ayarlar ve klipler korunur):
 ./assets/uninstall.sh
 ```
 
----
+### Windows x64 (Taşınabilir / Sıfır DLL)
 
-## Kullanım
+Taşınabilir klasörde `rustrec-gui.exe`, `rustrec.exe`, statik `ffmpeg.exe` ve `ffprobe.exe` aynı dizinde bulunur. Kurulum gerekmez; doğrudan `rustrec-gui.exe` dosyasını çalıştırın.
 
-### Arayüz
+Linux üzerinden `cargo-xwin` ile çapraz derlemek için:
 
 ```bash
-rustrec-gui
+rustup target add x86_64-pc-windows-msvc
+cargo xwin build --release --target x86_64-pc-windows-msvc -p rustrec-cli -p rustrec-gui-win
 ```
 
-Daemon kapalıyken arayüzdeki **Başlat** butonuna bastığınızda `rustrec daemon` otomatik başlatılır.
+---
 
-### CLI Komutları
+## CLI ve Kısayollar
 
 | Komut | Açıklama |
 | :--- | :--- |
-| `rustrec daemon [--autostart]` | Arka plan servisini başlatır |
+| `rustrec daemon` | Arka plan servisini başlatır |
 | `rustrec start` / `stop` / `toggle` | Replay buffer kaydını kontrol eder |
-| `rustrec save [--seconds N]` | Son `N` saniyeyi (veya tüm tamponu) klip olarak kaydeder |
+| `rustrec save [--seconds N]` | Son `N` saniyeyi (veya tüm tamponu) kaydeder |
 | `rustrec status [--json]` | Daemon ve kayıt durumunu gösterir |
 | `rustrec list` | Klipleri programlara göre özetler |
-| `rustrec reload` | `~/.config/rustrec/config.toml` ayarlarını yeniler |
+| `rustrec reload` | `config.toml` dosyasını yeniden yükler |
 | `rustrec shutdown` | Arka plan servisini temiz kapatır |
 | `rustrec config-path` | Yapılandırma dosyasının yolunu yazdırır |
 
-### Kısayol Bağlama Örnekleri
-
-**Hyprland (`~/.config/hypr/hyprland.conf`):**
-
-```ini
-bind = ALT, F10, exec, rustrec save
-bind = ALT, F9, exec, rustrec toggle
-```
-
-**Sway (`~/.config/sway/config`):**
-
-```text
-bindsym Mod1+F10 exec rustrec save
-bindsym Mod1+F9 exec rustrec toggle
-```
-
-**KDE / X11:** Masaüstü özel kısayol ayarlarından komut olarak `rustrec save` ekleyin (X11'de daemon `GrabKey` ile doğrudan da dinler).
+Hyprland / Sway gibi masaüstü yöneticilerinde kısayolu doğrudan `rustrec save` ve `rustrec toggle` komutlarına da bağlayabilirsiniz.
 
 ---
 
-## Yapılandırma (`~/.config/rustrec/config.toml`)
-
-- `[general]`: `clips_dir` (varsayılan `~/Videos`), `thumbnail_cache_dir`, `temp_dir`, `notifications_enabled`, `autostart_replay`
-- `[recorder]`: `replay_seconds`, `fps`, `resolution`, `codec`, `container`, `quality`, `replay_storage` (`ram` / `disk`), `capture_target`, `record_cursor`, `restart_replay_on_save`
-- `[audio]`: `desktop` ve `microphone` kanalları, `audio_codec`, `audio_bitrate_kbps`
-- `[hotkeys]`: `save_clip` (`Alt+F10`), `toggle_replay` (`Alt+F9`)
-- `[naming]`: `date_separator` (`"-"` veya `"."`; Linux'ta `/` dosya adında kullanılamaz)
-- `[export]`: `discord_target_mb` (`9.5`), `discord_audio_kbps` (`96`)
-
----
-
-## Modüler Mimari
+## Mimari
 
 ```text
 crates/
-├── core/          # config.toml, ortak veri tipleri, adlandırma ve NDJSON IPC şeması
-├── recorder/      # gpu-screen-recorder süreç yönetimi, keşif, GSR IPC & SIGUSR1
-├── game-detect/   # Hyprland / Sway / X11 pencere algılama & çevrimdışı Steam çözümü
-├── media/         # ffprobe, thumbnail, kütüphane tarama, kırpma & 2-pass Discord export
-├── daemon/        # Unix socket IPC sunucusu, ksni tepsi, bildirim & global kısayollar
+├── core/          # config.toml, veri tipleri, adlandırma ve IPC şeması
+├── recorder/      # Linux gpu-screen-recorder / Windows DXGI + WASAPI kayıt motoru
+├── game-detect/   # Hyprland / Sway / X11 / Win32 pencere ve çevrimdışı Steam algılama
+├── media/         # ffprobe, thumbnail, waveform, kütüphane, kırpma ve Discord export
+├── daemon/        # IPC sunucusu, sistem tepsisi, bildirim ve global kısayollar
 ├── cli/           # rustrec CLI istemcisi
-└── gui/           # GTK4 + Libadwaita arayüz, gömülü libmpv oynatıcı & kırpma çizelgesi
+├── gui/           # Linux GTK4 + Libadwaita + libmpv arayüzü
+└── gui-win/       # Windows saf Rust eframe/egui (glow) arayüzü
 ```
+
+---
+
+## Lisans
+
+`MIT OR Apache-2.0`
