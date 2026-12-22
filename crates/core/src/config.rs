@@ -1,0 +1,453 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+use crate::error::CoreError;
+use crate::types::{
+    AudioTrackConfig, CaptureTarget, ContainerFormat, HudPosition, QualityPreset, ReplayStorage,
+    Resolution, VideoCodec,
+};
+use crate::APP_NAME;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub clips_dir: PathBuf,
+    pub thumbnail_cache_dir: PathBuf,
+    pub temp_dir: PathBuf,
+    pub notifications_enabled: bool,
+    pub notification_sound_path: Option<PathBuf>,
+    pub autostart_replay: bool,
+    pub hud_overlay_enabled: bool,
+    pub hud_position: HudPosition,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        let clips_dir = dirs::video_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
+            .unwrap_or_else(|| PathBuf::from("Videos"));
+        let cache_root = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(APP_NAME);
+
+        Self {
+            clips_dir,
+            thumbnail_cache_dir: cache_root.join("thumbnails"),
+            temp_dir: cache_root.join("tmp"),
+            notifications_enabled: true,
+            notification_sound_path: None,
+            autostart_replay: false,
+            hud_overlay_enabled: true,
+            hud_position: HudPosition::TopRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecorderConfig {
+    pub replay_seconds: u32,
+    pub fps: u32,
+    pub resolution: Resolution,
+    pub codec: VideoCodec,
+    pub container: ContainerFormat,
+    pub quality: QualityPreset,
+    pub replay_storage: ReplayStorage,
+    pub capture_target: CaptureTarget,
+    pub record_cursor: bool,
+    pub restart_replay_on_save: bool,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            replay_seconds: 120,
+            fps: 60,
+            resolution: Resolution::default(),
+            codec: VideoCodec::Auto,
+            container: ContainerFormat::Mp4,
+            quality: QualityPreset::VeryHigh,
+            replay_storage: ReplayStorage::Ram,
+            capture_target: CaptureTarget::Screen,
+            record_cursor: true,
+            restart_replay_on_save: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub desktop: AudioTrackConfig,
+    pub microphone: AudioTrackConfig,
+    pub audio_codec: String,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            desktop: AudioTrackConfig {
+                enabled: true,
+                source: "default_output".to_string(),
+                label: "Oyun / Masaüstü".to_string(),
+            },
+            microphone: AudioTrackConfig {
+                enabled: true,
+                source: "default_input".to_string(),
+                label: "Mikrofon".to_string(),
+            },
+            audio_codec: "opus".to_string(),
+            audio_bitrate_kbps: 128,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub save_clip: String,
+    pub toggle_replay: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            save_clip: "Alt+F10".to_string(),
+            toggle_replay: "Alt+F9".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NamingConfig {
+    pub date_separator: String,
+}
+
+impl Default for NamingConfig {
+    fn default() -> Self {
+        Self {
+            date_separator: "-".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportConfig {
+    pub discord_target_mb: f64,
+    pub discord_audio_kbps: u32,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self {
+            discord_target_mb: 9.5,
+            discord_audio_kbps: 96,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub general: GeneralConfig,
+    pub recorder: RecorderConfig,
+    pub audio: AudioConfig,
+    pub hotkeys: HotkeyConfig,
+    pub naming: NamingConfig,
+    pub export: ExportConfig,
+}
+
+impl AppConfig {
+    pub fn default_path() -> Result<PathBuf, CoreError> {
+        dirs::config_dir()
+            .map(|dir| dir.join(APP_NAME).join("config.toml"))
+            .ok_or(CoreError::ConfigDirUnavailable)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !(2..=86400).contains(&self.recorder.replay_seconds) {
+            return Err(CoreError::InvalidConfig(format!(
+                "replay_seconds 2..=86400 aralığında olmalı (verilen: {})",
+                self.recorder.replay_seconds
+            )));
+        }
+
+        if !(1..=240).contains(&self.recorder.fps) {
+            return Err(CoreError::InvalidConfig(format!(
+                "fps 1..=240 aralığında olmalı (verilen: {})",
+                self.recorder.fps
+            )));
+        }
+
+        if self.general.clips_dir.as_os_str().is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "general.clips_dir boş olamaz".to_string(),
+            ));
+        }
+
+        let sep = &self.naming.date_separator;
+        if sep.is_empty() || sep.contains(['/', '\\', '\0']) {
+            return Err(CoreError::InvalidConfig(
+                "naming.date_separator boş olamaz ve '/', '\\' veya null karakteri içeremez"
+                    .to_string(),
+            ));
+        }
+
+        if !(1.0..=10.0).contains(&self.export.discord_target_mb) {
+            return Err(CoreError::InvalidConfig(format!(
+                "export.discord_target_mb 1.0..=10.0 aralığında olmalı (verilen: {})",
+                self.export.discord_target_mb
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub fn normalize(&mut self) {
+        if self
+            .general
+            .notification_sound_path
+            .as_ref()
+            .is_some_and(|p| {
+                p.as_os_str().is_empty() || p.to_str().is_some_and(|s| s.trim().is_empty())
+            })
+        {
+            self.general.notification_sound_path = None;
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, CoreError> {
+        let content = fs::read_to_string(path)?;
+        let mut config: Self = toml::from_str(&content)?;
+        config.normalize();
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
+        let mut normalized = self.clone();
+        normalized.normalize();
+        normalized.validate()?;
+        let serialized = toml::to_string_pretty(&normalized)?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(err));
+        }
+
+        Ok(())
+    }
+
+    pub fn load_or_create(path: &Path) -> Result<Self, CoreError> {
+        if path.exists() {
+            Self::load_from(path)
+        } else {
+            let config = Self::default();
+            config.save_to(path)?;
+            Ok(config)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = AppConfig::default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.recorder.replay_seconds, 120);
+        assert_eq!(cfg.recorder.fps, 60);
+        assert_eq!(cfg.naming.date_separator, "-");
+        assert!(cfg.audio.desktop.enabled);
+        assert!(cfg.audio.microphone.enabled);
+    }
+
+    #[test]
+    fn load_or_create_persists_and_reloads_cleanly() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("nested").join("config.toml");
+
+        let created = AppConfig::load_or_create(&path).unwrap();
+        assert!(path.exists());
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(created, reloaded);
+    }
+
+    #[test]
+    fn partial_toml_fills_missing_fields_with_defaults() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+[recorder]
+replay_seconds = 300
+fps = 30
+codec = "hevc"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        let defaults = AppConfig::default();
+        assert_eq!(cfg.recorder.replay_seconds, 300);
+        assert_eq!(cfg.recorder.fps, 30);
+        assert_eq!(cfg.recorder.codec, VideoCodec::Hevc);
+        assert_eq!(cfg.recorder.container, defaults.recorder.container);
+        assert_eq!(cfg.general.clips_dir, defaults.general.clips_dir);
+        assert!(cfg.general.hud_overlay_enabled);
+        assert_eq!(cfg.general.hud_position, HudPosition::TopRight);
+        assert_eq!(cfg.naming.date_separator, "-");
+    }
+
+    #[test]
+    fn old_clip_metadata_json_defaults_new_fields() {
+        let legacy = r#"{
+            "id": "legacy1",
+            "file_path": "/Videos/CS2/CS2-21-12-26-22:10.mp4",
+            "thumbnail_path": null,
+            "game": {
+                "name": "CS2",
+                "folder_name": "CS2",
+                "steam_app_id": null,
+                "window_class": null,
+                "window_title": null,
+                "pid": null
+            },
+            "created_at": "2026-12-21T19:10:00Z",
+            "duration_secs": 15.0,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60.0,
+            "file_size_bytes": 1024,
+            "video_codec": "h264",
+            "audio_streams": []
+        }"#;
+        let parsed: crate::ClipMetadata = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.favorite);
+        assert!(parsed.description.is_empty());
+        assert!(parsed.tags.is_empty());
+    }
+
+    #[test]
+    fn save_to_leaves_no_tmp_file_behind() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        let cfg = AppConfig::default();
+        cfg.save_to(&path).unwrap();
+
+        let entries: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml"]);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_values() {
+        let mut cfg = AppConfig::default();
+        cfg.recorder.replay_seconds = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.recorder.fps = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.naming.date_separator = "/".to_string();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.naming.date_separator = "\\".to_string();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.naming.date_separator = String::new();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.export.discord_target_mb = 15.0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_toml_without_notification_sound_path_defaults_to_none() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy.toml");
+        fs::write(
+            &path,
+            r#"
+[general]
+notifications_enabled = true
+autostart_replay = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.general.notification_sound_path, None);
+    }
+
+    #[test]
+    fn notification_sound_path_round_trips_and_empty_normalizes_to_none() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        let missing_sound = temp.path().join("nonexistent-chime.wav");
+        cfg.general.notification_sound_path = Some(missing_sound.clone());
+        cfg.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.general.notification_sound_path, Some(missing_sound));
+
+        let mut empty_cfg = AppConfig::default();
+        empty_cfg.general.notification_sound_path = Some(PathBuf::from(""));
+        empty_cfg.save_to(&path).unwrap();
+
+        let reloaded_empty = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded_empty.general.notification_sound_path, None);
+
+        let mut ws_cfg = AppConfig::default();
+        ws_cfg.general.notification_sound_path = Some(PathBuf::from("   "));
+        ws_cfg.save_to(&path).unwrap();
+
+        let reloaded_ws = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded_ws.general.notification_sound_path, None);
+    }
+}

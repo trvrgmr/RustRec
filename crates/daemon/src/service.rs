@@ -1,0 +1,519 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use rustrec_core::{AppConfig, ClipMetadata, RecorderState};
+use rustrec_recorder::{LaunchOptions, ReplayRecorder};
+use tokio::sync::watch;
+
+use crate::error::DaemonError;
+use crate::notify;
+
+type TrayNotifier = Box<dyn Fn() + Send + Sync>;
+pub type NotificationSink = Arc<dyn Fn(&str, &str, Option<&str>, Option<&Path>) + Send + Sync>;
+
+pub struct DaemonService {
+    config_path: PathBuf,
+    config: Mutex<AppConfig>,
+    config_tx: watch::Sender<AppConfig>,
+    recorder: Mutex<ReplayRecorder>,
+    gsr_ipc_socket: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+    tray_notifier: Mutex<Option<TrayNotifier>>,
+    send_notifications: bool,
+    notification_sink: NotificationSink,
+}
+
+impl DaemonService {
+    pub fn new(config_path: PathBuf, config: AppConfig, gsr_ipc_socket: PathBuf) -> Self {
+        Self::with_recorder(
+            config_path,
+            config,
+            gsr_ipc_socket,
+            ReplayRecorder::default(),
+            true,
+        )
+    }
+
+    pub fn with_recorder(
+        config_path: PathBuf,
+        config: AppConfig,
+        gsr_ipc_socket: PathBuf,
+        recorder: ReplayRecorder,
+        send_notifications: bool,
+    ) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        let (config_tx, _) = watch::channel(config.clone());
+        Self {
+            config_path,
+            config: Mutex::new(config),
+            config_tx,
+            recorder: Mutex::new(recorder),
+            gsr_ipc_socket,
+            shutdown_tx,
+            tray_notifier: Mutex::new(None),
+            send_notifications,
+            notification_sink: Arc::new(notify::send_clip_saved_notification),
+        }
+    }
+
+    pub fn with_notification_sink(mut self, sink: NotificationSink) -> Self {
+        self.notification_sink = sink;
+        self
+    }
+
+    fn notify_clip_saved(&self, cfg: &AppConfig, clip: &ClipMetadata) {
+        if self.send_notifications && cfg.general.notifications_enabled {
+            let file_name = clip
+                .file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("klip");
+            (self.notification_sink)(
+                "Klip Kaydedildi",
+                &format!("{} — {file_name}", clip.game.name),
+                clip.thumbnail_path.as_deref().and_then(|p| p.to_str()),
+                cfg.general.notification_sound_path.as_deref(),
+            );
+        }
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn subscribe_config(&self) -> watch::Receiver<AppConfig> {
+        self.config_tx.subscribe()
+    }
+
+    pub fn set_tray_notifier(&self, cb: TrayNotifier) {
+        if let Ok(mut guard) = self.tray_notifier.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn notify_tray(&self) {
+        if let Ok(guard) = self.tray_notifier.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.config
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn status(&self) -> (RecorderState, u32, PathBuf) {
+        let state = self
+            .recorder
+            .lock()
+            .map(|mut r| r.state())
+            .unwrap_or(RecorderState::Stopped);
+        let cfg = self.config_snapshot();
+        (state, cfg.recorder.replay_seconds, cfg.general.clips_dir)
+    }
+
+    fn build_launch_options(&self, cfg: &AppConfig) -> LaunchOptions {
+        let portal_token_path = cfg
+            .general
+            .thumbnail_cache_dir
+            .parent()
+            .map(|p| p.join("portal.token"));
+
+        LaunchOptions {
+            output_dir: cfg.general.temp_dir.clone(),
+            ipc_socket: Some(self.gsr_ipc_socket.clone()),
+            post_save_script: None,
+            portal_token_path,
+        }
+    }
+
+    pub fn start_replay(&self) -> Result<u32, DaemonError> {
+        let cfg = self.config_snapshot();
+        let opts = self.build_launch_options(&cfg);
+
+        let pid = self
+            .recorder
+            .lock()
+            .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?
+            .start(&cfg, opts)?;
+
+        self.notify_tray();
+        Ok(pid)
+    }
+
+    pub fn stop_replay(&self) -> Result<(), DaemonError> {
+        self.recorder
+            .lock()
+            .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?
+            .stop(Duration::from_secs(5))?;
+        self.notify_tray();
+        Ok(())
+    }
+
+    pub fn toggle_replay(&self) -> Result<RecorderState, DaemonError> {
+        let cfg = self.config_snapshot();
+        let opts = self.build_launch_options(&cfg);
+
+        let state = {
+            let mut rec = self
+                .recorder
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?;
+            if rec.pid().is_some() {
+                rec.stop(Duration::from_secs(5))?;
+            } else {
+                rec.start(&cfg, opts)?;
+            }
+            rec.state()
+        };
+
+        self.notify_tray();
+        Ok(state)
+    }
+
+    pub fn save_clip(&self, seconds: Option<u32>) -> Result<ClipMetadata, DaemonError> {
+        // Kısayol basıldığında hemen aktif pencereyi ve zaman damgasını yakala.
+        let game = rustrec_game_detect::detect_current_game();
+        let timestamp = Local::now();
+        let cfg = self.config_snapshot();
+        let before = SystemTime::now();
+
+        let saved_opt = self
+            .recorder
+            .lock()
+            .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?
+            .save_replay(seconds, Duration::from_secs(20))?;
+
+        let raw_path = match saved_opt {
+            Some(path) => path,
+            None => wait_for_newest_video(&cfg.general.temp_dir, before, Duration::from_secs(5))
+                .ok_or_else(|| {
+                    DaemonError::IpcProtocol(
+                        "SIGUSR1 sonrası kaydedilen video dosyası bulunamadı".to_string(),
+                    )
+                })?,
+        };
+
+        let clip = rustrec_media::ingest_raw_clip(&raw_path, game, &cfg, timestamp)?;
+        self.notify_tray();
+        self.notify_clip_saved(&cfg, &clip);
+
+        Ok(clip)
+    }
+
+    pub fn handle_post_save_hook(
+        &self,
+        raw_path: PathBuf,
+        _save_type: String,
+    ) -> Result<ClipMetadata, DaemonError> {
+        let game = rustrec_game_detect::detect_current_game();
+        let timestamp = Local::now();
+        let cfg = self.config_snapshot();
+
+        let clip = rustrec_media::ingest_raw_clip(&raw_path, game, &cfg, timestamp)?;
+        self.notify_tray();
+        self.notify_clip_saved(&cfg, &clip);
+
+        Ok(clip)
+    }
+
+    pub fn reload_config(&self) -> Result<(), DaemonError> {
+        let updated = AppConfig::load_or_create(&self.config_path)?;
+        if let Ok(mut guard) = self.config.lock() {
+            *guard = updated.clone();
+        }
+        let _ = self.config_tx.send(updated);
+        self.notify_tray();
+        Ok(())
+    }
+
+    pub fn open_gui(&self) {
+        let sibling_gui = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("rustrec-gui")))
+            .filter(|p| p.exists());
+
+        let cmd = sibling_gui.unwrap_or_else(|| PathBuf::from("rustrec-gui"));
+        match Command::new(&cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                // Zombi süreç bırakmamak için alt süreci arka planda topla.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => {
+                tracing::warn!(bin = %cmd.display(), error = %err, "Arayüz başlatılamadı");
+            }
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        if let Err(err) = self.stop_replay() {
+            tracing::warn!(error = %err, "Kapanışta kayıt durdurulurken hata oluştu");
+        }
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn wait_for_newest_video(dir: &Path, after: SystemTime, timeout: Duration) -> Option<PathBuf> {
+    let min_mtime = after
+        .checked_sub(Duration::from_millis(50))
+        .unwrap_or(UNIX_EPOCH);
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut newest: Option<(SystemTime, PathBuf)> = None;
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                // Gizli / geçici `.tmp` dosyalarını yarı yazılmış halde yakalama.
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                {
+                    continue;
+                }
+                let is_video = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
+                });
+                if !is_video {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if meta.is_file()
+                            && modified >= min_mtime
+                            && meta.len() > 0
+                            && newest.as_ref().is_none_or(|(t, _)| modified > *t)
+                        {
+                            newest = Some((modified, path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, path)) = newest {
+                return Some(path);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct RecordedNotification {
+        summary: String,
+        body: String,
+        icon: Option<String>,
+        sound_path: Option<PathBuf>,
+    }
+
+    fn capturing_sink() -> (NotificationSink, Arc<Mutex<Vec<RecordedNotification>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let sink: NotificationSink = Arc::new(move |summary, body, icon, sound_path| {
+            captured_clone.lock().unwrap().push(RecordedNotification {
+                summary: summary.to_string(),
+                body: body.to_string(),
+                icon: icon.map(str::to_string),
+                sound_path: sound_path.map(Path::to_path_buf),
+            });
+        });
+        (sink, captured)
+    }
+
+    fn write_mock_gsr(dir: &TempDir, fixture_mp4: Option<&Path>, out_dir: &Path) -> PathBuf {
+        let path = dir.path().join("mock_gsr.sh");
+        let usr1_action = if let Some(src) = fixture_mp4 {
+            let target = out_dir.join("replay_saved.mp4");
+            let tmp = out_dir.join(".replay_saved.tmp.mp4");
+            format!(
+                "trap 'mkdir -p \"{}\" && cp \"{}\" \"{}\" && mv \"{}\" \"{}\"' USR1",
+                out_dir.display(),
+                src.display(),
+                tmp.display(),
+                tmp.display(),
+                target.display(),
+            )
+        } else {
+            "trap '' USR1".to_string()
+        };
+
+        fs::write(
+            &path,
+            format!(
+                "#!/usr/bin/env bash\n{usr1_action}\ntrap 'exit 0' INT TERM\nwhile true; do sleep 0.05; done\n"
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn create_test_mp4(path: &Path) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x180:d=1:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(path)
+            .status()
+            .expect("ffmpeg çalıştırılabilmeli");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn start_and_stop_replay_never_trigger_notifications() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.general.clips_dir = temp.path().join("Videos");
+        cfg.general.thumbnail_cache_dir = temp.path().join("cache").join("thumbnails");
+        cfg.general.temp_dir = temp.path().join("tmp");
+        cfg.general.notifications_enabled = true;
+        cfg.save_to(&cfg_path).unwrap();
+
+        let mock_bin = write_mock_gsr(&temp, None, &cfg.general.temp_dir);
+        let (sink, captured) = capturing_sink();
+
+        let service = DaemonService::with_recorder(
+            cfg_path,
+            cfg,
+            temp.path().join("gsr.sock"),
+            ReplayRecorder::new(mock_bin),
+            true,
+        )
+        .with_notification_sink(sink);
+
+        service.start_replay().unwrap();
+        service.stop_replay().unwrap();
+        service.toggle_replay().unwrap();
+        service.toggle_replay().unwrap();
+        service.reload_config().unwrap();
+        service.request_shutdown();
+
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "start_replay, stop_replay, toggle_replay, reload_config ve shutdown masaüstü bildirimi tetiklememeli"
+        );
+    }
+
+    #[test]
+    fn save_clip_and_post_save_hook_notify_only_when_enabled() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("config.toml");
+        let sound_file = temp.path().join("ding.wav");
+        fs::write(&sound_file, b"RIFF0000WAVE").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.general.clips_dir = temp.path().join("Videos");
+        cfg.general.thumbnail_cache_dir = temp.path().join("cache").join("thumbnails");
+        cfg.general.temp_dir = temp.path().join("tmp");
+        cfg.general.notifications_enabled = true;
+        cfg.general.notification_sound_path = Some(sound_file.clone());
+        cfg.save_to(&cfg_path).unwrap();
+
+        let fixture = temp.path().join("fixture.mp4");
+        create_test_mp4(&fixture);
+        let mock_bin = write_mock_gsr(&temp, Some(&fixture), &cfg.general.temp_dir);
+        let (sink, captured) = capturing_sink();
+
+        let service = DaemonService::with_recorder(
+            cfg_path.clone(),
+            cfg.clone(),
+            temp.path().join("gsr.sock"),
+            ReplayRecorder::new(mock_bin),
+            true,
+        )
+        .with_notification_sink(sink);
+
+        service.start_replay().unwrap();
+        assert!(captured.lock().unwrap().is_empty());
+
+        let saved_clip = service.save_clip(None).unwrap();
+        assert!(saved_clip.file_path.exists());
+        {
+            let events = captured.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].summary, "Klip Kaydedildi");
+            assert_eq!(events[0].sound_path.as_deref(), Some(sound_file.as_path()));
+        }
+
+        let hook_raw = temp.path().join("hook_raw.mp4");
+        create_test_mp4(&hook_raw);
+        let hook_clip = service
+            .handle_post_save_hook(hook_raw, "replay".to_string())
+            .unwrap();
+        assert!(hook_clip.file_path.exists());
+        {
+            let events = captured.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].summary, "Klip Kaydedildi");
+            assert_eq!(events[1].sound_path.as_deref(), Some(sound_file.as_path()));
+        }
+
+        // Bildirimler kapatıldığında klip/hook bildirimi tetiklenmemeli
+        cfg.general.notifications_enabled = false;
+        cfg.save_to(&cfg_path).unwrap();
+        service.reload_config().unwrap();
+
+        let disabled_raw = temp.path().join("disabled_raw.mp4");
+        create_test_mp4(&disabled_raw);
+        service
+            .handle_post_save_hook(disabled_raw, "replay".to_string())
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        service.stop_replay().unwrap();
+    }
+
+    #[test]
+    fn wait_for_newest_video_skips_hidden_temp_files() {
+        let temp = TempDir::new().unwrap();
+        let before = SystemTime::now();
+        let hidden = temp.path().join(".inprogress.tmp.mp4");
+        fs::write(&hidden, b"partial").unwrap();
+
+        assert!(wait_for_newest_video(temp.path(), before, Duration::from_millis(150)).is_none());
+
+        let ready = temp.path().join("replay.mp4");
+        fs::write(&ready, b"complete").unwrap();
+        assert_eq!(
+            wait_for_newest_video(temp.path(), before, Duration::from_millis(250)),
+            Some(ready)
+        );
+    }
+}

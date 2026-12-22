@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RustRec
+Comment=Yerel ve telemetrisiz oyun klibi (instant replay) yöneticisi
+Exec=rustrec-gui
+Icon=rustrec
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupWMClass=org.local.RustRec
+Keywords=clip;replay;shadowplay;recorder;game;

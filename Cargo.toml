@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/recorder",
+    "crates/game-detect",
+    "crates/media",
+    "crates/daemon",
+    "crates/cli",
+    "crates/gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+futures-util = "0.3"
+zbus = "5"
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+clap = { version = "4", features = ["derive"] }
+gtk4 = { version = "0.9", features = ["v4_12"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+libc = "0.2"
+x11rb = "0.14"
+sha2 = "0.10"
+hex = "0.4"
+walkdir = "2"
+tempfile = "3"
+rustrec-core = { path = "crates/core" }
+rustrec-recorder = { path = "crates/recorder" }
+rustrec-game-detect = { path = "crates/game-detect" }
+rustrec-media = { path = "crates/media" }
+rustrec-daemon = { path = "crates/daemon" }

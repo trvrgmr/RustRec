@@ -1,0 +1,19 @@
+[package]
+name = "rustrec-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustrec"
+path = "src/main.rs"
+
+[dependencies]
+rustrec-core.workspace = true
+rustrec-media.workspace = true
+rustrec-daemon.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true

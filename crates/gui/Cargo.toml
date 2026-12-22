@@ -1,0 +1,24 @@
+[package]
+name = "rustrec-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustrec-gui"
+path = "src/main.rs"
+
+[dependencies]
+rustrec-core.workspace = true
+rustrec-recorder.workspace = true
+rustrec-media.workspace = true
+rustrec-daemon.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+chrono.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

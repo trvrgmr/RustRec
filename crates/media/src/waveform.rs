@@ -1,0 +1,428 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustrec_core::AppConfig;
+
+use crate::error::MediaError;
+use crate::progress::ffmpeg_path_arg;
+
+const FFMPEG_BIN: &str = "ffmpeg";
+pub const DEFAULT_WAVEFORM_BUCKETS: usize = 160;
+pub const DEFAULT_FILMSTRIP_FRAMES: usize = 10;
+pub const DEFAULT_HOVER_FRAMES: usize = DEFAULT_FILMSTRIP_FRAMES;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Ses dalga formu JSON önbellek dizinini döndürür (`~/.cache/rustrec/waveforms`).
+pub fn waveform_cache_dir(config: &AppConfig) -> PathBuf {
+    config
+        .general
+        .thumbnail_cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&config.general.thumbnail_cache_dir)
+        .join("waveforms")
+}
+
+/// Video kare şeridi (filmstrip) önbellek dizinini döndürür (`~/.cache/rustrec/filmstrips`).
+pub fn filmstrip_cache_dir(config: &AppConfig) -> PathBuf {
+    config
+        .general
+        .thumbnail_cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&config.general.thumbnail_cache_dir)
+        .join("filmstrips")
+}
+
+/// S16LE mono PCM bayt dizisinden `buckets` adet normalize edilmiş (`0.0..=1.0`)
+/// ses tepe (peak) değeri üretir.
+pub fn compute_peaks_from_pcm_s16le(bytes: &[u8], buckets: usize) -> Vec<f32> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    let sample_count = bytes.len() / 2;
+    if sample_count == 0 {
+        return vec![0.0; buckets];
+    }
+
+    let mut peaks = vec![0.0f32; buckets];
+    let mut global_max = 0.0f32;
+
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let sample = i16::from_le_bytes(*chunk);
+        let abs = (f32::from(sample).abs() / 32768.0).clamp(0.0, 1.0);
+        let bucket = (idx * buckets) / sample_count;
+        if let Some(slot) = peaks.get_mut(bucket.min(buckets - 1)) {
+            if abs > *slot {
+                *slot = abs;
+            }
+            if abs > global_max {
+                global_max = abs;
+            }
+        }
+    }
+
+    if global_max > 0.02 {
+        for p in &mut peaks {
+            *p = (*p / global_max).clamp(0.0, 1.0);
+        }
+    }
+
+    peaks
+}
+
+/// Video dosyasından ses dalga formu tepe değerlerini çıkarır ve JSON olarak önbellekler.
+/// Videoda ses yoksa veya çıkarılamazsa sıfır vektörü döndürür.
+pub fn extract_waveform_peaks(
+    video_path: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    buckets: usize,
+) -> Result<Vec<f32>, MediaError> {
+    if buckets == 0 {
+        return Ok(Vec::new());
+    }
+
+    let cache_path = cache_dir.join(format!("{clip_id}.json"));
+
+    if let Ok(content) = fs::read_to_string(&cache_path) {
+        if let Ok(cached) = serde_json::from_str::<Vec<f32>>(&content) {
+            if cached.len() == buckets && cached.iter().all(|v| v.is_finite()) {
+                return Ok(cached);
+            }
+        }
+    }
+
+    if !video_path.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("video dosyası bulunamadı: {}", video_path.display()),
+        )));
+    }
+
+    fs::create_dir_all(cache_dir)?;
+
+    let output = Command::new(FFMPEG_BIN)
+        .args(["-v", "error", "-threads", "1", "-i"])
+        .arg(ffmpeg_path_arg(video_path))
+        .args(["-vn", "-ac", "1", "-ar", "2000", "-f", "s16le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::BinaryNotFound(FFMPEG_BIN.to_string())
+            } else {
+                MediaError::Io(e)
+            }
+        })?;
+
+    let peaks = if output.status.success() && !output.stdout.is_empty() {
+        compute_peaks_from_pcm_s16le(&output.stdout, buckets)
+    } else {
+        vec![0.0; buckets]
+    };
+
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(".{clip_id}.json.tmp.{}.{seq}", std::process::id()));
+    if let Ok(json) = serde_json::to_string(&peaks) {
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &cache_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+
+    Ok(peaks)
+}
+
+fn list_cached_frames(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut frames: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"))
+        })
+        .collect();
+    frames.sort();
+    frames
+}
+
+fn run_filmstrip_ffmpeg(
+    video_path: &Path,
+    pattern: &Path,
+    vf: &str,
+    count: usize,
+    nokey_only: bool,
+) -> Result<Vec<PathBuf>, MediaError> {
+    let mut cmd = Command::new(FFMPEG_BIN);
+    cmd.args(["-y", "-v", "error", "-threads", "1"]);
+    if nokey_only {
+        cmd.args(["-skip_frame", "nokey"]);
+    }
+    let output = cmd
+        .arg("-i")
+        .arg(ffmpeg_path_arg(video_path))
+        .args([
+            "-vf",
+            vf,
+            "-frames:v",
+            &count.to_string(),
+            "-q:v",
+            "6",
+        ])
+        .arg(ffmpeg_path_arg(pattern))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::BinaryNotFound(FFMPEG_BIN.to_string())
+            } else {
+                MediaError::Io(e)
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(MediaError::CommandFailed {
+            command: format!("{FFMPEG_BIN} filmstrip {}", video_path.display()),
+            code: output.status.code(),
+            stderr: if stderr.is_empty() {
+                "filmstrip kareleri üretilemedi".to_string()
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let parent = pattern.parent().unwrap_or_else(|| Path::new("."));
+    Ok(list_cached_frames(parent))
+}
+
+/// Video dosyasından tek hızlı `ffmpeg` geçişiyle 160×90 kare şeridi (filmstrip) üretir
+/// ve `<cache_dir>/<clip_id>/f_01.jpg..` altında önbellekler.
+pub fn extract_filmstrip_frames(
+    video_path: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    duration_secs: f64,
+    frame_count: usize,
+) -> Result<Vec<PathBuf>, MediaError> {
+    let count = frame_count.clamp(1, 32);
+    let target_dir = cache_dir.join(clip_id);
+
+    let existing = list_cached_frames(&target_dir);
+    if existing.len() >= count {
+        return Ok(existing.into_iter().take(count).collect());
+    }
+    if !existing.is_empty() && duration_secs <= 1.0 {
+        return Ok(existing);
+    }
+
+    if !video_path.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("video dosyası bulunamadı: {}", video_path.display()),
+        )));
+    }
+
+    fs::create_dir_all(cache_dir)?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = cache_dir.join(format!(".{clip_id}.tmp.{}.{seq}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir)?;
+
+    let safe_dur = if duration_secs.is_finite() && duration_secs > 0.2 {
+        duration_secs
+    } else {
+        1.0
+    };
+    let fps = (count as f64 / safe_dur).clamp(0.05, 30.0);
+    let vf = format!(
+        "fps={fps:.4},scale=160:90:force_original_aspect_ratio=increase,crop=160:90"
+    );
+    let pattern = tmp_dir.join("f_%02d.jpg");
+
+    let min_nokey_frames = (count / 2).max(1);
+    let produced = if safe_dur >= 6.0 {
+        match run_filmstrip_ffmpeg(video_path, &pattern, &vf, count, true) {
+            Ok(frames) if frames.len() >= min_nokey_frames => frames,
+            Err(MediaError::BinaryNotFound(bin)) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(MediaError::BinaryNotFound(bin));
+            }
+            _ => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                if let Err(err) = fs::create_dir_all(&tmp_dir) {
+                    return Err(MediaError::Io(err));
+                }
+                match run_filmstrip_ffmpeg(video_path, &pattern, &vf, count, false) {
+                    Ok(frames) => frames,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    } else {
+        match run_filmstrip_ffmpeg(video_path, &pattern, &vf, count, false) {
+            Ok(frames) => frames,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(err);
+            }
+        }
+    };
+
+    if produced.is_empty() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(Vec::new());
+    }
+
+    if fs::rename(&tmp_dir, &target_dir).is_err() {
+        // Başka bir iş parçacığı hedef klasörü eşzamanlı oluşturduysa veya eski kare sayısı yetersizse ele al.
+        let concurrent = list_cached_frames(&target_dir);
+        if concurrent.len() >= count {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Ok(concurrent.into_iter().take(count).collect());
+        }
+        let _ = fs::remove_dir_all(&target_dir);
+        if let Err(err) = fs::rename(&tmp_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let fallback = list_cached_frames(&target_dir);
+            if !fallback.is_empty() {
+                return Ok(fallback.into_iter().take(count).collect());
+            }
+            return Err(MediaError::Io(err));
+        }
+    }
+
+    Ok(list_cached_frames(&target_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn create_sine_mp4(path: &Path, duration_secs: u32) {
+        let color = format!("color=c=teal:s=320x180:d={duration_secs}:r=30");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &color,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                &duration_secs.to_string(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(ffmpeg_path_arg(path))
+            .status()
+            .expect("ffmpeg çalıştırılabilmeli");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn compute_peaks_normalizes_and_handles_empty() {
+        assert_eq!(compute_peaks_from_pcm_s16le(&[], 4), vec![0.0; 4]);
+        let mut bytes = Vec::new();
+        for s in [0i16, 16384, -8192, 4096] {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let peaks = compute_peaks_from_pcm_s16le(&bytes, 4);
+        assert_eq!(peaks.len(), 4);
+        assert!((peaks[1] - 1.0).abs() < 1e-4);
+        assert!((peaks[2] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extract_waveform_and_filmstrip_end_to_end() {
+        let temp = TempDir::new().unwrap();
+        let video = temp.path().join("CS2-21-12-26-23:04.mp4");
+        create_sine_mp4(&video, 3);
+
+        let wf_dir = temp.path().join("waveforms");
+        let peaks = extract_waveform_peaks(&video, &wf_dir, "clipabc", 64).unwrap();
+        assert_eq!(peaks.len(), 64);
+        assert!(peaks.iter().any(|&p| p > 0.5), "sinüs dalgası tepe değeri üretmeli");
+        assert!(wf_dir.join("clipabc.json").exists());
+        // Önbellekten tekrar okuma
+        let cached_peaks = extract_waveform_peaks(&video, &wf_dir, "clipabc", 64).unwrap();
+        assert_eq!(peaks, cached_peaks);
+
+        let fs_dir = temp.path().join("filmstrips");
+        let frames = extract_filmstrip_frames(&video, &fs_dir, "clipabc", 3.0, 6).unwrap();
+        assert!(frames.len() >= 5, "en az 5 kare üretilmeli, gelen: {}", frames.len());
+        for frame in &frames {
+            assert!(frame.exists());
+            assert!(fs::metadata(frame).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn missing_video_errors_without_creating_poisoned_cache_and_concurrent_filmstrip_is_safe() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("does-not-exist.mp4");
+        let wf_dir = temp.path().join("waveforms");
+        let fs_dir = temp.path().join("filmstrips");
+
+        assert!(extract_waveform_peaks(&missing, &wf_dir, "missing1", 32).is_err());
+        assert!(!wf_dir.join("missing1.json").exists());
+        assert!(extract_filmstrip_frames(&missing, &fs_dir, "missing1", 3.0, 4).is_err());
+
+        let video = temp.path().join("concurrent.mp4");
+        create_sine_mp4(&video, 2);
+
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let v = video.clone();
+                let d = fs_dir.clone();
+                std::thread::spawn(move || extract_filmstrip_frames(&v, &d, "sameid", 2.0, 4))
+            })
+            .collect();
+        for h in handles {
+            let frames = h.join().unwrap().unwrap();
+            assert!(!frames.is_empty());
+        }
+    }
+}

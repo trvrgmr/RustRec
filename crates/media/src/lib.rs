@@ -1,0 +1,38 @@
+//! `ffprobe` metadata, `ffmpeg` thumbnails, waveform, filmstrip, library ingest, trimming & Discord export.
+
+pub mod discord;
+pub mod error;
+pub mod library;
+pub mod probe;
+pub mod progress;
+pub mod thumbnail;
+pub mod trim;
+pub mod waveform;
+
+pub use discord::{
+    calculate_discord_plan, cleanup_all_discord_exports, cleanup_stale_discord_exports,
+    discord_temp_dir, export_for_discord, one_off_discord_output_path,
+    prepare_one_off_discord_output, remove_one_off_discord_export, suggest_discord_output_path,
+    DiscordEncodingPlan, DiscordExportRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
+};
+pub use error::MediaError;
+pub use library::{
+    delete_clip_caches, ingest_raw_clip, load_clip_metadata, metadata_dir_for, move_file_safely,
+    prune_orphaned_caches, rename_clip, sanitize_clip_stem, save_clip_metadata, scan_library,
+    update_clip_metadata,
+};
+pub use probe::{parse_ffprobe_json, parse_frame_rate, probe_video, ProbeResult};
+pub use progress::run_ffmpeg_with_progress;
+pub use thumbnail::{
+    clip_id_for_path, generate_thumbnail, pick_thumbnail_timestamp, thumbnail_path_for,
+    DEFAULT_THUMB_WIDTH,
+};
+pub use trim::{
+    build_mixed_audio_filter, build_trim_args, suggest_trimmed_output_path, trim_video,
+    validate_trim_range, AudioChannelMix, AudioExportMode, TrimMode, TrimRequest,
+};
+pub use waveform::{
+    compute_peaks_from_pcm_s16le, extract_filmstrip_frames, extract_waveform_peaks,
+    filmstrip_cache_dir, waveform_cache_dir, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_HOVER_FRAMES,
+    DEFAULT_WAVEFORM_BUCKETS,
+};

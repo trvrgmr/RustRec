@@ -1,0 +1,25 @@
+[package]
+name = "rustrec-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustrec-core.workspace = true
+rustrec-recorder.workspace = true
+rustrec-game-detect.workspace = true
+rustrec-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+zbus.workspace = true
+ksni.workspace = true
+ashpd.workspace = true
+x11rb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
