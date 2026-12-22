@@ -6,14 +6,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{extract_filmstrip_frames, filmstrip_cache_dir, DEFAULT_HOVER_FRAMES};
 
 use crate::theme::{
-    clip_display_title, format_clip_datetime, format_duration, format_size, group_clips_by_date,
-    SortOrder, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY,
+    clip_display_title, draw_check_icon, draw_pill_badge, draw_play_icon, draw_star_icon,
+    format_clip_datetime, format_duration, format_size, group_clips_by_date, section_card_frame,
+    SortOrder, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BG_INPUT, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
 };
 
 const MAX_HOVER_CLIPS: usize = 32;
@@ -31,6 +32,7 @@ pub enum GalleryEvent {
     ToggleFavorite(ClipMetadata),
     ToggleSelect(String),
     DeleteClips(Vec<ClipMetadata>),
+    StartReplay,
 }
 
 pub struct GalleryCache {
@@ -157,8 +159,9 @@ impl GalleryCache {
         let cache_dir = filmstrip_cache_dir(config);
         thread::spawn(move || {
             let _guard = HoverGateGuard;
-            let frames = extract_filmstrip_frames(&path, &cache_dir, &id, dur, DEFAULT_HOVER_FRAMES)
-                .unwrap_or_default();
+            let frames =
+                extract_filmstrip_frames(&path, &cache_dir, &id, dur, DEFAULT_HOVER_FRAMES)
+                    .unwrap_or_default();
             let _ = tx.send(frames);
         });
         self.hover_rx.push((clip.id.clone(), rx));
@@ -172,6 +175,7 @@ pub fn show_gallery(
     visible: &[ClipMetadata],
     config: &AppConfig,
     sort: SortOrder,
+    is_recording: bool,
     selection_mode: bool,
     selected_ids: &HashSet<String>,
     focused_index: &mut Option<usize>,
@@ -183,15 +187,75 @@ pub fn show_gallery(
 
     if visible.is_empty() {
         ui.centered_and_justified(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Henüz klip yok").size(18.0).strong());
-                ui.label(
-                    RichText::new("Kayıt başlatıp kısayol tuşuna basarak ilk klibinizi alın.")
+            let card = section_card_frame()
+                .inner_margin(Margin::symmetric(36, 28))
+                .corner_radius(CornerRadius::same(14));
+            card.show(ui, |ui| {
+                ui.set_max_width(420.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Henüz klip yok")
+                            .size(20.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Kaydı başlatıp kısayol tuşuna bastığında kliplerin oyun adına göre burada düzenli şekilde listelenir.",
+                        )
+                        .size(13.0)
                         .color(TEXT_MUTED),
-                );
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let key_frame = egui::Frame::NONE
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 3));
+                        key_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&config.hotkeys.save_clip)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(ACCENT_TEAL),
+                            );
+                        });
+                        ui.label(RichText::new("Klip kaydet").size(12.0).color(TEXT_MUTED));
+                        ui.add_space(12.0);
+                        key_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&config.hotkeys.toggle_replay)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(ACCENT_TEAL),
+                            );
+                        });
+                        ui.label(
+                            RichText::new("Başlat / Durdur")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                    if !is_recording {
+                        ui.add_space(18.0);
+                        let cta = egui::Button::new(
+                            RichText::new("Kaydı Başlat")
+                                .strong()
+                                .size(14.0)
+                                .color(TEXT_ON_ACCENT),
+                        )
+                        .fill(ACCENT_TEAL)
+                        .min_size(Vec2::new(180.0, 38.0));
+                        if ui.add(cta).clicked() {
+                            event = Some(GalleryEvent::StartReplay);
+                        }
+                    }
+                });
             });
         });
-        return None;
+        return event;
     }
 
     // Klavye navigasyonu
@@ -269,21 +333,30 @@ pub fn show_gallery(
             vec![(None, visible.iter().enumerate().collect())]
         };
 
-    let spacing = 12.0;
+    let spacing = 14.0;
     let cols = 4usize;
-    let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+    let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(180.0);
     let thumb_h = (card_w * 9.0 / 16.0).round();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (header, items) in groups {
             if let Some(title) = header {
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new(title)
-                        .size(13.5)
-                        .strong()
-                        .color(Color32::from_rgba_unmultiplied(238, 242, 246, 210)),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("({})", items.len()))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
                 ui.add_space(6.0);
             }
 
@@ -294,16 +367,25 @@ pub fn show_gallery(
                         let is_selected = selected_ids.contains(&clip.id);
                         let is_focused = *focused_index == Some(idx);
 
+                        let hover_id = ui.id().with(("card_hover", &clip.id));
+                        let was_hovered = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<bool>(hover_id).unwrap_or(false));
+
                         let border = if is_selected {
                             Stroke::new(1.5_f32, ACCENT_TEAL)
                         } else if is_focused {
-                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160))
+                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(241, 245, 249, 180))
+                        } else if was_hovered {
+                            Stroke::new(1.0_f32, BORDER_STRONG)
                         } else {
                             Stroke::new(1.0_f32, BORDER_SUBTLE)
                         };
 
                         let fill = if is_selected {
-                            Color32::from_rgb(0x1b, 0x2f, 0x31)
+                            Color32::from_rgb(0x16, 0x2a, 0x30)
+                        } else if was_hovered {
+                            BG_CARD_HOVER
                         } else {
                             BG_CARD
                         };
@@ -311,8 +393,8 @@ pub fn show_gallery(
                         let frame = egui::Frame::NONE
                             .fill(fill)
                             .stroke(border)
-                            .corner_radius(8)
-                            .inner_margin(egui::Margin::same(0));
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(0));
 
                         let card_resp = frame.show(ui, |ui| {
                             ui.set_width(card_w);
@@ -325,12 +407,12 @@ pub fn show_gallery(
                             painter.rect_filled(
                                 thumb_rect,
                                 CornerRadius {
-                                    nw: 8,
-                                    ne: 8,
+                                    nw: 10,
+                                    ne: 10,
                                     sw: 0,
                                     se: 0,
                                 },
-                                Color32::from_rgb(0x10, 0x13, 0x18),
+                                Color32::from_rgb(0x0d, 0x11, 0x18),
                             );
 
                             let hovered = thumb_resp.hovered();
@@ -366,6 +448,21 @@ pub fn show_gallery(
                                 );
                             }
 
+                            // Hover oynatma simgesi (vektör)
+                            if hovered && !selection_mode {
+                                painter.circle_filled(
+                                    thumb_rect.center(),
+                                    20.0,
+                                    Color32::from_rgba_unmultiplied(11, 14, 20, 175),
+                                );
+                                painter.circle_stroke(
+                                    thumb_rect.center(),
+                                    20.0,
+                                    Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(241, 245, 249, 150)),
+                                );
+                                draw_play_icon(&painter, thumb_rect.center(), 10.0, TEXT_PRIMARY);
+                            }
+
                             // Hover scrub ilerleme çubuğu
                             if let Some(frac) = scrub_frac {
                                 let bar_h = 3.0;
@@ -376,7 +473,7 @@ pub fn show_gallery(
                                 painter.rect_filled(
                                     bar_bg,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 160),
                                 );
                                 let bar_fg = Rect::from_min_max(
                                     bar_bg.left_top(),
@@ -388,13 +485,43 @@ pub fn show_gallery(
                                 painter.rect_filled(bar_fg, CornerRadius::ZERO, ACCENT_TEAL);
                             }
 
+                            // Sol alt oyun rozeti
+                            let game_label = clip.game.name.clone();
+                            let game_galley = painter.layout_no_wrap(
+                                game_label,
+                                egui::FontId::proportional(10.5),
+                                TEXT_PRIMARY,
+                            );
+                            let game_w = game_galley.size().x.min(card_w * 0.55);
+                            let game_pill = Rect::from_min_size(
+                                Pos2::new(
+                                    thumb_rect.left() + 8.0,
+                                    thumb_rect.bottom() - game_galley.size().y - 12.0,
+                                ),
+                                Vec2::new(game_w + 10.0, game_galley.size().y + 4.0),
+                            );
+                            draw_pill_badge(
+                                &painter,
+                                game_pill,
+                                Color32::from_rgba_unmultiplied(11, 14, 20, 200),
+                                Some(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(241, 245, 249, 45),
+                                )),
+                                5,
+                            );
+                            painter
+                                .with_clip_rect(game_pill.shrink2(Vec2::new(4.0, 0.0)))
+                                .galley(game_pill.min + Vec2::new(5.0, 2.0), game_galley, TEXT_PRIMARY);
+
                             // Sağ alt süre rozeti
                             let dur_text = format_duration(clip.duration_secs);
-                            let pill_pos = Pos2::new(thumb_rect.right() - 8.0, thumb_rect.bottom() - 8.0);
+                            let pill_pos =
+                                Pos2::new(thumb_rect.right() - 8.0, thumb_rect.bottom() - 8.0);
                             let galley = painter.layout_no_wrap(
                                 dur_text,
                                 egui::FontId::proportional(11.0),
-                                Color32::WHITE,
+                                TEXT_PRIMARY,
                             );
                             let pill_rect = Rect::from_min_size(
                                 Pos2::new(
@@ -403,17 +530,23 @@ pub fn show_gallery(
                                 ),
                                 galley.size() + Vec2::new(10.0, 4.0),
                             );
-                            painter.rect_filled(
+                            draw_pill_badge(
+                                &painter,
                                 pill_rect,
-                                CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                                Color32::from_rgba_unmultiplied(11, 14, 20, 210),
+                                None,
+                                5,
                             );
-                            painter.galley(pill_rect.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+                            painter.galley(
+                                pill_rect.min + Vec2::new(5.0, 2.0),
+                                galley,
+                                TEXT_PRIMARY,
+                            );
 
-                            // Sol üst seçim onay kutusu
+                            // Sol üst seçim onay kutusu (vektör tik)
                             if selection_mode || is_selected || hovered {
                                 let chk_rect = Rect::from_min_size(
-                                    thumb_rect.left_top() + Vec2::new(6.0, 6.0),
+                                    thumb_rect.left_top() + Vec2::new(8.0, 8.0),
                                     Vec2::splat(22.0),
                                 );
                                 let chk_resp = ui.interact(
@@ -421,33 +554,36 @@ pub fn show_gallery(
                                     ui.id().with(("chk", &clip.id)),
                                     Sense::click(),
                                 );
-                                painter.rect_filled(
+                                draw_pill_badge(
+                                    &painter,
                                     chk_rect,
-                                    CornerRadius::same(4),
                                     if is_selected {
                                         ACCENT_TEAL
                                     } else {
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, 160)
+                                        Color32::from_rgba_unmultiplied(11, 14, 20, 180)
                                     },
+                                    Some(Stroke::new(
+                                        1.2_f32,
+                                        if is_selected {
+                                            ACCENT_TEAL
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(241, 245, 249, 130)
+                                        },
+                                    )),
+                                    5,
                                 );
                                 if is_selected {
-                                    painter.text(
-                                        chk_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "✓",
-                                        egui::FontId::proportional(13.0),
-                                        BG_CARD_HOVER,
-                                    );
+                                    draw_check_icon(&painter, chk_rect.center(), 12.0, TEXT_ON_ACCENT);
                                 }
                                 if chk_resp.clicked() {
                                     event = Some(GalleryEvent::ToggleSelect(clip.id.clone()));
                                 }
                             }
 
-                            // Sağ üst favori yıldızı
+                            // Sağ üst favori yıldızı (vektör yıldız)
                             if clip.favorite || hovered {
                                 let fav_rect = Rect::from_min_size(
-                                    Pos2::new(thumb_rect.right() - 28.0, thumb_rect.top() + 6.0),
+                                    Pos2::new(thumb_rect.right() - 30.0, thumb_rect.top() + 8.0),
                                     Vec2::splat(22.0),
                                 );
                                 let fav_resp = ui.interact(
@@ -458,14 +594,18 @@ pub fn show_gallery(
                                 painter.circle_filled(
                                     fav_rect.center(),
                                     11.0,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                                    Color32::from_rgba_unmultiplied(11, 14, 20, 190),
                                 );
-                                painter.text(
+                                draw_star_icon(
+                                    &painter,
                                     fav_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    if clip.favorite { "★" } else { "☆" },
-                                    egui::FontId::proportional(13.0),
-                                    if clip.favorite { ACCENT_STAR } else { Color32::WHITE },
+                                    6.5,
+                                    clip.favorite,
+                                    if clip.favorite {
+                                        ACCENT_STAR
+                                    } else {
+                                        TEXT_PRIMARY
+                                    },
                                 );
                                 if fav_resp.clicked() {
                                     event = Some(GalleryEvent::ToggleFavorite(clip.clone()));
@@ -474,18 +614,19 @@ pub fn show_gallery(
 
                             // Alt başlık alanı
                             egui::Frame::NONE
-                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
                                     let title = clip_display_title(clip);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(title)
-                                                .size(12.5)
+                                                .size(13.0)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         )
                                         .truncate(),
                                     );
+                                    ui.add_space(1.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
@@ -493,7 +634,7 @@ pub fn show_gallery(
                                                 format_clip_datetime(clip.created_at),
                                                 format_size(clip.file_size_bytes)
                                             ))
-                                            .size(11.0)
+                                            .size(11.5)
                                             .color(TEXT_MUTED),
                                         )
                                         .truncate(),
@@ -509,8 +650,12 @@ pub fn show_gallery(
                                     event = Some(GalleryEvent::OpenClip(clip.clone()));
                                 }
                             }
+
+                            hovered
                         });
-                        let _ = card_resp;
+
+                        let is_hovered = card_resp.inner;
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(hover_id, is_hovered));
                     }
                 });
                 ui.add_space(spacing);

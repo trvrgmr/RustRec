@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
     cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir, export_for_discord,
@@ -19,8 +19,9 @@ use rustrec_media::{
 use crate::clipboard::{copy_file_to_clipboard, open_external_player, reveal_in_file_manager};
 use crate::player::EmbeddedPlayer;
 use crate::theme::{
-    clip_display_title, format_clip_datetime, format_duration, format_size, ACCENT_DISCORD,
-    ACCENT_RED, ACCENT_STAR, ACCENT_TEAL, BG_DECK, BG_PANEL, BG_STAGE, BORDER_SUBTLE, TEXT_MUTED,
+    clip_display_title, draw_star_icon, format_clip_datetime, format_duration, format_size,
+    section_card_frame, ACCENT_DISCORD, ACCENT_RED, ACCENT_STAR, ACCENT_TEAL, BG_CARD,
+    BG_CARD_HOVER, BG_DECK, BG_PANEL, BG_STAGE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED,
     TEXT_PRIMARY,
 };
 use crate::timeline::TrimTimeline;
@@ -44,7 +45,7 @@ enum ExportMsg {
 pub enum EditorOutcome {
     None,
     Close,
-    ClipUpdated(ClipMetadata),
+    ClipUpdated,
     ClipDeleted(String),
     Toast(String),
 }
@@ -144,9 +145,8 @@ impl EditorView {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let peaks =
-                    extract_waveform_peaks(&path, &wf_dir, &id, DEFAULT_WAVEFORM_BUCKETS)
-                        .unwrap_or_default();
+                let peaks = extract_waveform_peaks(&path, &wf_dir, &id, DEFAULT_WAVEFORM_BUCKETS)
+                    .unwrap_or_default();
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -191,7 +191,9 @@ impl EditorView {
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        done_msg = Some(ExportMsg::Failed("Dışa aktarma beklenmedik şekilde durdu".into()));
+                        done_msg = Some(ExportMsg::Failed(
+                            "Dışa aktarma beklenmedik şekilde durdu".into(),
+                        ));
                         break;
                     }
                 }
@@ -216,11 +218,14 @@ impl EditorView {
                             remove_one_off_discord_export(&prev);
                         }
                         return Some(EditorOutcome::Toast(
-                            "Discord klibi hazır! Panoya kopyalayıp Ctrl+V ile yapıştırabilirsiniz.".into(),
+                            "Discord klibi hazır! Panoya kopyalayıp Ctrl+V ile yapıştırabilirsiniz."
+                                .into(),
                         ));
                     }
                 },
-                ExportMsg::Cancelled => return Some(EditorOutcome::Toast("Dışa aktarma iptal edildi".into())),
+                ExportMsg::Cancelled => {
+                    return Some(EditorOutcome::Toast("Dışa aktarma iptal edildi".into()))
+                }
                 ExportMsg::Failed(e) => return Some(EditorOutcome::Toast(format!("Hata: {e}"))),
                 ExportMsg::Progress(_) => {}
             }
@@ -440,23 +445,27 @@ impl EditorView {
         // Sağ panel (tam ekranda gizli)
         if !self.fullscreen {
             egui::SidePanel::right("editor_right_panel")
-                .exact_width(296.0)
+                .exact_width(312.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(BG_PANEL)
-                        .inner_margin(egui::Margin::same(16))
+                        .inner_margin(Margin::same(14))
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("KLİP DÜZENLEYİCİ")
-                                .size(11.0)
+                                .size(11.5)
                                 .strong()
                                 .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("✕").on_hover_text("Kapat (Esc)").clicked() {
+                            if ui
+                                .button(RichText::new("Kapat").size(12.0).color(TEXT_PRIMARY))
+                                .on_hover_text("Kapat (Esc)")
+                                .clicked()
+                            {
                                 self.teardown();
                                 outcome = EditorOutcome::Close;
                             }
@@ -465,218 +474,316 @@ impl EditorView {
                     ui.add_space(10.0);
 
                     let busy = self.export_rx.is_some();
-                    // Discord (<10 MB) birincil düğme
-                    let discord_btn = egui::Button::new(
-                        RichText::new("Discord İçin Küçült (<10 MB)")
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(ACCENT_DISCORD)
-                    .min_size(egui::vec2(ui.available_width(), 36.0));
-                    if ui.add_enabled(!busy, discord_btn).clicked() {
-                        self.start_discord_export();
-                    }
-                    ui.add_space(6.0);
-
-                    // Hazır tek kullanımlık Discord kartı
-                    if let Some(dpath) = self.discord_ready_path.clone() {
-                        let size_lbl = fs::metadata(&dpath)
-                            .map(|m| format_size(m.len()))
-                            .unwrap_or_else(|_| "<10 MB".to_string());
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x1f, 0x24, 0x33))
-                            .stroke(Stroke::new(1.0_f32, ACCENT_DISCORD))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("Discord klibi hazır · {size_lbl}"))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui.button("Panoya Kopyala (Ctrl+V)").clicked() {
-                                        match copy_file_to_clipboard(&dpath) {
-                                            Ok(()) => {
-                                                outcome = EditorOutcome::Toast(
-                                                    "Panoya kopyalandı — Discord'da Ctrl+V yapın."
-                                                        .into(),
-                                                );
-                                            }
-                                            Err(e) => {
-                                                outcome = EditorOutcome::Toast(format!("Hata: {e}"));
-                                            }
-                                        }
-                                    }
-                                    if ui.button("Klasörde Aç").clicked() {
-                                        reveal_in_file_manager(&dpath);
-                                    }
-                                });
-                            });
-                        ui.add_space(6.0);
-                    }
-
-                    // Dışa Aktarma düğmeleri
-                    ui.columns(2, |cols| {
-                        let fast_btn = egui::Button::new("Hızlı Kırp")
-                            .min_size(egui::vec2(cols[0].available_width(), 32.0));
-                        if cols[0].add_enabled(!busy, fast_btn).clicked() {
-                            self.start_trim_export(false);
-                        }
-                        let acc_btn = egui::Button::new("Hassas Aktar")
-                            .min_size(egui::vec2(cols[1].available_width(), 32.0));
-                        if cols[1].add_enabled(!busy, acc_btn).clicked() {
-                            self.start_trim_export(true);
-                        }
-                    });
-
-                    // İlerleme çubuğu
-                    if let Some((title, frac)) = &self.export_progress {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(title).size(11.5).color(TEXT_MUTED));
-                        ui.add(egui::ProgressBar::new(*frac).show_percentage());
-                        if ui.button("İptal").clicked() {
-                            if let Some(c) = &self.export_cancel {
-                                c.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
 
                     egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 56.0).max(120.0))
+                        .max_height((ui.available_height() - 48.0).max(160.0))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            // DIŞA AKTAR kartı
+                            section_card_frame().show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("KLİP DETAYLARI")
+                                    RichText::new("DIŞA AKTAR")
                                         .size(11.0)
                                         .strong()
-                                        .color(TEXT_MUTED),
+                                        .color(ACCENT_TEAL),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let star_txt = if self.clip.favorite { "★" } else { "☆" };
-                                        let star_col = if self.clip.favorite {
-                                            ACCENT_STAR
-                                        } else {
-                                            TEXT_MUTED
-                                        };
-                                        if ui
-                                            .button(RichText::new(star_txt).color(star_col))
-                                            .on_hover_text("Favori")
-                                            .clicked()
-                                        {
-                                            let mut updated = self.clip.clone();
-                                            updated.favorite = !self.clip.favorite;
-                                            if update_clip_metadata(&updated, &self.config).is_ok() {
-                                                self.clip = updated.clone();
-                                                outcome = EditorOutcome::ClipUpdated(updated);
-                                            }
-                                        }
-                                    },
-                                );
-                            });
+                                ui.add_space(6.0);
 
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Başlık").size(11.0).color(TEXT_MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.title_input)
-                                        .desired_width(185.0),
-                                );
-                                if ui.add_enabled(!busy, egui::Button::new("Kaydet")).clicked() {
-                                    let stem = self.title_input.trim().to_string();
-                                    if !stem.is_empty() && stem != clip_display_title(&self.clip) {
-                                        match rename_clip(&self.clip, &stem, &self.config) {
-                                            Ok(updated) => {
-                                                self.player.set_path(updated.file_path.clone());
-                                                self.clip = updated.clone();
-                                                self.title_input = clip_display_title(&updated);
-                                                outcome = EditorOutcome::ClipUpdated(updated);
-                                            }
-                                            Err(e) => {
-                                                outcome = EditorOutcome::Toast(format!(
-                                                    "Yeniden adlandırılamadı: {e}"
-                                                ));
-                                            }
+                                let discord_btn = egui::Button::new(
+                                    RichText::new("Discord İçin Küçült (<10 MB)")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ACCENT_DISCORD)
+                                .min_size(egui::vec2(ui.available_width(), 36.0));
+                                if ui.add_enabled(!busy, discord_btn).clicked() {
+                                    self.start_discord_export();
+                                }
+
+                                if let Some(dpath) = self.discord_ready_path.clone() {
+                                    ui.add_space(6.0);
+                                    let size_lbl = fs::metadata(&dpath)
+                                        .map(|m| format_size(m.len()))
+                                        .unwrap_or_else(|_| "<10 MB".to_string());
+                                    egui::Frame::NONE
+                                        .fill(Color32::from_rgb(0x1f, 0x26, 0x3b))
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_DISCORD))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Discord klibi hazır · {size_lbl}"
+                                                ))
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.button("Panoya Kopyala").clicked() {
+                                                    match copy_file_to_clipboard(&dpath) {
+                                                        Ok(()) => {
+                                                            outcome = EditorOutcome::Toast(
+                                                                "Panoya kopyalandı — Discord'da Ctrl+V yapın."
+                                                                    .into(),
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            outcome = EditorOutcome::Toast(
+                                                                format!("Hata: {e}"),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if ui.button("Klasör").clicked() {
+                                                    reveal_in_file_manager(&dpath);
+                                                }
+                                            });
+                                        });
+                                }
+
+                                ui.add_space(6.0);
+                                ui.columns(2, |cols| {
+                                    let fast_btn = egui::Button::new("Hızlı Kırp")
+                                        .fill(BG_CARD_HOVER)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                        .min_size(egui::vec2(cols[0].available_width(), 32.0));
+                                    if cols[0].add_enabled(!busy, fast_btn).clicked() {
+                                        self.start_trim_export(false);
+                                    }
+                                    let acc_btn = egui::Button::new("Hassas Aktar")
+                                        .fill(BG_CARD_HOVER)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                        .min_size(egui::vec2(cols[1].available_width(), 32.0));
+                                    if cols[1].add_enabled(!busy, acc_btn).clicked() {
+                                        self.start_trim_export(true);
+                                    }
+                                });
+
+                                if let Some((title, frac)) = &self.export_progress {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(title).size(11.5).color(TEXT_MUTED));
+                                    ui.add(egui::ProgressBar::new(*frac).show_percentage());
+                                    if ui.button("İptal").clicked() {
+                                        if let Some(c) = &self.export_cancel {
+                                            c.store(true, Ordering::Release);
                                         }
                                     }
                                 }
                             });
-
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Açıklama").size(11.0).color(TEXT_MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.desc_input)
-                                    .hint_text("Kısa not…")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Etiketler").size(11.0).color(TEXT_MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.tags_input)
-                                    .hint_text("clutch, mirage")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-                            if ui.button("Bilgileri Kaydet").clicked() {
-                                let tags: Vec<String> = self
-                                    .tags_input
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToOwned::to_owned)
-                                    .collect();
-                                let mut updated = self.clip.clone();
-                                updated.description = self.desc_input.trim().to_string();
-                                updated.tags = tags;
-                                match update_clip_metadata(&updated, &self.config) {
-                                    Ok(()) => {
-                                        self.clip = updated.clone();
-                                        outcome = EditorOutcome::ClipUpdated(updated);
-                                    }
-                                    Err(e) => {
-                                        outcome = EditorOutcome::Toast(format!("Hata: {e}"));
-                                    }
-                                }
-                            }
 
                             ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("DOSYA BİLGİLERİ")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.label(format!("Oyun: {}", self.clip.game.name));
-                            ui.label(format!("Tarih: {}", format_clip_datetime(self.clip.created_at)));
-                            ui.label(format!(
-                                "Çözünürlük: {}×{} · {:.0} fps",
-                                self.clip.width, self.clip.height, self.clip.fps
-                            ));
-                            ui.label(format!("Boyut: {}", format_size(self.clip.file_size_bytes)));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Klasörde Göster").clicked() {
-                                    reveal_in_file_manager(&self.clip.file_path);
+
+                            // KLİP DETAYLARI kartı
+                            section_card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("KLİP DETAYLARI")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(ACCENT_TEAL),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let (star_rect, star_resp) = ui.allocate_exact_size(
+                                                egui::vec2(26.0, 24.0),
+                                                egui::Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                star_rect,
+                                                CornerRadius::same(6),
+                                                if self.clip.favorite {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0xf5, 0xb9, 0x42, 0x26,
+                                                    )
+                                                } else {
+                                                    BG_CARD_HOVER
+                                                },
+                                            );
+                                            draw_star_icon(
+                                                ui.painter(),
+                                                star_rect.center(),
+                                                6.5,
+                                                self.clip.favorite,
+                                                if self.clip.favorite {
+                                                    ACCENT_STAR
+                                                } else {
+                                                    TEXT_MUTED
+                                                },
+                                            );
+                                            if star_resp.on_hover_text("Favori").clicked() {
+                                                let mut updated = self.clip.clone();
+                                                updated.favorite = !self.clip.favorite;
+                                                if update_clip_metadata(&updated, &self.config)
+                                                    .is_ok()
+                                                {
+                                                    self.clip = updated;
+                                                    outcome = EditorOutcome::ClipUpdated;
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Başlık").size(11.5).color(TEXT_MUTED));
+                                ui.horizontal(|ui| {
+                                    let field_w = (ui.available_width() - 72.0).max(110.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.title_input)
+                                            .desired_width(field_w),
+                                    );
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Kaydet"))
+                                        .clicked()
+                                    {
+                                        let stem = self.title_input.trim().to_string();
+                                        if !stem.is_empty()
+                                            && stem != clip_display_title(&self.clip)
+                                        {
+                                            match rename_clip(&self.clip, &stem, &self.config) {
+                                                Ok(updated) => {
+                                                    self.player
+                                                        .set_path(updated.file_path.clone());
+                                                    self.title_input =
+                                                        clip_display_title(&updated);
+                                                    self.clip = updated;
+                                                    outcome = EditorOutcome::ClipUpdated;
+                                                }
+                                                Err(e) => {
+                                                    outcome = EditorOutcome::Toast(format!(
+                                                        "Yeniden adlandırılamadı: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Açıklama").size(11.5).color(TEXT_MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.desc_input)
+                                        .hint_text(RichText::new("Kısa not…").color(TEXT_MUTED))
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Etiketler").size(11.5).color(TEXT_MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.tags_input)
+                                        .hint_text(
+                                            RichText::new("clutch, mirage").color(TEXT_MUTED),
+                                        )
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(6.0);
+                                let save_meta = egui::Button::new("Bilgileri Kaydet")
+                                    .fill(BG_CARD_HOVER)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                    .min_size(egui::vec2(ui.available_width(), 30.0));
+                                if ui.add(save_meta).clicked() {
+                                    let tags: Vec<String> = self
+                                        .tags_input
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned)
+                                        .collect();
+                                    let mut updated = self.clip.clone();
+                                    updated.description = self.desc_input.trim().to_string();
+                                    updated.tags = tags;
+                                    match update_clip_metadata(&updated, &self.config) {
+                                        Ok(()) => {
+                                            self.clip = updated;
+                                            outcome = EditorOutcome::ClipUpdated;
+                                        }
+                                        Err(e) => {
+                                            outcome = EditorOutcome::Toast(format!("Hata: {e}"));
+                                        }
+                                    }
                                 }
-                                if ui.button("Harici Aç").clicked() {
-                                    open_external_player(&self.clip.file_path);
-                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            // DOSYA BİLGİLERİ kartı
+                            section_card_frame().show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("DOSYA BİLGİLERİ")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ACCENT_TEAL),
+                                );
+                                ui.add_space(6.0);
+                                egui::Grid::new("editor_file_info")
+                                    .num_columns(2)
+                                    .spacing([12.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Oyun").color(TEXT_MUTED).size(12.0));
+                                        ui.label(
+                                            RichText::new(&self.clip.game.name)
+                                                .color(TEXT_PRIMARY)
+                                                .size(12.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(
+                                            RichText::new("Tarih").color(TEXT_MUTED).size(12.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_clip_datetime(
+                                                self.clip.created_at,
+                                            ))
+                                            .color(TEXT_PRIMARY)
+                                            .size(12.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(
+                                            RichText::new("Görüntü").color(TEXT_MUTED).size(12.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}×{} · {:.0} fps",
+                                                self.clip.width, self.clip.height, self.clip.fps
+                                            ))
+                                            .color(TEXT_PRIMARY)
+                                            .size(12.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(
+                                            RichText::new("Boyut").color(TEXT_MUTED).size(12.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_size(self.clip.file_size_bytes))
+                                                .color(TEXT_PRIMARY)
+                                                .size(12.0),
+                                        );
+                                        ui.end_row();
+                                    });
+                                ui.add_space(8.0);
+                                ui.columns(2, |cols| {
+                                    let rev = egui::Button::new("Klasörde Göster")
+                                        .min_size(egui::vec2(cols[0].available_width(), 30.0));
+                                    if cols[0].add(rev).clicked() {
+                                        reveal_in_file_manager(&self.clip.file_path);
+                                    }
+                                    let ext = egui::Button::new("Harici Aç")
+                                        .min_size(egui::vec2(cols[1].available_width(), 30.0));
+                                    if cols[1].add(ext).clicked() {
+                                        open_external_player(&self.clip.file_path);
+                                    }
+                                });
                             });
                         });
 
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        let del_btn = egui::Button::new(RichText::new("Klibi Sil").color(ACCENT_RED))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
-                            .min_size(egui::vec2(ui.available_width(), 34.0));
+                        let del_btn =
+                            egui::Button::new(RichText::new("Klibi Sil").color(ACCENT_RED).strong())
+                                .fill(Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x18))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                                .min_size(egui::vec2(ui.available_width(), 34.0));
                         if ui.add(del_btn).clicked() {
                             self.confirm_delete = true;
                         }
@@ -689,22 +796,46 @@ impl EditorView {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_DECK)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .inner_margin(Margin::symmetric(16, 12))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 // Kontrol satırı
                 ui.horizontal(|ui| {
                     let play_txt = if self.player.is_paused() {
-                        "▶"
+                        "Oynat"
                     } else {
-                        "⏸"
+                        "Duraklat"
                     };
-                    if ui.button(play_txt).on_hover_text("Oynat/Duraklat (Space)").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(play_txt).strong())
+                                .fill(BG_CARD_HOVER)
+                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG)),
+                        )
+                        .on_hover_text("Oynat / Duraklat (Space)")
+                        .clicked()
+                    {
                         self.player.toggle_pause();
                     }
-                    let mute_txt = if self.player.is_muted() { "🔇" } else { "🔊" };
-                    if ui.button(mute_txt).on_hover_text("Sessiz (M)").clicked() {
+                    let mute_txt = if self.player.is_muted() {
+                        "Sessiz"
+                    } else {
+                        "Ses"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(mute_txt)
+                                .fill(if self.player.is_muted() {
+                                    Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x24)
+                                } else {
+                                    BG_CARD
+                                })
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                        )
+                        .on_hover_text("Sessiz (M)")
+                        .clicked()
+                    {
                         let next = !self.player.is_muted();
                         self.player.set_muted(next);
                     }
@@ -724,7 +855,10 @@ impl EditorView {
                         .show_ui(ui, |ui| {
                             for sp in [0.5, 1.0, 1.5, 2.0] {
                                 if ui
-                                    .selectable_label((cur_speed - sp).abs() < 0.05, format!("{sp:.1}×"))
+                                    .selectable_label(
+                                        (cur_speed - sp).abs() < 0.05,
+                                        format!("{sp:.1}×"),
+                                    )
                                     .clicked()
                                 {
                                     self.player.set_speed(sp);
@@ -732,10 +866,18 @@ impl EditorView {
                             }
                         });
 
-                    if ui.button("[ G").on_hover_text("Başlangıç (I)").clicked() {
+                    if ui
+                        .button("[ Başlangıç")
+                        .on_hover_text("Başlangıcı bu ana ayarla (I)")
+                        .clicked()
+                    {
                         self.timeline.set_in_at_playhead();
                     }
-                    if ui.button("Ç ]").on_hover_text("Bitiş (O)").clicked() {
+                    if ui
+                        .button("Bitiş ]")
+                        .on_hover_text("Bitişi bu ana ayarla (O)")
+                        .clicked()
+                    {
                         self.timeline.set_out_at_playhead();
                     }
 
@@ -747,13 +889,22 @@ impl EditorView {
                             format_duration(self.timeline.end),
                             format_duration(range_len)
                         ))
-                        .size(11.5)
+                        .size(12.0)
+                        .strong()
                         .color(ACCENT_TEAL),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let fs_lbl = if self.fullscreen { "Küçült" } else { "Tam Ekran" };
-                        if ui.button(fs_lbl).on_hover_text("Tam Ekran (F)").clicked() {
+                        let fs_lbl = if self.fullscreen {
+                            "Küçült"
+                        } else {
+                            "Tam Ekran"
+                        };
+                        if ui
+                            .button(fs_lbl)
+                            .on_hover_text("Tam Ekran (F)")
+                            .clicked()
+                        {
                             self.fullscreen = !self.fullscreen;
                         }
                         ui.label(
@@ -787,8 +938,24 @@ impl EditorView {
                                     .filter(|s| !s.trim().is_empty())
                                     .map(ToOwned::to_owned)
                                     .unwrap_or_else(|| format!("Kanal {}", idx + 1));
-                                let m_icon = if mix.muted { "🔇" } else { "🔊" };
-                                if ui.button(m_icon).clicked() {
+                                let m_lbl = if mix.muted { "Kapalı" } else { "Açık" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(m_lbl).size(11.5).color(if mix.muted {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_PRIMARY
+                                            }),
+                                        )
+                                        .fill(if mix.muted {
+                                            BG_CARD
+                                        } else {
+                                            BG_CARD_HOVER
+                                        }),
+                                    )
+                                    .clicked()
+                                {
                                     mix.muted = !mix.muted;
                                     changed = true;
                                 }
@@ -812,9 +979,9 @@ impl EditorView {
 
                 ui.label(
                     RichText::new(
-                        "Kısayollar: Space Oynat/Duraklat · ←/→ ±1 sn · Shift+←/→ Kare · I/O Kırp · M Sessiz · F Tam Ekran · Esc Geri",
+                        "Kısayollar: Space Oynat/Duraklat · Sol/Sağ ±1 sn · Shift+Sol/Sağ Kare · I/O Kırp · M Sessiz · F Tam Ekran · Esc Geri",
                     )
-                    .size(10.5)
+                    .size(11.0)
                     .color(TEXT_MUTED),
                 );
             });
@@ -862,19 +1029,23 @@ impl EditorView {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "\"{}\" diskten kalıcı olarak silinecek.",
-                        clip_display_title(&self.clip)
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "\"{}\" diskten kalıcı olarak silinecek.",
+                            clip_display_title(&self.clip)
+                        ))
+                        .color(TEXT_PRIMARY),
+                    );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Vazgeç").clicked() {
                             self.confirm_delete = false;
                         }
-                        if ui
-                            .button(RichText::new("Sil").color(ACCENT_RED).strong())
-                            .clicked()
-                        {
+                        let del_btn = egui::Button::new(
+                            RichText::new("Sil").color(Color32::WHITE).strong(),
+                        )
+                        .fill(ACCENT_RED);
+                        if ui.add(del_btn).clicked() {
                             self.confirm_delete = false;
                             let id = self.clip.id.clone();
                             let _ = fs::remove_file(&self.clip.file_path);

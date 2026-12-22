@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use rustrec_core::{
     configure_background_command, default_socket_path, resolve_bundled_binary, AppConfig,
     ClipMetadata, IpcData, IpcRequest, IpcResponse, RecorderState,
@@ -20,7 +20,8 @@ use crate::preferences::{PreferencesModal, PrefsOutcome};
 use crate::theme::{
     apply_dark_theme, filter_and_sort_clips, format_size, group_game_counts,
     total_library_size_bytes, FilterState, SortOrder, ACCENT_RED, ACCENT_STAR, ACCENT_TEAL,
-    BG_DECK, BG_STAGE, BORDER_SUBTLE, TEXT_MUTED,
+    BG_CARD, BG_CARD_HOVER, BG_DECK, BG_DISABLED, BG_STAGE, BORDER_STRONG, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
 };
 
 enum BgMsg {
@@ -135,8 +136,9 @@ impl RustRecWinApp {
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
             if spawn_if_offline {
-                let alive = client::send_request(&sock, &IpcRequest::Ping, Duration::from_millis(300))
-                    .is_ok();
+                let alive =
+                    client::send_request(&sock, &IpcRequest::Ping, Duration::from_millis(300))
+                        .is_ok();
                 if !alive {
                     let bin = resolve_bundled_binary("rustrec");
                     let mut cmd = Command::new(&bin);
@@ -159,7 +161,7 @@ impl RustRecWinApp {
                 Ok(IpcResponse::Ok {
                     data: IpcData::ClipSaved { .. },
                 }) => {
-                    let _ = tx.send(BgMsg::Toast("Klip kaydedildi!".into()));
+                    let _ = tx.send(BgMsg::Toast("Klip kaydedildi".into()));
                 }
                 Ok(IpcResponse::Error { message }) => {
                     let _ = tx.send(BgMsg::Toast(format!("Hata: {message}")));
@@ -211,7 +213,7 @@ impl eframe::App for RustRecWinApp {
                     self.editor = None;
                     self.trigger_scan();
                 }
-                EditorOutcome::ClipUpdated(_) => {
+                EditorOutcome::ClipUpdated => {
                     self.set_toast("Klip bilgileri güncellendi");
                     self.trigger_scan();
                 }
@@ -232,38 +234,90 @@ impl eframe::App for RustRecWinApp {
             return;
         }
 
+        let (dot_color, status_text, is_rec, daemon_error) = match &self.daemon_state {
+            Some((RecorderState::Recording { .. }, secs)) => {
+                (ACCENT_RED, format!("Kayıt · {secs} sn"), true, None)
+            }
+            Some((RecorderState::Starting, _)) => {
+                (ACCENT_STAR, "Başlatılıyor…".to_string(), false, None)
+            }
+            Some((RecorderState::Error { message }, _)) => (
+                ACCENT_RED,
+                "Hata".to_string(),
+                false,
+                Some(message.clone()),
+            ),
+            Some((RecorderState::Stopped, _)) => (ACCENT_TEAL, "Hazır".to_string(), false, None),
+            None => (TEXT_MUTED, "Servis kapalı".to_string(), false, None),
+        };
+
         // Üst kompakt araç çubuğu (sol yan çubuk yok)
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(BG_DECK)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .inner_margin(Margin::symmetric(16, 10))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (dot_color, status_text, is_rec) = match &self.daemon_state {
-                        Some((RecorderState::Recording { .. }, secs)) => {
-                            (ACCENT_RED, format!("Kayıt · {secs} sn"), true)
-                        }
-                        Some((RecorderState::Starting, _)) => {
-                            (ACCENT_STAR, "Başlatılıyor…".to_string(), false)
-                        }
-                        Some((RecorderState::Error { message }, _)) => {
-                            (ACCENT_RED, format!("Hata: {message}"), false)
-                        }
-                        Some((RecorderState::Stopped, _)) => {
-                            (ACCENT_TEAL, "Hazır".to_string(), false)
-                        }
-                        None => (TEXT_MUTED, "Servis kapalı".to_string(), false),
+                    // Marka
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(logo_rect.center(), 4.5, ACCENT_TEAL);
+                    ui.label(
+                        RichText::new("RustRec")
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+
+                    ui.add_space(4.0);
+
+                    // Durum rozeti (kısa, araç çubuğunu taşırmaz)
+                    let pill_bg = if is_rec {
+                        Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x26)
+                    } else if daemon_error.is_some() {
+                        Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x22)
+                    } else {
+                        BG_CARD
                     };
+                    let pill_border = if is_rec || daemon_error.is_some() {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x90))
+                    } else {
+                        Stroke::new(1.0_f32, BORDER_SUBTLE)
+                    };
+                    egui::Frame::NONE
+                        .fill(pill_bg)
+                        .stroke(pill_border)
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (dot_rect, _) = ui
+                                    .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                                ui.label(
+                                    RichText::new(&status_text)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
 
-                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
-                    ui.label(RichText::new(status_text).strong());
+                    ui.add_space(4.0);
 
-                    let toggle_lbl = if is_rec { "Durdur" } else { "Başlat" };
-                    if ui.button(toggle_lbl).clicked() {
+                    let toggle_btn = egui::Button::new(
+                        RichText::new(if is_rec { "Durdur" } else { "Başlat" })
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    )
+                    .fill(if is_rec { BG_CARD_HOVER } else { BG_CARD })
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                    if ui.add(toggle_btn).clicked() {
                         if is_rec {
                             self.send_daemon_action(IpcRequest::StopReplay, false);
                         } else {
@@ -271,8 +325,17 @@ impl eframe::App for RustRecWinApp {
                         }
                     }
 
-                    let save_btn = egui::Button::new(RichText::new("Klip Al").strong().color(BG_STAGE))
-                        .fill(if is_rec { ACCENT_TEAL } else { Color32::from_rgb(0x3a, 0x42, 0x4e) });
+                    let save_btn = egui::Button::new(
+                        RichText::new("Klip Al")
+                            .strong()
+                            .color(if is_rec { TEXT_ON_ACCENT } else { TEXT_MUTED }),
+                    )
+                    .fill(if is_rec { ACCENT_TEAL } else { BG_DISABLED })
+                    .stroke(if is_rec {
+                        Stroke::NONE
+                    } else {
+                        Stroke::new(1.0_f32, BORDER_SUBTLE)
+                    });
                     if ui.add_enabled(is_rec, save_btn).clicked() {
                         self.send_daemon_action(IpcRequest::SaveClip { seconds: None }, false);
                     }
@@ -287,7 +350,7 @@ impl eframe::App for RustRecWinApp {
                         .clone()
                         .unwrap_or_else(|| "Tüm Oyunlar".to_string());
                     egui::ComboBox::from_id_salt("game_dd")
-                        .width(140.0)
+                        .width(136.0)
                         .selected_text(cur_game)
                         .show_ui(ui, |ui| {
                             if ui
@@ -309,8 +372,8 @@ impl eframe::App for RustRecWinApp {
                     // Arama
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.filter.query)
-                            .hint_text("Oyun, klip veya etiket ara…")
-                            .desired_width(190.0),
+                            .hint_text(RichText::new("Oyun, klip veya etiket ara…").color(TEXT_MUTED))
+                            .desired_width(185.0),
                     );
                     if search_resp.changed() {
                         self.refilter();
@@ -318,7 +381,7 @@ impl eframe::App for RustRecWinApp {
 
                     // Sıralama
                     egui::ComboBox::from_id_salt("sort_dd")
-                        .width(105.0)
+                        .width(96.0)
                         .selected_text(self.filter.sort.label())
                         .show_ui(ui, |ui| {
                             for s in [
@@ -334,15 +397,46 @@ impl eframe::App for RustRecWinApp {
                             }
                         });
 
-                    if ui
-                        .selectable_label(self.filter.favorites_only, "★ Favoriler")
-                        .clicked()
-                    {
+                    let fav_active = self.filter.favorites_only;
+                    let fav_btn = egui::Button::new(
+                        RichText::new("Favoriler").color(if fav_active {
+                            ACCENT_STAR
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    )
+                    .fill(if fav_active {
+                        Color32::from_rgba_unmultiplied(0xf5, 0xb9, 0x42, 0x26)
+                    } else {
+                        BG_CARD
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if fav_active { ACCENT_STAR } else { BORDER_SUBTLE },
+                    ));
+                    if ui.add(fav_btn).clicked() {
                         self.filter.favorites_only = !self.filter.favorites_only;
                         self.refilter();
                     }
 
-                    if ui.selectable_label(self.selection_mode, "Seç").clicked() {
+                    let sel_active = self.selection_mode;
+                    let sel_btn = egui::Button::new(
+                        RichText::new("Seç").color(if sel_active {
+                            ACCENT_TEAL
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    )
+                    .fill(if sel_active {
+                        Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 0x22)
+                    } else {
+                        BG_CARD
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if sel_active { ACCENT_TEAL } else { BORDER_SUBTLE },
+                    ));
+                    if ui.add(sel_btn).clicked() {
                         self.selection_mode = !self.selection_mode;
                         if !self.selection_mode {
                             self.selected_ids.clear();
@@ -350,7 +444,12 @@ impl eframe::App for RustRecWinApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Ayarlar").clicked() {
+                        let prefs_btn = egui::Button::new(
+                            RichText::new("Ayarlar").color(TEXT_PRIMARY).strong(),
+                        )
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                        if ui.add(prefs_btn).clicked() {
                             self.prefs = Some(PreferencesModal::new(self.config.clone()));
                         }
                         let total = total_library_size_bytes(&self.clips);
@@ -367,18 +466,47 @@ impl eframe::App for RustRecWinApp {
                 });
             });
 
+        // Hata bandı (uzun daemon hataları araç çubuğunu bozmadan aşağıda sarılır)
+        if let Some(err_msg) = daemon_error {
+            egui::TopBottomPanel::top("error_banner")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x24))
+                        .inner_margin(Margin::symmetric(16, 8))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x80))),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Kayıt hatası:")
+                                .strong()
+                                .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
+                        );
+                        ui.label(
+                            RichText::new(err_msg)
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                });
+        }
+
         // Toplu seçim çubuğu
         if !self.selected_ids.is_empty() {
             egui::TopBottomPanel::top("bulk_bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 0x20))
-                        .inner_margin(egui::Margin::symmetric(14, 6))
+                        .fill(Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 0x1e))
+                        .inner_margin(Margin::symmetric(16, 7))
                         .stroke(Stroke::new(1.0_f32, ACCENT_TEAL)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} klip seçildi", self.selected_ids.len())).strong());
+                        ui.label(
+                            RichText::new(format!("{} klip seçildi", self.selected_ids.len()))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
                         if ui.button("Tümünü Seç").clicked() {
                             for c in &self.visible_clips {
                                 self.selected_ids.insert(c.id.clone());
@@ -398,7 +526,7 @@ impl eframe::App for RustRecWinApp {
                             self.trigger_scan();
                         }
                         if ui
-                            .button(RichText::new("Seçilenleri Sil").color(ACCENT_RED))
+                            .button(RichText::new("Seçilenleri Sil").color(ACCENT_RED).strong())
                             .clicked()
                         {
                             let targets: Vec<ClipMetadata> = self
@@ -422,7 +550,7 @@ impl eframe::App for RustRecWinApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_STAGE)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
+                    .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 if let Some(ev) = show_gallery(
@@ -431,6 +559,7 @@ impl eframe::App for RustRecWinApp {
                     &self.visible_clips,
                     &self.config,
                     self.filter.sort,
+                    is_rec,
                     self.selection_mode,
                     &self.selected_ids,
                     &mut self.focused_index,
@@ -453,6 +582,9 @@ impl eframe::App for RustRecWinApp {
                         }
                         GalleryEvent::DeleteClips(targets) => {
                             self.confirm_bulk_delete = Some(targets);
+                        }
+                        GalleryEvent::StartReplay => {
+                            self.send_daemon_action(IpcRequest::StartReplay, true);
                         }
                     }
                 }
@@ -480,16 +612,20 @@ impl eframe::App for RustRecWinApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label("Seçilen klipler diskten kalıcı olarak silinecek.");
-                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Seçilen klipler diskten kalıcı olarak silinecek.")
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Vazgeç").clicked() {
                             self.confirm_bulk_delete = None;
                         }
-                        if ui
-                            .button(RichText::new("Sil").color(ACCENT_RED).strong())
-                            .clicked()
-                        {
+                        let del_btn = egui::Button::new(
+                            RichText::new("Sil").color(Color32::WHITE).strong(),
+                        )
+                        .fill(ACCENT_RED);
+                        if ui.add(del_btn).clicked() {
                             for c in &targets {
                                 let _ = fs::remove_file(&c.file_path);
                                 delete_clip_caches(&self.config, &c.id);
@@ -521,12 +657,12 @@ impl RustRecWinApp {
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(0x1f, 0x24, 0x30))
+                        .fill(BG_CARD_HOVER)
                         .stroke(Stroke::new(1.0_f32, ACCENT_TEAL))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(16, 10))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(Color32::WHITE));
+                            ui.label(RichText::new(msg).color(TEXT_PRIMARY).strong());
                         });
                 });
             ctx.request_repaint_after(Duration::from_millis(200));

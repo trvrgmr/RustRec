@@ -115,10 +115,6 @@ impl EmbeddedPlayer {
         self.position
     }
 
-    pub fn duration(&self) -> f64 {
-        self.duration
-    }
-
     pub fn is_paused(&self) -> bool {
         self.paused
     }

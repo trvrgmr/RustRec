@@ -26,10 +26,12 @@ use crate::windows_audio::{
 
 const MAX_STDERR_LINES: usize = 40;
 const SEGMENT_SECS: u32 = 2;
-const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(550);
+const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(2500);
 
 struct MonitorEnumEntry {
     info: MonitorInfo,
+    left: i32,
+    top: i32,
 }
 
 unsafe extern "system" fn monitor_enum_proc(
@@ -52,12 +54,14 @@ unsafe extern "system" fn monitor_enum_proc(
                 width,
                 height,
             },
+            left: rc.left,
+            top: rc.top,
         });
     }
     1
 }
 
-pub fn list_windows_monitors() -> Vec<MonitorInfo> {
+fn list_windows_monitor_entries() -> Vec<MonitorEnumEntry> {
     let mut entries: Vec<MonitorEnumEntry> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -68,13 +72,24 @@ pub fn list_windows_monitors() -> Vec<MonitorInfo> {
         );
     }
     if entries.is_empty() {
-        return vec![MonitorInfo {
-            name: "DISPLAY1".to_string(),
-            width: 1920,
-            height: 1080,
+        return vec![MonitorEnumEntry {
+            info: MonitorInfo {
+                name: "DISPLAY1".to_string(),
+                width: 1920,
+                height: 1080,
+            },
+            left: 0,
+            top: 0,
         }];
     }
-    entries.into_iter().map(|e| e.info).collect()
+    entries
+}
+
+pub fn list_windows_monitors() -> Vec<MonitorInfo> {
+    list_windows_monitor_entries()
+        .into_iter()
+        .map(|e| e.info)
+        .collect()
 }
 
 fn query_ffmpeg_encoders() -> Vec<String> {
@@ -330,6 +345,14 @@ impl ReplayRecorder {
                 "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse},hwdownload,format=bgra{scale_tail}"
             ));
         } else {
+            let entries = list_windows_monitor_entries();
+            let mon = match &config.recorder.capture_target {
+                CaptureTarget::Monitor(_) => entries.get(out_idx).or_else(|| entries.first()),
+                _ => entries
+                    .iter()
+                    .find(|m| m.left == 0 && m.top == 0)
+                    .or_else(|| entries.first()),
+            };
             cmd.args([
                 "-f",
                 "gdigrab",
@@ -337,9 +360,18 @@ impl ReplayRecorder {
                 &fps.to_string(),
                 "-draw_mouse",
                 &draw_mouse.to_string(),
-                "-i",
-                "desktop",
             ]);
+            if let Some(m) = mon {
+                cmd.args([
+                    "-offset_x",
+                    &m.left.to_string(),
+                    "-offset_y",
+                    &m.top.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", m.info.width, m.info.height),
+                ]);
+            }
+            cmd.args(["-i", "desktop"]);
         }
 
         for handle in &audio_handles {
@@ -413,7 +445,7 @@ impl ReplayRecorder {
 
         let pid = child.id();
         let stdin = child.stdin.take();
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_join = child.stderr.take().map(|stderr| {
             let tail = Arc::clone(&self.stderr_tail);
             thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -424,18 +456,25 @@ impl ReplayRecorder {
                         buf.push_back(line);
                     }
                 }
-            });
-        }
+            })
+        });
 
-        // Erken çıkış kontrolü (ör. ddagrab desteklenmiyorsa gdigrab'e düşülür)
+        // Erken çıkış ve ilk segment yazım kontrolü (yavaş GPU encoder hatalarını yakalar)
+        let first_seg = ring_dir.join("seg_0000.ts");
         let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 drop(audio_handles);
+                if let Some(join) = stderr_join {
+                    let _ = join.join();
+                }
                 return Err(RecorderError::ProcessExitedEarly {
                     code: status.code(),
                     stderr: self.stderr_summary(),
                 });
+            }
+            if first_seg.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
