@@ -174,10 +174,13 @@ fn candidate_encoders(codec: VideoCodec, available: &[String]) -> Vec<&'static s
 
 fn is_ddagrab_failure(err: &RecorderError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("ddagrab")
+    if lower.contains("parsed_scale_d3d11") || lower.contains("scale_d3d11") {
+        return false;
+    }
+    lower.contains("parsed_ddagrab")
+        || lower.contains("failed duplicating output")
         || lower.contains("desktop duplication")
         || lower.contains("output_idx")
-        || lower.contains("dda ")
 }
 
 fn quality_cq(preset: QualityPreset) -> u32 {
@@ -397,18 +400,16 @@ impl ReplayRecorder {
         match mode {
             CaptureMode::DdagrabD3d11 => {
                 // Zero-copy GPU hattı: 4K 60fps'de BGRA -> RAM kopyalamasını ve yüksek GPU/RAM kullanımını önler.
-                cmd.args([
-                    "-filter_threads",
-                    "1",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                ]);
+                // Doğrudan ddagrab D3D11 dokusu verilir; scale_d3d11 sadece çözünürlük değiştiğinde ve format=nv12 olmadan eklenir
+                // (format=nv12 bazı Windows sürücülerinde 0x80070057 E_INVALIDARG texture hatası verir).
+                cmd.args(["-filter_threads", "1", "-f", "lavfi", "-i"]);
                 let res = config.recorder.resolution;
                 let scale_d3d11 = if res.width > 0 && res.height > 0 {
-                    format!(",scale_d3d11=width={}:height={}:format=nv12", res.width, res.height)
+                    let w = (res.width / 2 * 2).max(2);
+                    let h = (res.height / 2 * 2).max(2);
+                    format!(",scale_d3d11=width={w}:height={h}")
                 } else {
-                    ",scale_d3d11=width=iw:height=ih:format=nv12".to_string()
+                    String::new()
                 };
                 cmd.arg(format!(
                     "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse}:output_fmt=8bit:dup_frames=1{scale_d3d11}"
