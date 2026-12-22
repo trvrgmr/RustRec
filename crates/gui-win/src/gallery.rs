@@ -17,7 +17,7 @@ use crate::theme::{
     BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
 };
 
-const MAX_HOVER_CLIPS: usize = 32;
+const MAX_HOVER_CLIPS: usize = 12;
 static HOVER_FFMPEG_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct HoverGateGuard;

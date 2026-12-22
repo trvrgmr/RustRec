@@ -180,13 +180,71 @@ fn is_ddagrab_failure(err: &RecorderError) -> bool {
         || lower.contains("dda ")
 }
 
-fn quality_qp(preset: QualityPreset) -> u32 {
+fn quality_cq(preset: QualityPreset) -> u32 {
     match preset {
-        QualityPreset::Medium => 29,
-        QualityPreset::High => 25,
-        QualityPreset::VeryHigh => 21,
-        QualityPreset::Ultra => 18,
+        QualityPreset::Medium => 25,
+        QualityPreset::High => 20,
+        QualityPreset::VeryHigh => 17,
+        QualityPreset::Ultra => 14,
     }
+}
+
+fn max_bitrate_mbps(config: &AppConfig) -> u32 {
+    let target_w = if config.recorder.resolution.width > 0 {
+        config.recorder.resolution.width
+    } else {
+        list_windows_monitor_entries()
+            .get(monitor_output_idx(&config.recorder.capture_target))
+            .map(|m| m.info.width)
+            .unwrap_or(1920)
+    };
+    let base = if target_w >= 3840 {
+        60
+    } else if target_w >= 2560 {
+        35
+    } else {
+        22
+    };
+    match config.recorder.quality {
+        QualityPreset::Medium => (base * 2) / 3,
+        QualityPreset::High => base,
+        QualityPreset::VeryHigh => (base * 5) / 4,
+        QualityPreset::Ultra => (base * 3) / 2,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureMode {
+    DdagrabD3d11,
+    DdagrabCpu,
+    Gdigrab,
+}
+
+fn supports_d3d11_input(encoder: &str) -> bool {
+    encoder.ends_with("_nvenc") || encoder.ends_with("_amf")
+}
+
+fn probe_duration_secs(path: &Path) -> Option<f64> {
+    let ffprobe = resolve_bundled_binary("ffprobe");
+    let mut cmd = Command::new(&ffprobe);
+    configure_background_command(&mut cmd);
+    let out = cmd
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn monitor_output_idx(target: &CaptureTarget) -> usize {
@@ -300,7 +358,7 @@ impl ReplayRecorder {
         &mut self,
         config: &AppConfig,
         ring_dir: &Path,
-        use_ddagrab: bool,
+        mode: CaptureMode,
         encoder: &str,
     ) -> Result<u32, RecorderError> {
         if let Ok(mut buf) = self.stderr_tail.lock() {
@@ -326,52 +384,79 @@ impl ReplayRecorder {
         let fps = config.recorder.fps;
         let out_idx = monitor_output_idx(&config.recorder.capture_target);
         let draw_mouse = if config.recorder.record_cursor { 1 } else { 0 };
-        let qp = quality_qp(config.recorder.quality);
+        let cq = quality_cq(config.recorder.quality);
+        let maxrate_m = max_bitrate_mbps(config);
+        let maxrate = format!("{maxrate_m}M");
+        let bufsize = format!("{}M", maxrate_m * 2);
         let wrap = ((config.recorder.replay_seconds / SEGMENT_SECS) + 4).max(8);
 
         let mut cmd = Command::new(&self.binary);
         configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error"]);
 
-        if use_ddagrab {
-            cmd.args(["-f", "lavfi", "-i"]);
-            let res = config.recorder.resolution;
-            let scale_tail = if res.width > 0 && res.height > 0 {
-                format!(",scale={}:{}", res.width, res.height)
-            } else {
-                String::new()
-            };
-            cmd.arg(format!(
-                "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse},hwdownload,format=bgra{scale_tail}"
-            ));
-        } else {
-            let entries = list_windows_monitor_entries();
-            let mon = match &config.recorder.capture_target {
-                CaptureTarget::Monitor(_) => entries.get(out_idx).or_else(|| entries.first()),
-                _ => entries
-                    .iter()
-                    .find(|m| m.left == 0 && m.top == 0)
-                    .or_else(|| entries.first()),
-            };
-            cmd.args([
-                "-f",
-                "gdigrab",
-                "-framerate",
-                &fps.to_string(),
-                "-draw_mouse",
-                &draw_mouse.to_string(),
-            ]);
-            if let Some(m) = mon {
+        match mode {
+            CaptureMode::DdagrabD3d11 => {
+                // Zero-copy GPU hattı: 4K 60fps'de BGRA -> RAM kopyalamasını ve yüksek GPU/RAM kullanımını önler.
                 cmd.args([
-                    "-offset_x",
-                    &m.left.to_string(),
-                    "-offset_y",
-                    &m.top.to_string(),
-                    "-video_size",
-                    &format!("{}x{}", m.info.width, m.info.height),
+                    "-filter_threads",
+                    "1",
+                    "-f",
+                    "lavfi",
+                    "-i",
                 ]);
+                let res = config.recorder.resolution;
+                let scale_d3d11 = if res.width > 0 && res.height > 0 {
+                    format!(",scale_d3d11=width={}:height={}:format=nv12", res.width, res.height)
+                } else {
+                    ",scale_d3d11=width=iw:height=ih:format=nv12".to_string()
+                };
+                cmd.arg(format!(
+                    "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse}:output_fmt=8bit:dup_frames=1{scale_d3d11}"
+                ));
             }
-            cmd.args(["-i", "desktop"]);
+            CaptureMode::DdagrabCpu => {
+                cmd.args(["-filter_threads", "1", "-threads", "2", "-f", "lavfi", "-i"]);
+                let res = config.recorder.resolution;
+                let scale_tail = if res.width > 0 && res.height > 0 {
+                    format!(",scale={}:{}", res.width, res.height)
+                } else {
+                    String::new()
+                };
+                cmd.arg(format!(
+                    "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse}:output_fmt=8bit:dup_frames=1,hwdownload,format=bgra{scale_tail}"
+                ));
+            }
+            CaptureMode::Gdigrab => {
+                let entries = list_windows_monitor_entries();
+                let mon = match &config.recorder.capture_target {
+                    CaptureTarget::Monitor(_) => entries.get(out_idx).or_else(|| entries.first()),
+                    _ => entries
+                        .iter()
+                        .find(|m| m.left == 0 && m.top == 0)
+                        .or_else(|| entries.first()),
+                };
+                cmd.args([
+                    "-threads",
+                    "2",
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &fps.to_string(),
+                    "-draw_mouse",
+                    &draw_mouse.to_string(),
+                ]);
+                if let Some(m) = mon {
+                    cmd.args([
+                        "-offset_x",
+                        &m.left.to_string(),
+                        "-offset_y",
+                        &m.top.to_string(),
+                        "-video_size",
+                        &format!("{}x{}", m.info.width, m.info.height),
+                    ]);
+                }
+                cmd.args(["-i", "desktop"]);
+            }
         }
 
         for handle in &audio_handles {
@@ -392,25 +477,92 @@ impl ReplayRecorder {
             cmd.args(["-map", &format!("{}:a:0", i + 1)]);
         }
 
-        if !use_ddagrab {
+        if mode == CaptureMode::Gdigrab {
             let res = config.recorder.resolution;
             if res.width > 0 && res.height > 0 {
                 cmd.args(["-vf", &format!("scale={}:{}", res.width, res.height)]);
             }
         }
 
+        // Gerçek zamana kilitli 2 saniyelik ana kare (keyframe) aralığı: FPS düşse bile segmentler 2 sn kalır.
+        let kf_expr = format!("expr:gte(t,n_forced*{SEGMENT_SECS})");
         let gop = (fps * SEGMENT_SECS).max(30).to_string();
-        cmd.args(["-c:v", encoder, "-g", &gop, "-keyint_min", &gop]);
+        cmd.args([
+            "-fps_mode",
+            "cfr",
+            "-c:v",
+            encoder,
+            "-g",
+            &gop,
+            "-keyint_min",
+            &gop,
+            "-force_key_frames",
+            &kf_expr,
+        ]);
+
         if encoder.ends_with("_nvenc") {
-            cmd.args(["-preset", "p4", "-rc", "constqp", "-qp", &qp.to_string()]);
+            cmd.args([
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                &cq.to_string(),
+                "-b:v",
+                "0",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+                "-forced-idr",
+                "1",
+            ]);
         } else if encoder.ends_with("_amf") {
-            cmd.args(["-quality", "speed", "-rc", "cqp", "-qp_i", &qp.to_string(), "-qp_p", &qp.to_string()]);
+            cmd.args([
+                "-quality",
+                "balanced",
+                "-rc",
+                "qvbr",
+                "-qvbr_quality_level",
+                &cq.to_string(),
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
         } else if encoder.ends_with("_qsv") {
-            cmd.args(["-preset", "veryfast", "-global_quality", &qp.to_string()]);
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                &cq.to_string(),
+                "-look_ahead",
+                "0",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
         } else {
-            cmd.args(["-preset", "ultrafast", "-crf", &qp.to_string()]);
+            cmd.args([
+                "-preset",
+                "superfast",
+                "-crf",
+                &cq.to_string(),
+                "-sc_threshold",
+                "0",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
         }
-        cmd.args(["-pix_fmt", "yuv420p"]);
+
+        if mode != CaptureMode::DdagrabD3d11 {
+            cmd.args(["-pix_fmt", "yuv420p"]);
+        }
 
         if !audio_handles.is_empty() {
             let bitrate = format!("{}k", config.audio.audio_bitrate_kbps.max(64));
@@ -503,14 +655,27 @@ impl ReplayRecorder {
         self.replay_seconds = config.recorder.replay_seconds;
 
         let mut last_err: Option<RecorderError> = None;
-        for use_ddagrab in [true, false] {
+        for mode in [
+            CaptureMode::DdagrabD3d11,
+            CaptureMode::DdagrabCpu,
+            CaptureMode::Gdigrab,
+        ] {
             for &encoder in &candidates {
-                match self.launch_ffmpeg(config, &ring_dir, use_ddagrab, encoder) {
-                    Ok(pid) => return Ok(pid),
+                if mode == CaptureMode::DdagrabD3d11 && !supports_d3d11_input(encoder) {
+                    continue;
+                }
+                match self.launch_ffmpeg(config, &ring_dir, mode, encoder) {
+                    Ok(pid) => {
+                        tracing::info!(?mode, encoder, pid, "Windows kayıt motoru başlatıldı");
+                        return Ok(pid);
+                    }
                     Err(err) => {
-                        let ddag_failed = use_ddagrab && is_ddagrab_failure(&err);
+                        let ddag_failed = matches!(
+                            mode,
+                            CaptureMode::DdagrabD3d11 | CaptureMode::DdagrabCpu
+                        ) && is_ddagrab_failure(&err);
                         tracing::warn!(
-                            use_ddagrab,
+                            ?mode,
                             encoder,
                             error = %err,
                             "FFmpeg başlatılamadı; sonraki seçenek deneniyor"
@@ -571,8 +736,24 @@ impl ReplayRecorder {
             ));
         }
 
-        let start_idx = segments.len().saturating_sub(max_segments);
-        let chosen: Vec<PathBuf> = segments[start_idx..].iter().map(|(_, p)| p.clone()).collect();
+        let newest_mtime = segments.last().map(|(t, _)| *t).unwrap();
+        let cutoff = newest_mtime
+            .checked_sub(Duration::from_secs(u64::from(target_secs) + u64::from(SEGMENT_SECS) + 1));
+        let time_filtered: Vec<(SystemTime, PathBuf)> = match cutoff {
+            Some(c) => segments
+                .iter()
+                .filter(|(t, _)| *t >= c)
+                .cloned()
+                .collect(),
+            None => segments.clone(),
+        };
+        let pool = if time_filtered.is_empty() {
+            &segments
+        } else {
+            &time_filtered
+        };
+        let start_idx = pool.len().saturating_sub(max_segments);
+        let chosen: Vec<PathBuf> = pool[start_idx..].iter().map(|(_, p)| p.clone()).collect();
 
         let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
         let list_path = out_dir.join(format!(".concat_{stamp}.txt"));
@@ -605,6 +786,29 @@ impl ReplayRecorder {
                 code: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
+        }
+
+        // Emniyet kemeri: FPS düşüşü nedeniyle segmentler uzamışsa klibin son `target_secs` saniyesini kes.
+        if let Some(actual_secs) = probe_duration_secs(&out_path) {
+            if actual_secs > f64::from(target_secs) + 2.5 {
+                let trim_path = out_dir.join(format!(".trim_{stamp}.mp4"));
+                let sseof = format!("-{target_secs}");
+                let mut trim_cmd = Command::new(&self.binary);
+                configure_background_command(&mut trim_cmd);
+                let trim_out = trim_cmd
+                    .args(["-y", "-v", "error", "-sseof", &sseof, "-i"])
+                    .arg(&out_path)
+                    .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+                    .arg(&trim_path)
+                    .output();
+                if let Ok(o) = trim_out {
+                    if o.status.success() && trim_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                        let _ = fs::rename(&trim_path, &out_path);
+                    } else {
+                        let _ = fs::remove_file(&trim_path);
+                    }
+                }
+            }
         }
 
         Ok(Some(out_path))

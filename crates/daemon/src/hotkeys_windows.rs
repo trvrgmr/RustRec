@@ -1,17 +1,21 @@
 use std::mem;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustrec_core::AppConfig;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WM_DESTROY, WM_HOTKEY,
-    WM_USER, WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, WH_KEYBOARD_LL,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WM_USER, WNDCLASSW,
 };
 
 use crate::hotkeys::parse_hotkey;
@@ -21,14 +25,90 @@ const HOTKEY_ID_SAVE: i32 = 1;
 const HOTKEY_ID_TOGGLE: i32 = 2;
 const WM_RELOAD_HOTKEYS: u32 = WM_USER + 101;
 const WM_QUIT_HOTKEYS: u32 = WM_USER + 102;
+const DEBOUNCE_MS: u64 = 500;
+
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
+
+#[derive(Clone, Copy, Debug)]
+struct BoundHotkey {
+    id: i32,
+    vk: u32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    super_key: bool,
+}
 
 static HOTKEY_SERVICE: OnceLock<Mutex<Option<Arc<DaemonService>>>> = OnceLock::new();
+static BOUND_HOTKEYS: OnceLock<Mutex<Vec<BoundHotkey>>> = OnceLock::new();
+static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn should_fire(slot: &AtomicU64) -> bool {
+    let now = now_ms();
+    let prev = slot.load(Ordering::Acquire);
+    if now.saturating_sub(prev) < DEBOUNCE_MS {
+        return false;
+    }
+    slot.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn register_all(hwnd: HWND, cfg: &AppConfig) {
+fn build_bindings(cfg: &AppConfig) -> Vec<BoundHotkey> {
+    let mut out = Vec::new();
+    for (id, raw) in [
+        (HOTKEY_ID_SAVE, cfg.hotkeys.save_clip.as_str()),
+        (HOTKEY_ID_TOGGLE, cfg.hotkeys.toggle_replay.as_str()),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(spec) = parse_hotkey(trimmed) else {
+            tracing::warn!(hotkey = %trimmed, "Geçersiz Windows kısayolu atlandı");
+            continue;
+        };
+        let Some((vk, _mods)) = spec.win32_vk_and_mods() else {
+            tracing::warn!(hotkey = %trimmed, "Windows sanal tuş karşılığı bulunamadı");
+            continue;
+        };
+        out.push(BoundHotkey {
+            id,
+            vk,
+            ctrl: spec.ctrl,
+            alt: spec.alt,
+            shift: spec.shift,
+            super_key: spec.super_key,
+        });
+    }
+    out
+}
+
+fn update_bound_hotkeys(cfg: &AppConfig) {
+    let bindings = build_bindings(cfg);
+    let slot = BOUND_HOTKEYS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = bindings;
+    }
+}
+
+fn register_fallback_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     unsafe {
         UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
         UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
@@ -43,20 +123,89 @@ fn register_all(hwnd: HWND, cfg: &AppConfig) {
             continue;
         }
         let Ok(spec) = parse_hotkey(trimmed) else {
-            tracing::warn!(hotkey = %trimmed, "Geçersiz Windows kısayolu atlandı");
             continue;
         };
         let Some((vk, mods)) = spec.win32_vk_and_mods() else {
-            tracing::warn!(hotkey = %trimmed, "Windows sanal tuş karşılığı bulunamadı");
             continue;
         };
         let ok = unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) };
         if ok != 0 {
-            tracing::info!(hotkey = %trimmed, id, "Windows global kısayolu kaydedildi");
+            tracing::info!(hotkey = %trimmed, id, "Windows RegisterHotKey yedeği kaydedildi");
         } else {
-            tracing::warn!(hotkey = %trimmed, id, "Windows global kısayolu kaydedilemedi (başka uygulama kullanıyor olabilir)");
+            tracing::warn!(
+                hotkey = %trimmed,
+                id,
+                "Windows RegisterHotKey yedeği kaydedilemedi (başka uygulama kullanıyor olabilir)"
+            );
         }
     }
+}
+
+fn trigger_hotkey_action(id: i32) {
+    let gate = match id {
+        HOTKEY_ID_SAVE => &LAST_SAVE_MS,
+        HOTKEY_ID_TOGGLE => &LAST_TOGGLE_MS,
+        _ => return,
+    };
+    if !should_fire(gate) {
+        return;
+    }
+
+    let service = HOTKEY_SERVICE
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
+    if let Some(svc) = service {
+        match id {
+            HOTKEY_ID_SAVE => {
+                thread::spawn(move || {
+                    if let Err(err) = svc.save_clip(None) {
+                        tracing::error!(error = %err, "Kısayolla klip kaydedilemedi");
+                    }
+                });
+            }
+            HOTKEY_ID_TOGGLE => {
+                thread::spawn(move || {
+                    if let Err(err) = svc.toggle_replay() {
+                        tracing::error!(error = %err, "Kısayolla replay değiştirilemedi");
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe fn is_key_down(vk: i32) -> bool {
+    (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+}
+
+unsafe extern "system" fn ll_keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode >= 0 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
+        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0 || is_key_down(VK_MENU);
+        let ctrl_down = is_key_down(VK_CONTROL);
+        let shift_down = is_key_down(VK_SHIFT);
+        let win_down = is_key_down(VK_LWIN) || is_key_down(VK_RWIN);
+
+        let matched = BOUND_HOTKEYS.get().and_then(|slot| {
+            slot.lock().ok().and_then(|list| {
+                list.iter()
+                    .find(|b| {
+                        b.vk == kb.vkCode
+                            && b.alt == alt_down
+                            && b.ctrl == ctrl_down
+                            && b.shift == shift_down
+                            && b.super_key == win_down
+                    })
+                    .map(|b| b.id)
+            })
+        });
+
+        if let Some(id) = matched {
+            trigger_hotkey_action(id);
+        }
+    }
+    CallNextHookEx(ptr::null_mut(), ncode, wparam, lparam)
 }
 
 unsafe extern "system" fn hotkey_wnd_proc(
@@ -67,28 +216,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            let service = HOTKEY_SERVICE
-                .get()
-                .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
-            if let Some(svc) = service {
-                match wparam as i32 {
-                    HOTKEY_ID_SAVE => {
-                        thread::spawn(move || {
-                            if let Err(err) = svc.save_clip(None) {
-                                tracing::error!(error = %err, "Kısayolla klip kaydedilemedi");
-                            }
-                        });
-                    }
-                    HOTKEY_ID_TOGGLE => {
-                        thread::spawn(move || {
-                            if let Err(err) = svc.toggle_replay() {
-                                tracing::error!(error = %err, "Kısayolla replay değiştirilemedi");
-                            }
-                        });
-                    }
-                    _ => {}
-                }
-            }
+            trigger_hotkey_action(wparam as i32);
             0
         }
         WM_RELOAD_HOTKEYS => {
@@ -97,7 +225,10 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
             if let Some(svc) = service {
                 let cfg = svc.config_snapshot();
-                register_all(hwnd, &cfg);
+                update_bound_hotkeys(&cfg);
+                if !HOOK_ACTIVE.load(Ordering::Acquire) {
+                    register_fallback_hotkeys(hwnd, &cfg);
+                }
             }
             0
         }
@@ -120,6 +251,9 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(Arc::clone(&service));
     }
+
+    let initial_cfg = service.config_snapshot();
+    update_bound_hotkeys(&initial_cfg);
 
     let (tx, rx) = std::sync::mpsc::channel::<isize>();
 
@@ -158,13 +292,14 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
     thread::Builder::new()
         .name("win-hotkeys".to_string())
         .spawn(move || unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
             let class_name = to_wide_null("RustRecHotkeyWindowClass");
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(hotkey_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
-                hInstance: ptr::null_mut(),
+                hInstance: hinst,
                 hIcon: ptr::null_mut(),
                 hCursor: ptr::null_mut(),
                 hbrBackground: ptr::null_mut(),
@@ -185,7 +320,7 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
                 0,
                 HWND_MESSAGE,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                hinst,
                 ptr::null(),
             );
             if hwnd.is_null() {
@@ -195,13 +330,30 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
             }
             let _ = tx.send(hwnd as isize);
 
-            let cfg = service.config_snapshot();
-            register_all(hwnd, &cfg);
+            // WH_KEYBOARD_LL: oyunlar veya NVIDIA ShadowPlay Alt+F10'u tutsa bile global tuşları yakalar.
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0);
+            if !hook.is_null() {
+                HOOK_ACTIVE.store(true, Ordering::Release);
+                tracing::info!(
+                    save = %initial_cfg.hotkeys.save_clip,
+                    toggle = %initial_cfg.hotkeys.toggle_replay,
+                    "Windows WH_KEYBOARD_LL global kısayol kancası etkinleştirildi"
+                );
+            } else {
+                HOOK_ACTIVE.store(false, Ordering::Release);
+                tracing::warn!("WH_KEYBOARD_LL kurulamadı; RegisterHotKey yedeği kullanılıyor");
+                register_fallback_hotkeys(hwnd, &initial_cfg);
+            }
 
             let mut msg: MSG = mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            HOOK_ACTIVE.store(false, Ordering::Release);
+            if !hook.is_null() {
+                UnhookWindowsHookEx(hook);
             }
         })
         .ok();

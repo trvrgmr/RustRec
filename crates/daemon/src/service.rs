@@ -187,11 +187,16 @@ impl DaemonService {
         let cfg = self.config_snapshot();
         let before = SystemTime::now();
 
+        #[cfg(windows)]
+        let save_seconds = seconds.or(Some(cfg.recorder.replay_seconds));
+        #[cfg(not(windows))]
+        let save_seconds = seconds;
+
         let saved_opt = self
             .recorder
             .lock()
             .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?
-            .save_replay(seconds, Duration::from_secs(20))?;
+            .save_replay(save_seconds, Duration::from_secs(20))?;
 
         let raw_path = match saved_opt {
             Some(path) => path,
