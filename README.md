@@ -58,6 +58,8 @@ Kaldırmak için (ayarlar ve klipler korunur):
 
 Taşınabilir klasörde `rustrec-gui.exe`, `rustrec.exe`, statik `ffmpeg.exe` ve `ffprobe.exe` aynı dizinde bulunur. Kurulum gerekmez; doğrudan `rustrec-gui.exe` dosyasını çalıştırın.
 
+> **SmartScreen notu:** Kod imzalama onayı tamamlanana kadar Windows ilk açılışta *"Bilinmeyen yayıncı"* uyarısı gösterebilir. **Ek bilgi → Yine de çalıştır** diyebilir veya ZIP dosyasını çıkarmadan önce PowerShell'de `Unblock-File .\rustrec-windows-x64.zip` çalıştırabilirsiniz.
+
 Linux üzerinden `cargo-xwin` ile çapraz derlemek için:
 
 ```bash
@@ -100,6 +102,11 @@ crates/
 
 ---
 
+## Kod İmzalama ve Gizlilik
+
+- Windows sürüm derlemeleri [GitHub Actions](.github/workflows/release-windows.yml) üzerinden doğrudan açık kaynak koddan üretilir.
+- Ücretsiz kod imzalama başvurusu ve politikası: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) (SignPath.io / SignPath Foundation).
+
 ## Lisans
 
-`MIT OR Apache-2.0`
+[MIT](LICENSE-MIT) veya [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`)
