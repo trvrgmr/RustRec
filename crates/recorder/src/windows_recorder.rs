@@ -26,7 +26,7 @@ use crate::windows_audio::{
 
 const MAX_STDERR_LINES: usize = 40;
 const SEGMENT_SECS: u32 = 2;
-const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(2500);
+const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(4500);
 
 struct MonitorEnumEntry {
     info: MonitorInfo,
@@ -540,6 +540,8 @@ impl ReplayRecorder {
                 &cq.to_string(),
                 "-look_ahead",
                 "0",
+                "-forced_idr",
+                "1",
                 "-maxrate",
                 &maxrate,
                 "-bufsize",
@@ -561,7 +563,13 @@ impl ReplayRecorder {
         }
 
         if mode != CaptureMode::DdagrabD3d11 {
-            cmd.args(["-pix_fmt", "yuv420p"]);
+            // Intel QSV yalnızca nv12/qsv destekler; yuv420p bazı sürücülerde akışı kilitler.
+            let pix_fmt = if encoder.ends_with("_qsv") {
+                "nv12"
+            } else {
+                "yuv420p"
+            };
+            cmd.args(["-pix_fmt", pix_fmt]);
         }
 
         if !audio_handles.is_empty() {
@@ -611,8 +619,9 @@ impl ReplayRecorder {
             })
         });
 
-        // Erken çıkış ve ilk segment yazım kontrolü (yavaş GPU encoder hatalarını yakalar)
+        // Erken çıkış ve ilk segment yazım kontrolü (yavaş veya kilitlenen GPU encoder'ları yakalar)
         let first_seg = ring_dir.join("seg_0000.ts");
+        let mut first_seg_ready = false;
         let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
@@ -626,9 +635,26 @@ impl ReplayRecorder {
                 });
             }
             if first_seg.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                first_seg_ready = true;
                 break;
             }
             thread::sleep(Duration::from_millis(25));
+        }
+
+        if !first_seg_ready {
+            // FFmpeg kapanmadı ama hiç segment de yazamadı (ör. QSV/ddagrab kilitlenmesi):
+            // süreci sonlandır ve bir sonraki yakalama/encoder yedeğine geç.
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(audio_handles);
+            if let Some(join) = stderr_join {
+                let _ = join.join();
+            }
+            let detail = self.stderr_summary();
+            return Err(RecorderError::ProcessExitedEarly {
+                code: None,
+                stderr: format!("ilk segment zamanında yazılamadı ({detail})"),
+            });
         }
 
         self.child = Some(child);
@@ -731,9 +757,13 @@ impl ReplayRecorder {
             segments.pop();
         }
         if segments.is_empty() {
-            return Err(RecorderError::IpcError(
-                "Henüz yeterli kayıt segmenti birikmedi (birkaç saniye bekleyin)".to_string(),
-            ));
+            let detail = self.stderr_summary();
+            let msg = if detail == "çıktı yok" {
+                "Henüz yeterli kayıt segmenti birikmedi (birkaç saniye bekleyin)".to_string()
+            } else {
+                format!("Henüz kayıt segmenti oluşmadı: {detail}")
+            };
+            return Err(RecorderError::IpcError(msg));
         }
 
         let newest_mtime = segments.last().map(|(t, _)| *t).unwrap();

@@ -32,7 +32,12 @@ pub enum RecorderError {
     #[error("IPC soketi yapılandırılmamış")]
     IpcNotConfigured,
 
+    #[cfg(not(windows))]
     #[error("GSR IPC hatası: {0}")]
+    IpcError(String),
+
+    #[cfg(windows)]
+    #[error("Kayıt hatası: {0}")]
     IpcError(String),
 
     #[error("Kayıt süreci beklenmedik şekilde kapandı (çıkış kodu: {code:?}): {stderr}")]
