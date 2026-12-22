@@ -140,24 +140,29 @@ pub fn query_windows_system_info() -> Result<SystemCapabilities, RecorderError> 
     })
 }
 
-fn pick_video_encoder(codec: VideoCodec, available: &[String]) -> &'static str {
-    let candidates: &[&str] = match codec {
+fn candidate_encoders(codec: VideoCodec, available: &[String]) -> Vec<&'static str> {
+    let preferred: &[&str] = match codec {
         VideoCodec::Hevc => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx264"],
         VideoCodec::Av1 => &["av1_nvenc", "av1_amf", "av1_qsv", "libx264"],
-        VideoCodec::H264 | VideoCodec::Auto => &[
-            "h264_nvenc",
-            "h264_amf",
-            "h264_qsv",
-            "hevc_nvenc",
-            "libx264",
-        ],
+        VideoCodec::H264 | VideoCodec::Auto => &["h264_nvenc", "h264_amf", "h264_qsv", "libx264"],
     };
-    for &c in candidates {
-        if available.iter().any(|a| a == c) {
-            return c;
-        }
+    let mut list: Vec<&'static str> = preferred
+        .iter()
+        .copied()
+        .filter(|c| available.iter().any(|a| a == c))
+        .collect();
+    if !list.contains(&"libx264") {
+        list.push("libx264");
     }
-    "libx264"
+    list
+}
+
+fn is_ddagrab_failure(err: &RecorderError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("ddagrab")
+        || lower.contains("desktop duplication")
+        || lower.contains("output_idx")
+        || lower.contains("dda ")
 }
 
 fn quality_qp(preset: QualityPreset) -> u32 {
@@ -339,8 +344,6 @@ impl ReplayRecorder {
 
         for handle in &audio_handles {
             cmd.args([
-                "-thread_queue_size",
-                "1024",
                 "-f",
                 "s16le",
                 "-ar",
@@ -454,29 +457,39 @@ impl ReplayRecorder {
         fs::create_dir_all(&opts.output_dir)?;
         let ring_dir = opts.output_dir.join("ring");
         let encoders = query_ffmpeg_encoders();
-        let encoder = pick_video_encoder(config.recorder.codec, &encoders);
+        let candidates = candidate_encoders(config.recorder.codec, &encoders);
 
         self.output_dir = Some(opts.output_dir.clone());
         self.ring_dir = Some(ring_dir.clone());
         self.replay_seconds = config.recorder.replay_seconds;
 
-        match self.launch_ffmpeg(config, &ring_dir, true, encoder) {
-            Ok(pid) => Ok(pid),
-            Err(ddag_err) => {
-                tracing::warn!(error = %ddag_err, "ddagrab başarısız oldu; gdigrab deneniyor");
-                match self.launch_ffmpeg(config, &ring_dir, false, encoder) {
-                    Ok(pid) => Ok(pid),
-                    Err(gdi_err) if encoder != "libx264" => {
-                        tracing::warn!(error = %gdi_err, "GPU encoder başarısız; libx264 deneniyor");
-                        self.launch_ffmpeg(config, &ring_dir, false, "libx264")
-                    }
-                    Err(e) => {
-                        self.last_error = Some(e.to_string());
-                        Err(e)
+        let mut last_err: Option<RecorderError> = None;
+        for use_ddagrab in [true, false] {
+            for &encoder in &candidates {
+                match self.launch_ffmpeg(config, &ring_dir, use_ddagrab, encoder) {
+                    Ok(pid) => return Ok(pid),
+                    Err(err) => {
+                        let ddag_failed = use_ddagrab && is_ddagrab_failure(&err);
+                        tracing::warn!(
+                            use_ddagrab,
+                            encoder,
+                            error = %err,
+                            "FFmpeg başlatılamadı; sonraki seçenek deneniyor"
+                        );
+                        last_err = Some(err);
+                        if ddag_failed {
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        let err = last_err.unwrap_or_else(|| {
+            RecorderError::IpcError("Hiçbir video yakalama/encoder kombinasyonu başlatılamadı".to_string())
+        });
+        self.last_error = Some(err.to_string());
+        Err(err)
     }
 
     pub fn save_replay(
@@ -528,7 +541,10 @@ impl ReplayRecorder {
 
         let mut list_file = File::create(&list_path)?;
         for seg in &chosen {
-            let escaped = seg.to_string_lossy().replace('\'', "'\\''");
+            let escaped = seg
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('\'', "'\\''");
             writeln!(list_file, "file '{escaped}'")?;
         }
         drop(list_file);
@@ -538,7 +554,7 @@ impl ReplayRecorder {
         let output = cmd
             .args(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list_path)
-            .args(["-c", "copy", "-movflags", "+faststart"])
+            .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
             .arg(&out_path)
             .output()?;
         let _ = fs::remove_file(&list_path);

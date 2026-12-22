@@ -501,18 +501,21 @@ fn run_audio_pipe(
             .collect();
         let mut idx = 0usize;
 
+        const WHDR_DONE: u32 = 0x01;
+        const WHDR_PREPARED: u32 = 0x02;
+
         while !stop.load(Ordering::Acquire) {
-            if headers[idx].dwFlags & 0x01 == 0 && headers[idx].dwFlags & 0x02 != 0 {
+            if headers[idx].dwFlags & WHDR_PREPARED != 0 {
+                if headers[idx].dwFlags & WHDR_DONE == 0 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 waveOutUnprepareHeader(
                     hwo,
                     &mut headers[idx],
                     std::mem::size_of::<WAVEHDR>() as u32,
                 );
                 headers[idx].dwFlags = 0;
-            }
-            if headers[idx].dwFlags & 0x02 != 0 {
-                thread::sleep(Duration::from_millis(5));
-                continue;
             }
 
             let mut filled = 0usize;
