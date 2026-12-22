@@ -15,11 +15,25 @@ use crate::thumbnail::{
     clip_id_for_path, generate_thumbnail, thumbnail_path_for, DEFAULT_THUMB_WIDTH,
 };
 
-const EXDEV: i32 = 18;
 const SUPPORTED_EXTENSIONS: [&str; 2] = ["mp4", "mkv"];
 static LIB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Aynı dosya sisteminde `rename`, farklı dosya sistemlerinde (`EXDEV`) atomik kopyala + sil yapar.
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        err.kind() == std::io::ErrorKind::CrossesDevices
+            || err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+    }
+    #[cfg(not(windows))]
+    {
+        const EXDEV: i32 = 18;
+        err.kind() == std::io::ErrorKind::CrossesDevices
+            || err.raw_os_error() == Some(EXDEV)
+    }
+}
+
+/// Aynı dosya sisteminde `rename`, farklı dosya sistemlerinde (`EXDEV` / Windows `ERROR_NOT_SAME_DEVICE`) atomik kopyala + sil yapar.
 pub fn move_file_safely(src: &Path, dst: &Path) -> Result<(), MediaError> {
     let parent = dst
         .parent()
@@ -29,7 +43,7 @@ pub fn move_file_safely(src: &Path, dst: &Path) -> Result<(), MediaError> {
 
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(err) if err.raw_os_error() == Some(EXDEV) => {
+        Err(err) if is_cross_device_error(&err) => {
             let file_name = dst
                 .file_name()
                 .and_then(|n| n.to_str())
