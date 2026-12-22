@@ -61,7 +61,15 @@ unsafe extern "system" fn monitor_enum_proc(
     1
 }
 
+fn ensure_dpi_aware() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    });
+}
+
 fn list_windows_monitor_entries() -> Vec<MonitorEnumEntry> {
+    ensure_dpi_aware();
     let mut entries: Vec<MonitorEnumEntry> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -185,10 +193,10 @@ fn is_ddagrab_failure(err: &RecorderError) -> bool {
 
 fn quality_cq(preset: QualityPreset) -> u32 {
     match preset {
-        QualityPreset::Medium => 25,
-        QualityPreset::High => 20,
-        QualityPreset::VeryHigh => 17,
-        QualityPreset::Ultra => 14,
+        QualityPreset::Medium => 23,
+        QualityPreset::High => 19,
+        QualityPreset::VeryHigh => 16,
+        QualityPreset::Ultra => 13,
     }
 }
 
@@ -504,7 +512,7 @@ impl ReplayRecorder {
         if encoder.ends_with("_nvenc") {
             cmd.args([
                 "-preset",
-                "p4",
+                "p5",
                 "-tune",
                 "hq",
                 "-rc",
@@ -513,6 +521,10 @@ impl ReplayRecorder {
                 &cq.to_string(),
                 "-b:v",
                 "0",
+                "-spatial-aq",
+                "1",
+                "-temporal-aq",
+                "1",
                 "-maxrate",
                 &maxrate,
                 "-bufsize",
@@ -523,7 +535,7 @@ impl ReplayRecorder {
         } else if encoder.ends_with("_amf") {
             cmd.args([
                 "-quality",
-                "balanced",
+                "quality",
                 "-rc",
                 "qvbr",
                 "-qvbr_quality_level",
@@ -536,7 +548,7 @@ impl ReplayRecorder {
         } else if encoder.ends_with("_qsv") {
             cmd.args([
                 "-preset",
-                "veryfast",
+                "faster",
                 "-global_quality",
                 &cq.to_string(),
                 "-look_ahead",
@@ -551,7 +563,7 @@ impl ReplayRecorder {
         } else {
             cmd.args([
                 "-preset",
-                "superfast",
+                "veryfast",
                 "-crf",
                 &cq.to_string(),
                 "-sc_threshold",

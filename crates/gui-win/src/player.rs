@@ -10,9 +10,8 @@ use eframe::egui;
 use rustrec_core::{configure_background_command, resolve_bundled_binary};
 use rustrec_media::{build_mixed_audio_filter, AudioChannelMix};
 
-const MAX_PREVIEW_W: u32 = 960;
-const MAX_PREVIEW_H: u32 = 540;
-const PREVIEW_FPS: u32 = 30;
+const MAX_PREVIEW_W: u32 = 1920;
+const MAX_PREVIEW_H: u32 = 1080;
 const AUDIO_SR: u32 = 48_000;
 const AUDIO_CHANNELS: u32 = 2;
 
@@ -58,6 +57,7 @@ pub struct EmbeddedPlayer {
     path: PathBuf,
     width: u32,
     height: u32,
+    preview_fps: u32,
     duration: f64,
     audio_stream_count: usize,
     position: f64,
@@ -79,15 +79,22 @@ impl EmbeddedPlayer {
         path: PathBuf,
         src_w: u32,
         src_h: u32,
+        src_fps: f64,
         duration: f64,
         mixes: Vec<AudioChannelMix>,
         audio_stream_count: usize,
     ) -> Self {
         let (width, height) = compute_preview_size(src_w, src_h);
+        let preview_fps = if src_fps.is_finite() && src_fps > 1.0 {
+            src_fps.clamp(24.0, 60.0).round() as u32
+        } else {
+            60
+        };
         let mut player = Self {
             path,
             width,
             height,
+            preview_fps,
             duration: duration.max(0.0),
             audio_stream_count,
             position: 0.0,
@@ -208,24 +215,23 @@ impl EmbeddedPlayer {
                 self.paused = true;
                 self.stop_session();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                let wait_ms = (1000 / self.preview_fps.max(1)).clamp(12, 33);
+                ctx.request_repaint_after(Duration::from_millis(u64::from(wait_ms)));
             }
         }
 
-        let new_frame = {
-            let guard = self.frame_slot.lock().ok();
-            guard.and_then(|g| {
-                let f = g.as_ref()?;
-                if f.seq > self.last_uploaded_seq {
-                    Some((f.width, f.height, f.rgba.clone(), f.seq))
-                } else {
-                    None
-                }
-            })
-        };
+        // Sıfır-klonlama swap: 1080p RGBA kareyi bellek kopyalamadan çek.
+        let new_frame = self.frame_slot.lock().ok().and_then(|mut g| {
+            let f = g.as_ref()?;
+            if f.seq > self.last_uploaded_seq {
+                g.take()
+            } else {
+                None
+            }
+        });
 
-        if let Some((w, h, rgba, seq)) = new_frame {
-            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        if let Some(frame) = new_frame {
+            let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
             match self.texture.as_mut() {
                 Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
                 None => {
@@ -236,7 +242,7 @@ impl EmbeddedPlayer {
                     ));
                 }
             }
-            self.last_uploaded_seq = seq;
+            self.last_uploaded_seq = frame.seq;
         }
 
         self.texture.as_ref()
@@ -254,6 +260,7 @@ impl EmbeddedPlayer {
         let path = self.path.clone();
         let w = self.width;
         let h = self.height;
+        let preview_fps = self.preview_fps;
         let speed = self.speed;
         let slot = Arc::clone(&self.frame_slot);
         let stop_v = Arc::clone(&stop);
@@ -266,6 +273,7 @@ impl EmbeddedPlayer {
                     start_secs,
                     w,
                     h,
+                    preview_fps,
                     speed,
                     play_continuous,
                     stop_v,
@@ -312,6 +320,7 @@ fn run_video_pipe(
     start_secs: f64,
     w: u32,
     h: u32,
+    preview_fps: u32,
     speed: f64,
     continuous: bool,
     stop: Arc<AtomicBool>,
@@ -323,16 +332,16 @@ fn run_video_pipe(
     let vf = if continuous {
         if (speed - 1.0).abs() > 0.01 {
             format!(
-                "setpts=PTS/{speed:.3},fps={PREVIEW_FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0d0f12"
+                "setpts=PTS/{speed:.3},fps={preview_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
             )
         } else {
             format!(
-                "fps={PREVIEW_FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0d0f12"
+                "fps={preview_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
             )
         }
     } else {
         format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0d0f12"
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
         )
     };
 
@@ -340,6 +349,8 @@ fn run_video_pipe(
         "-hide_banner",
         "-v",
         "error",
+        "-hwaccel",
+        "auto",
         "-threads",
         "2",
         "-ss",
@@ -367,22 +378,28 @@ fn run_video_pipe(
 
     let frame_bytes = (w as usize) * (h as usize) * 4;
     let mut buf = vec![0u8; frame_bytes];
-    let frame_interval = Duration::from_secs_f64(1.0 / PREVIEW_FPS as f64);
+    let frame_interval = Duration::from_secs_f64(1.0 / preview_fps.max(1) as f64);
     let start_wall = Instant::now();
     let mut frame_idx: u64 = 0;
+    let mut seq: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
         if stdout.read_exact(&mut buf).is_err() {
             break;
         }
         frame_idx += 1;
+        seq += 1;
         if let Ok(mut guard) = slot.lock() {
-            let next_seq = guard.as_ref().map_or(1, |f| f.seq + 1);
+            let next_buf = match guard.take() {
+                Some(old) => old.rgba,
+                None => vec![0u8; frame_bytes],
+            };
+            let ready = std::mem::replace(&mut buf, next_buf);
             *guard = Some(SharedFrame {
                 width: w as usize,
                 height: h as usize,
-                rgba: buf.clone(),
-                seq: next_seq,
+                rgba: ready,
+                seq,
             });
         }
         if !continuous {

@@ -89,6 +89,7 @@ impl EditorView {
             clip.file_path.clone(),
             clip.width,
             clip.height,
+            clip.fps,
             clip.duration_secs,
             mixes.clone(),
             clip.audio_streams.len(),
