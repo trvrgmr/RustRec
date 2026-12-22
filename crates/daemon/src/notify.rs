@@ -1,8 +1,10 @@
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+#[cfg(unix)]
 use zbus::zvariant::Value;
 
 /// Verilen ses dosyası uzantısına göre tercih edilen yerel ses oynatıcı komut adaylarını döndürür.
@@ -59,11 +61,42 @@ pub fn play_notification_sound(path: &Path) -> Result<(), String> {
         return Err(format!("Bildirim ses dosyası bulunamadı: {}", path.display()));
     }
 
+    #[cfg(windows)]
+    {
+        let is_wav = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+        if is_wav {
+            use windows_sys::Win32::Media::Audio::{
+                PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_SYNC,
+            };
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ok = unsafe {
+                PlaySoundW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    SND_FILENAME | SND_SYNC | SND_NODEFAULT,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+        }
+    }
+
     let candidates = select_sound_player_candidates(path);
     let mut errors = Vec::new();
 
     for (bin, args) in candidates {
-        match Command::new(bin)
+        let resolved = rustrec_core::resolve_bundled_binary(bin);
+        let mut cmd = Command::new(&resolved);
+        rustrec_core::configure_background_command(&mut cmd);
+        match cmd
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -130,6 +163,7 @@ pub fn send_clip_saved_notification(
     }
 }
 
+#[cfg(unix)]
 fn dispatch_notification(summary: &str, body: &str, icon: Option<&str>, suppress_sound: bool) {
     let summary = summary.to_string();
     let body = body.to_string();
@@ -175,6 +209,15 @@ fn dispatch_notification(summary: &str, body: &str, icon: Option<&str>, suppress
     }
 }
 
+#[cfg(windows)]
+fn dispatch_notification(summary: &str, body: &str, _icon: Option<&str>, _suppress_sound: bool) {
+    crate::tray_windows::show_balloon_notification(summary, body);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn dispatch_notification(_summary: &str, _body: &str, _icon: Option<&str>, _suppress_sound: bool) {}
+
+#[cfg(unix)]
 async fn send_notification_async(
     summary: &str,
     body: &str,

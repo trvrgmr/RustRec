@@ -4,9 +4,21 @@ use chrono::{DateTime, Local};
 
 const FALLBACK_NAME: &str = "Desktop";
 const FORBIDDEN_CHARS: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_windows_reserved(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim();
+    WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+}
 
 /// Klasör ve dosya adlarında güvenli olacak şekilde program adını temizler.
-/// Boş kalırsa `"Desktop"` döner.
+/// Boş kalırsa `"Desktop"` döner. Windows ayrılmış aygıt adları (`CON`, `NUL`, vb.)
+/// güvenli hale getirilir ve sonda nokta/boşluk bırakılmaz.
 pub fn sanitize_name(raw: &str) -> String {
     let filtered: String = raw
         .chars()
@@ -20,19 +32,25 @@ pub fn sanitize_name(raw: &str) -> String {
         .collect();
 
     let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_start_matches('.').trim();
+    let trimmed = collapsed
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim();
 
     if trimmed.is_empty() {
         FALLBACK_NAME.to_string()
+    } else if is_windows_reserved(trimmed) {
+        format!("{trimmed}_app")
     } else {
         trimmed.to_string()
     }
 }
 
-/// Klip dosya adı gövdesini üretir: `<ProgramAdı>-GG<sep>AA<sep>YY-SS:DD`.
+/// Klip dosya adı gövdesini üretir.
 ///
-/// Linux dosya sistemlerinde `/` karakteri klasör ayırıcısı olduğundan
-/// dosya adında varsayılan olarak `-` kullanılır (ör. `CS2-21-12-26-23:04`).
+/// Linux'ta `<ProgramAdı>-GG<sep>AA<sep>YY-SS:DD` biçimi kullanılır.
+/// Windows'ta `:` dosya adında yasak olduğundan saat ayırıcısı olarak `date_sep`
+/// (`-` veya `.`) kullanılır (ör. `CS2-21-12-26-23-04`).
 pub fn format_clip_stem(program_name: &str, timestamp: DateTime<Local>, date_sep: &str) -> String {
     let sanitized = sanitize_name(program_name);
     let date_part = format!(
@@ -43,7 +61,10 @@ pub fn format_clip_stem(program_name: &str, timestamp: DateTime<Local>, date_sep
         date_sep,
         timestamp.format("%y")
     );
-    let time_part = timestamp.format("%H:%M");
+    #[cfg(windows)]
+    let time_part = format!("{}{date_sep}{}", timestamp.format("%H"), timestamp.format("%M"));
+    #[cfg(not(windows))]
+    let time_part = timestamp.format("%H:%M").to_string();
     format!("{sanitized}-{date_part}-{time_part}")
 }
 
@@ -101,17 +122,32 @@ mod tests {
         assert_eq!(sanitize_name("Counter-Strike 2"), "Counter-Strike 2");
         assert_eq!(sanitize_name("   ///...  "), "Desktop");
         assert_eq!(sanitize_name(""), "Desktop");
+        assert_eq!(sanitize_name("CON"), "CON_app");
+        assert_eq!(sanitize_name("nul.txt"), "nul.txt_app");
+        assert_eq!(sanitize_name("Game... "), "Game");
     }
 
     #[test]
     fn format_clip_stem_uses_day_month_short_year_and_time() {
         let ts = sample_time();
-        assert_eq!(format_clip_stem("CS2", ts, "-"), "CS2-21-12-26-21:30");
-        assert_eq!(format_clip_stem("CS2", ts, "."), "CS2-21.12.26-21:30");
-        assert_eq!(
-            format_clip_stem("Hollow: Knight", ts, "-"),
-            "Hollow Knight-21-12-26-21:30"
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(format_clip_stem("CS2", ts, "-"), "CS2-21-12-26-21-30");
+            assert_eq!(format_clip_stem("CS2", ts, "."), "CS2-21.12.26-21.30");
+            assert_eq!(
+                format_clip_stem("Hollow: Knight", ts, "-"),
+                "Hollow Knight-21-12-26-21-30"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(format_clip_stem("CS2", ts, "-"), "CS2-21-12-26-21:30");
+            assert_eq!(format_clip_stem("CS2", ts, "."), "CS2-21.12.26-21:30");
+            assert_eq!(
+                format_clip_stem("Hollow: Knight", ts, "-"),
+                "Hollow Knight-21-12-26-21:30"
+            );
+        }
     }
 
     #[test]

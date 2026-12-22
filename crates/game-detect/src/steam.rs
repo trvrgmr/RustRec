@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 const MAX_PARENT_TRAVERSAL: usize = 8;
 
 /// Pencere sınıfından (`steam_app_<id>`) Steam App ID çıkarır.
@@ -42,7 +43,9 @@ pub fn parse_ppid_from_proc_stat(stat: &str) -> Option<u32> {
     (ppid > 0).then_some(ppid)
 }
 
-/// Verilen PID'den başlayıp üst süreçlere (en fazla 8 seviye) tırmanarak Steam App ID arar.
+/// Verilen PID'den başlayıp Steam App ID arar.
+/// Linux'ta `/proc/<pid>/environ` üst süreç taraması, Windows'ta exe yolu -> Steam manifest eşleşmesi kullanılır.
+#[cfg(unix)]
 pub fn find_steam_app_id_for_pid(pid: u32) -> Option<u32> {
     let mut current = pid;
     let mut visited = HashSet::new();
@@ -69,6 +72,62 @@ pub fn find_steam_app_id_for_pid(pid: u32) -> Option<u32> {
         current = ppid;
     }
 
+    None
+}
+
+#[cfg(windows)]
+pub fn find_steam_app_id_for_pid(pid: u32) -> Option<u32> {
+    let exe_path = crate::windows::query_process_exe_path(pid)?;
+    let exe_norm = exe_path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let roots = default_steam_roots();
+    for lib in collect_steam_libraries(&roots) {
+        let steamapps = lib.join("steamapps");
+        let Ok(entries) = fs::read_dir(&steamapps) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("appmanifest_") || !name_str.ends_with(".acf") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Some(installdir) = parse_vdf_key_values(&content, "installdir")
+                .into_iter()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let game_dir = steamapps.join("common").join(&installdir);
+            let game_norm = game_dir
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            let prefix = if game_norm.ends_with('\\') {
+                game_norm
+            } else {
+                format!("{game_norm}\\")
+            };
+            if exe_norm.starts_with(&prefix) {
+                if let Some(id_str) = parse_vdf_key_values(&content, "appid").into_iter().next() {
+                    if let Ok(id) = id_str.trim().parse::<u32>() {
+                        if id > 0 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn find_steam_app_id_for_pid(_pid: u32) -> Option<u32> {
     None
 }
 
@@ -122,6 +181,7 @@ pub fn parse_appmanifest_name(content: &str) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
+#[cfg(unix)]
 pub fn default_steam_roots() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -134,9 +194,51 @@ pub fn default_steam_roots() -> Vec<PathBuf> {
     ]
 }
 
-/// Verilen Steam kökleri ve içlerindeki `libraryfolders.vdf` kütüphanelerinde
-/// `steamapps/appmanifest_<app_id>.acf` dosyasını arayarak çevrimdışı oyun adını çözer.
-pub fn lookup_steam_game_name_in_roots(app_id: u32, steam_roots: &[PathBuf]) -> Option<String> {
+#[cfg(windows)]
+pub fn default_steam_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(path) = read_windows_steam_path() {
+        roots.push(path);
+    }
+    roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+    roots.push(PathBuf::from(r"C:\Program Files\Steam"));
+    roots
+}
+
+#[cfg(windows)]
+fn read_windows_steam_path() -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let subkey: Vec<u16> = "Software\\Valve\\Steam\0".encode_utf16().collect();
+    let value: Vec<u16> = "SteamPath\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 512];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS || byte_len < 2 {
+        return None;
+    }
+    let char_len = (byte_len as usize / 2).saturating_sub(1);
+    let raw = String::from_utf16_lossy(&buf[..char_len]).trim().to_string();
+    (!raw.is_empty()).then(|| PathBuf::from(raw.replace('/', "\\")))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn default_steam_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn collect_steam_libraries(steam_roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut libraries = Vec::new();
     let mut seen = HashSet::new();
 
@@ -163,6 +265,13 @@ pub fn lookup_steam_game_name_in_roots(app_id: u32, steam_roots: &[PathBuf]) -> 
             }
         }
     }
+    libraries
+}
+
+/// Verilen Steam kökleri ve içlerindeki `libraryfolders.vdf` kütüphanelerinde
+/// `steamapps/appmanifest_<app_id>.acf` dosyasını arayarak çevrimdışı oyun adını çözer.
+pub fn lookup_steam_game_name_in_roots(app_id: u32, steam_roots: &[PathBuf]) -> Option<String> {
+    let libraries = collect_steam_libraries(steam_roots);
 
     let manifest_name = format!("appmanifest_{app_id}.acf");
     for lib in libraries {

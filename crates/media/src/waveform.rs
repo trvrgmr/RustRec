@@ -105,7 +105,10 @@ pub fn extract_waveform_peaks(
 
     fs::create_dir_all(cache_dir)?;
 
-    let output = Command::new(FFMPEG_BIN)
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
+    let output = cmd
         .args(["-v", "error", "-threads", "1", "-i"])
         .arg(ffmpeg_path_arg(video_path))
         .args(["-vn", "-ac", "1", "-ar", "2000", "-f", "s16le", "pipe:1"])
@@ -171,7 +174,9 @@ fn run_filmstrip_ffmpeg(
     count: usize,
     nokey_only: bool,
 ) -> Result<Vec<PathBuf>, MediaError> {
-    let mut cmd = Command::new(FFMPEG_BIN);
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
     cmd.args(["-y", "-v", "error", "-threads", "1"]);
     if nokey_only {
         cmd.args(["-skip_frame", "nokey"]);

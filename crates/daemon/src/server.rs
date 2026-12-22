@@ -1,11 +1,13 @@
+#[cfg(unix)]
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustrec_core::{IpcData, IpcRequest, IpcResponse};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
 use crate::client;
 use crate::error::DaemonError;
@@ -14,6 +16,7 @@ use crate::service::DaemonService;
 const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
 pub async fn run_ipc_server(
     socket_path: PathBuf,
     service: Arc<DaemonService>,
@@ -74,11 +77,72 @@ pub async fn run_ipc_server(
     Ok(())
 }
 
-async fn handle_connection(
-    stream: UnixStream,
+#[cfg(windows)]
+pub async fn run_ipc_server(
+    socket_path: PathBuf,
     service: Arc<DaemonService>,
 ) -> Result<(), DaemonError> {
-    let (read_half, mut write_half) = stream.into_split();
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_name = socket_path.to_string_lossy().into_owned();
+    let probe_sock = socket_path.clone();
+    let alive = tokio::task::spawn_blocking(move || {
+        client::send_request(&probe_sock, &IpcRequest::Ping, Duration::from_millis(300)).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if alive {
+        return Err(DaemonError::AlreadyRunning(socket_path));
+    }
+
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+    tracing::info!(pipe = %pipe_name, "Windows Named Pipe IPC sunucusu dinliyor");
+
+    let mut shutdown_rx = service.subscribe_shutdown();
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    tracing::info!("IPC sunucusu kapanış sinyali aldı");
+                    break;
+                }
+            }
+            connected = server.connect() => {
+                if let Err(err) = connected {
+                    tracing::warn!(error = %err, "Named pipe connect hatası");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let next_server = match ServerOptions::new().create(&pipe_name) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Yeni named pipe örneği oluşturulamadı");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let client_pipe = std::mem::replace(&mut server, next_server);
+                let svc = Arc::clone(&service);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_connection(client_pipe, svc).await {
+                        tracing::debug!(error = %err, "IPC bağlantısı hatayla sonlandı");
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_connection<S>(stream: S, service: Arc<DaemonService>) -> Result<(), DaemonError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
     let mut line = String::new();
 

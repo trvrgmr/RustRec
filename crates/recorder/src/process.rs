@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};

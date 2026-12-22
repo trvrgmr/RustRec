@@ -164,6 +164,59 @@ impl HotkeySpec {
         }
         mask
     }
+
+    /// Win32 `RegisterHotKey` için `(vk_code, mod_flags)` çiftini döner.
+    /// `MOD_ALT = 0x1`, `MOD_CONTROL = 0x2`, `MOD_SHIFT = 0x4`, `MOD_WIN = 0x8`.
+    pub fn win32_vk_and_mods(&self) -> Option<(u32, u32)> {
+        let lower = self.key.to_ascii_lowercase();
+        let vk = if let Some(rest) = lower.strip_prefix('f') {
+            if let Ok(num) = rest.parse::<u32>() {
+                if (1..=12).contains(&num) {
+                    0x6F + num // VK_F1 = 0x70 .. VK_F12 = 0x7B
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        } else if lower.len() == 1 {
+            let b = lower.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                u32::from(b.to_ascii_uppercase()) // 'A'..='Z' = 0x41..=0x5A
+            } else if b.is_ascii_digit() {
+                u32::from(b) // '0'..='9' = 0x30..=0x39
+            } else {
+                return None;
+            }
+        } else {
+            match lower.as_str() {
+                "print" | "printscreen" | "sysrq" => 0x2C, // VK_SNAPSHOT
+                "insert" => 0x2D,                          // VK_INSERT
+                "delete" => 0x2E,                          // VK_DELETE
+                "pause" | "break" => 0x13,                 // VK_PAUSE
+                "home" => 0x24,                            // VK_HOME
+                "end" => 0x23,                             // VK_END
+                "page_up" | "pageup" => 0x21,              // VK_PRIOR
+                "page_down" | "pagedown" => 0x22,          // VK_NEXT
+                _ => return None,
+            }
+        };
+
+        let mut mods = 0u32;
+        if self.alt {
+            mods |= 0x0001;
+        }
+        if self.ctrl {
+            mods |= 0x0002;
+        }
+        if self.shift {
+            mods |= 0x0004;
+        }
+        if self.super_key {
+            mods |= 0x0008;
+        }
+        Some((vk, mods))
+    }
 }
 
 fn normalize_named_key(key: &str) -> String {

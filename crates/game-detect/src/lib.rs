@@ -1,8 +1,12 @@
 //! Active window detection and offline Steam App ID resolution.
 
+#[cfg(unix)]
 pub mod hyprland;
 pub mod steam;
 pub mod window;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(unix)]
 pub mod x11;
 
 use std::path::PathBuf;

@@ -3,13 +3,21 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{ClipMetadata, RecorderState};
+#[cfg(not(windows))]
 use crate::APP_NAME;
 
 pub fn default_socket_path() -> PathBuf {
-    dirs::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(APP_NAME)
-        .join("daemon.sock")
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"\\.\pipe\rustrec-daemon")
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::runtime_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(APP_NAME)
+            .join("daemon.sock")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

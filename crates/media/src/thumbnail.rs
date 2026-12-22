@@ -41,7 +41,10 @@ fn run_ffmpeg_thumb(
     let ts = format!("{timestamp_secs:.3}");
     let scale = format!("scale={max_width}:-2");
 
-    let output = Command::new(FFMPEG_BIN)
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
+    let output = cmd
         .args(["-y", "-v", "error", "-ss", &ts, "-i"])
         .arg(ffmpeg_path_arg(video_path))
         .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3"])

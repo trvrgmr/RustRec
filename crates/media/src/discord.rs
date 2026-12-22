@@ -356,6 +356,7 @@ pub fn export_for_discord(
     let mut pass1_args = common_video.clone();
     pass1_args.extend(["-map".to_string(), "0:v:0".to_string()]);
     pass1_args.extend(video_enc.iter().cloned());
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     pass1_args.extend([
         "-pass".to_string(),
         "1".to_string(),
@@ -364,7 +365,7 @@ pub fn export_for_discord(
         "-an".to_string(),
         "-f".to_string(),
         "null".to_string(),
-        "/dev/null".to_string(),
+        null_sink.to_string(),
     ]);
 
     let pass1_res = run_ffmpeg_with_progress(&pass1_args, duration, cancel, |p| {

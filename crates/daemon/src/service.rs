@@ -237,12 +237,7 @@ impl DaemonService {
     }
 
     pub fn open_gui(&self) {
-        let sibling_gui = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("rustrec-gui")))
-            .filter(|p| p.exists());
-
-        let cmd = sibling_gui.unwrap_or_else(|| PathBuf::from("rustrec-gui"));
+        let cmd = rustrec_core::resolve_bundled_binary("rustrec-gui");
         match Command::new(&cmd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

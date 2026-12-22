@@ -11,7 +11,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 x11rb.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

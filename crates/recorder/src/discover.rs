@@ -1,7 +1,11 @@
+#[cfg(unix)]
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::Write;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustrec_core::VideoCodec;
@@ -10,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::args::format_audio_source;
 use crate::error::RecorderError;
 
+#[cfg(unix)]
 const DEFAULT_GSR_BIN: &str = "gpu-screen-recorder";
+#[cfg(unix)]
 static DISCOVER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +167,7 @@ pub fn parse_application_audio_output(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn run_gsr_query(arg: &str) -> Result<String, RecorderError> {
     let output = Command::new(DEFAULT_GSR_BIN).arg(arg).output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -181,6 +188,7 @@ fn run_gsr_query(arg: &str) -> Result<String, RecorderError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[cfg(unix)]
 pub fn query_gsr_version() -> Result<String, RecorderError> {
     let stdout = run_gsr_query("--version")?;
     stdout
@@ -195,11 +203,18 @@ pub fn query_gsr_version() -> Result<String, RecorderError> {
         })
 }
 
+#[cfg(unix)]
 pub fn query_system_info() -> Result<SystemCapabilities, RecorderError> {
     let stdout = run_gsr_query("--info")?;
     Ok(parse_info_output(&stdout))
 }
 
+#[cfg(windows)]
+pub fn query_system_info() -> Result<SystemCapabilities, RecorderError> {
+    crate::windows_recorder::query_windows_system_info()
+}
+
+#[cfg(unix)]
 pub fn query_system_info_cached(cache_path: &Path) -> Result<SystemCapabilities, RecorderError> {
     let version = query_gsr_version()?;
 
@@ -248,19 +263,42 @@ pub fn query_system_info_cached(cache_path: &Path) -> Result<SystemCapabilities,
     Ok(caps)
 }
 
+#[cfg(windows)]
+pub fn query_system_info_cached(_cache_path: &Path) -> Result<SystemCapabilities, RecorderError> {
+    crate::windows_recorder::query_windows_system_info()
+}
+
+#[cfg(unix)]
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, RecorderError> {
     let stdout = run_gsr_query("--list-monitors")?;
     Ok(parse_monitors_output(&stdout))
 }
 
+#[cfg(windows)]
+pub fn list_monitors() -> Result<Vec<MonitorInfo>, RecorderError> {
+    Ok(crate::windows_recorder::list_windows_monitors())
+}
+
+#[cfg(unix)]
 pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, RecorderError> {
     let stdout = run_gsr_query("--list-audio-devices")?;
     Ok(parse_audio_devices_output(&stdout))
 }
 
+#[cfg(windows)]
+pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, RecorderError> {
+    Ok(crate::windows_audio::list_audio_devices())
+}
+
+#[cfg(unix)]
 pub fn list_application_audio() -> Result<Vec<String>, RecorderError> {
     let stdout = run_gsr_query("--list-application-audio")?;
     Ok(parse_application_audio_output(&stdout))
+}
+
+#[cfg(windows)]
+pub fn list_application_audio() -> Result<Vec<String>, RecorderError> {
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

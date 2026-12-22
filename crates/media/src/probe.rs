@@ -161,7 +161,10 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<ProbeRe
 pub fn probe_video(path: &Path) -> Result<ProbeResult, MediaError> {
     let fallback_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    let output = Command::new(FFPROBE_BIN)
+    let ffprobe = rustrec_core::resolve_bundled_binary(FFPROBE_BIN);
+    let mut cmd = Command::new(&ffprobe);
+    rustrec_core::configure_background_command(&mut cmd);
+    let output = cmd
         .args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(ffmpeg_path_arg(path))
         .output()

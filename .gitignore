@@ -1,4 +1,5 @@
 /target
+/dist
 *.mp4
 *.mkv
 .DS_Store

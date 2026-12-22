@@ -1,9 +1,13 @@
+#[cfg(unix)]
 use std::env;
+#[cfg(unix)]
 use std::process::Command;
 
 use rustrec_core::sanitize_name;
+#[cfg(unix)]
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::{hyprland, x11};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +18,8 @@ pub struct ActiveWindow {
 }
 
 /// Çalışan masaüstü ortamına göre aktif pencereyi algılar.
-/// Sıra: Hyprland -> Sway -> X11 (`x11rb`).
+/// Linux: Hyprland -> Sway -> X11 (`x11rb`). Windows: Win32 `GetForegroundWindow`.
+#[cfg(unix)]
 pub fn detect_active_window() -> Option<ActiveWindow> {
     let is_hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
         || env::var("XDG_CURRENT_DESKTOP")
@@ -42,6 +47,17 @@ pub fn detect_active_window() -> Option<ActiveWindow> {
     None
 }
 
+#[cfg(windows)]
+pub fn detect_active_window() -> Option<ActiveWindow> {
+    crate::windows::detect_windows_window()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn detect_active_window() -> Option<ActiveWindow> {
+    None
+}
+
+#[cfg(unix)]
 fn detect_sway_window() -> Option<ActiveWindow> {
     let output = Command::new("swaymsg")
         .args(["-t", "get_tree"])
@@ -54,6 +70,7 @@ fn detect_sway_window() -> Option<ActiveWindow> {
     find_sway_focused(&root)
 }
 
+#[cfg(unix)]
 fn find_sway_focused(node: &Value) -> Option<ActiveWindow> {
     if node.get("focused").and_then(Value::as_bool) == Some(true) {
         let app_id = node

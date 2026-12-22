@@ -10,15 +10,24 @@ use crate::error::MediaError;
 
 const FFMPEG_BIN: &str = "ffmpeg";
 
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// `ffmpeg` ve `ffprobe` komutlarında göreceli yollardaki `:` karakterinin URL protokolü
 /// olarak yorumlanmasını önler (`CS2-21-12-26-23:04.mp4` -> `./CS2-21-12-26-23:04.mp4`).
+/// Windows sürücü harfli mutlak yollar (`C:\...`) olduğu gibi bırakılır.
 pub(crate) fn ffmpeg_path_arg(path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let raw = path.to_string_lossy();
+    if path.is_absolute() || is_windows_drive_path(&raw) {
         return path.to_path_buf();
     }
-    let has_colon_before_slash = path
-        .to_string_lossy()
-        .split('/')
+    let has_colon_before_slash = raw
+        .split(['/', '\\'])
         .next()
         .is_some_and(|first| first.contains(':'));
     if has_colon_before_slash {
@@ -53,7 +62,10 @@ pub fn run_ffmpeg_with_progress(
         return Err(MediaError::Cancelled);
     }
 
-    let mut child = Command::new(FFMPEG_BIN)
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
+    let mut child = cmd
         .args(["-progress", "pipe:1", "-nostats", "-v", "error"])
         .args(args)
         .stdin(Stdio::null())

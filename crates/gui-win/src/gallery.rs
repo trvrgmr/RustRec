@@ -1,0 +1,522 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use rustrec_core::{AppConfig, ClipMetadata};
+use rustrec_media::{extract_filmstrip_frames, filmstrip_cache_dir, DEFAULT_HOVER_FRAMES};
+
+use crate::theme::{
+    clip_display_title, format_clip_datetime, format_duration, format_size, group_clips_by_date,
+    SortOrder, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BORDER_SUBTLE, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
+
+const MAX_HOVER_CLIPS: usize = 32;
+static HOVER_FFMPEG_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct HoverGateGuard;
+impl Drop for HoverGateGuard {
+    fn drop(&mut self) {
+        HOVER_FFMPEG_BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub enum GalleryEvent {
+    OpenClip(ClipMetadata),
+    ToggleFavorite(ClipMetadata),
+    ToggleSelect(String),
+    DeleteClips(Vec<ClipMetadata>),
+}
+
+pub struct GalleryCache {
+    thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    hover_frames: HashMap<String, Vec<egui::TextureHandle>>,
+    hover_order: VecDeque<String>,
+    in_flight: HashSet<String>,
+    hover_rx: Vec<(String, mpsc::Receiver<Vec<PathBuf>>)>,
+    hovered_clip: Option<(String, Instant)>,
+}
+
+impl Default for GalleryCache {
+    fn default() -> Self {
+        Self {
+            thumbs: HashMap::new(),
+            hover_frames: HashMap::new(),
+            hover_order: VecDeque::new(),
+            in_flight: HashSet::new(),
+            hover_rx: Vec::new(),
+            hovered_clip: None,
+        }
+    }
+}
+
+impl GalleryCache {
+    pub fn retain_clips(&mut self, active_ids: &HashSet<String>) {
+        self.thumbs.retain(|k, _| active_ids.contains(k));
+        self.hover_frames.retain(|k, _| active_ids.contains(k));
+        self.hover_order.retain(|k| active_ids.contains(k));
+    }
+
+    pub fn evict_clip(&mut self, id: &str) {
+        self.thumbs.remove(id);
+        self.hover_frames.remove(id);
+        self.hover_order.retain(|k| k != id);
+    }
+
+    fn poll_hover_results(&mut self, ctx: &egui::Context) {
+        let mut remaining = Vec::new();
+        for (id, rx) in self.hover_rx.drain(..) {
+            match rx.try_recv() {
+                Ok(paths) => {
+                    self.in_flight.remove(&id);
+                    let mut textures = Vec::new();
+                    for (i, p) in paths.iter().enumerate() {
+                        if let Ok(img) = image::open(p) {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            textures.push(ctx.load_texture(
+                                format!("hover_{id}_{i}"),
+                                ci,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    if !textures.is_empty() {
+                        if self.hover_order.len() >= MAX_HOVER_CLIPS {
+                            if let Some(old) = self.hover_order.pop_front() {
+                                self.hover_frames.remove(&old);
+                            }
+                        }
+                        self.hover_order.push_back(id.clone());
+                        self.hover_frames.insert(id, textures);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    remaining.push((id, rx));
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.in_flight.remove(&id);
+                }
+            }
+        }
+        self.hover_rx = remaining;
+    }
+
+    fn thumb_for(&mut self, ctx: &egui::Context, clip: &ClipMetadata) -> Option<&egui::TextureHandle> {
+        if !self.thumbs.contains_key(&clip.id) {
+            let loaded = clip.thumbnail_path.as_deref().and_then(|p| {
+                let img = image::open(p).ok()?;
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                Some(ctx.load_texture(
+                    format!("thumb_{}", clip.id),
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ))
+            });
+            self.thumbs.insert(clip.id.clone(), loaded);
+        }
+        self.thumbs.get(&clip.id).and_then(Option::as_ref)
+    }
+
+    fn maybe_start_hover_extract(&mut self, clip: &ClipMetadata, config: &AppConfig) {
+        if self.hover_frames.contains_key(&clip.id) || self.in_flight.contains(&clip.id) {
+            return;
+        }
+        let now = Instant::now();
+        match &self.hovered_clip {
+            Some((id, since)) if id == &clip.id => {
+                if now.duration_since(*since) < Duration::from_millis(220) {
+                    return;
+                }
+            }
+            _ => {
+                self.hovered_clip = Some((clip.id.clone(), now));
+                return;
+            }
+        }
+        if HOVER_FFMPEG_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.in_flight.insert(clip.id.clone());
+        let (tx, rx) = mpsc::channel();
+        let path = clip.file_path.clone();
+        let id = clip.id.clone();
+        let dur = clip.duration_secs;
+        let cache_dir = filmstrip_cache_dir(config);
+        thread::spawn(move || {
+            let _guard = HoverGateGuard;
+            let frames = extract_filmstrip_frames(&path, &cache_dir, &id, dur, DEFAULT_HOVER_FRAMES)
+                .unwrap_or_default();
+            let _ = tx.send(frames);
+        });
+        self.hover_rx.push((clip.id.clone(), rx));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_gallery(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    visible: &[ClipMetadata],
+    config: &AppConfig,
+    sort: SortOrder,
+    selection_mode: bool,
+    selected_ids: &HashSet<String>,
+    focused_index: &mut Option<usize>,
+    cache: &mut GalleryCache,
+) -> Option<GalleryEvent> {
+    cache.poll_hover_results(ctx);
+
+    let mut event: Option<GalleryEvent> = None;
+
+    if visible.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Henüz klip yok").size(18.0).strong());
+                ui.label(
+                    RichText::new("Kayıt başlatıp kısayol tuşuna basarak ilk klibinizi alın.")
+                        .color(TEXT_MUTED),
+                );
+            });
+        });
+        return None;
+    }
+
+    // Klavye navigasyonu
+    if !ctx.wants_keyboard_input() {
+        let len = visible.len();
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                let next = match *focused_index {
+                    None => 0,
+                    Some(c) => c.saturating_sub(1),
+                };
+                *focused_index = Some(next);
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                let next = match *focused_index {
+                    None => 0,
+                    Some(c) => (c + 1).min(len - 1),
+                };
+                *focused_index = Some(next);
+            } else if i.key_pressed(egui::Key::ArrowUp) {
+                let next = match *focused_index {
+                    None => 0,
+                    Some(c) => c.saturating_sub(4),
+                };
+                *focused_index = Some(next);
+            } else if i.key_pressed(egui::Key::ArrowDown) {
+                let next = match *focused_index {
+                    None => 0,
+                    Some(c) => (c + 4).min(len - 1),
+                };
+                *focused_index = Some(next);
+            } else if i.key_pressed(egui::Key::Enter) {
+                if let Some(idx) = *focused_index {
+                    if let Some(clip) = visible.get(idx) {
+                        event = Some(GalleryEvent::OpenClip(clip.clone()));
+                    }
+                }
+            } else if i.key_pressed(egui::Key::Delete) {
+                let targets: Vec<ClipMetadata> = if !selected_ids.is_empty() {
+                    visible
+                        .iter()
+                        .filter(|c| selected_ids.contains(&c.id))
+                        .cloned()
+                        .collect()
+                } else if let Some(idx) = *focused_index {
+                    visible.get(idx).cloned().into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                if !targets.is_empty() {
+                    event = Some(GalleryEvent::DeleteClips(targets));
+                }
+            }
+        });
+    }
+
+    let groups: Vec<(Option<&'static str>, Vec<(usize, &ClipMetadata)>)> =
+        if matches!(sort, SortOrder::Newest | SortOrder::Oldest) {
+            let now = Local::now();
+            let grouped = group_clips_by_date(visible, now);
+            let mut global_idx = 0usize;
+            grouped
+                .into_iter()
+                .map(|(bucket, items)| {
+                    let slice = &visible[global_idx..global_idx + items.len()];
+                    let indexed: Vec<(usize, &ClipMetadata)> = slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, c)| (global_idx + offset, c))
+                        .collect();
+                    global_idx += items.len();
+                    (Some(bucket.label()), indexed)
+                })
+                .collect()
+        } else {
+            vec![(None, visible.iter().enumerate().collect())]
+        };
+
+    let spacing = 12.0;
+    let cols = 4usize;
+    let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+    let thumb_h = (card_w * 9.0 / 16.0).round();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (header, items) in groups {
+            if let Some(title) = header {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(13.5)
+                        .strong()
+                        .color(Color32::from_rgba_unmultiplied(238, 242, 246, 210)),
+                );
+                ui.add_space(6.0);
+            }
+
+            for chunk in items.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for &(idx, clip) in chunk {
+                        let is_selected = selected_ids.contains(&clip.id);
+                        let is_focused = *focused_index == Some(idx);
+
+                        let border = if is_selected {
+                            Stroke::new(1.5_f32, ACCENT_TEAL)
+                        } else if is_focused {
+                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160))
+                        } else {
+                            Stroke::new(1.0_f32, BORDER_SUBTLE)
+                        };
+
+                        let fill = if is_selected {
+                            Color32::from_rgb(0x1b, 0x2f, 0x31)
+                        } else {
+                            BG_CARD
+                        };
+
+                        let frame = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(border)
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::same(0));
+
+                        let card_resp = frame.show(ui, |ui| {
+                            ui.set_width(card_w);
+
+                            let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, thumb_h),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter_at(thumb_rect);
+                            painter.rect_filled(
+                                thumb_rect,
+                                CornerRadius {
+                                    nw: 8,
+                                    ne: 8,
+                                    sw: 0,
+                                    se: 0,
+                                },
+                                Color32::from_rgb(0x10, 0x13, 0x18),
+                            );
+
+                            let hovered = thumb_resp.hovered();
+                            if hovered {
+                                cache.maybe_start_hover_extract(clip, config);
+                                ctx.request_repaint_after(Duration::from_millis(60));
+                            }
+
+                            let mut scrub_frac = None;
+                            let drawn_tex = if hovered {
+                                if let (Some(pos), Some(frames)) =
+                                    (thumb_resp.hover_pos(), cache.hover_frames.get(&clip.id))
+                                {
+                                    let ratio = ((pos.x - thumb_rect.left()) / thumb_rect.width())
+                                        .clamp(0.0, 0.999);
+                                    scrub_frac = Some(ratio);
+                                    let fi = ((ratio * frames.len() as f32) as usize)
+                                        .min(frames.len() - 1);
+                                    Some(&frames[fi])
+                                } else {
+                                    cache.thumb_for(ctx, clip)
+                                }
+                            } else {
+                                cache.thumb_for(ctx, clip)
+                            };
+
+                            if let Some(tex) = drawn_tex {
+                                painter.image(
+                                    tex.id(),
+                                    thumb_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+
+                            // Hover scrub ilerleme çubuğu
+                            if let Some(frac) = scrub_frac {
+                                let bar_h = 3.0;
+                                let bar_bg = Rect::from_min_max(
+                                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - bar_h),
+                                    thumb_rect.right_bottom(),
+                                );
+                                painter.rect_filled(
+                                    bar_bg,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                );
+                                let bar_fg = Rect::from_min_max(
+                                    bar_bg.left_top(),
+                                    Pos2::new(
+                                        bar_bg.left() + bar_bg.width() * frac,
+                                        bar_bg.bottom(),
+                                    ),
+                                );
+                                painter.rect_filled(bar_fg, CornerRadius::ZERO, ACCENT_TEAL);
+                            }
+
+                            // Sağ alt süre rozeti
+                            let dur_text = format_duration(clip.duration_secs);
+                            let pill_pos = Pos2::new(thumb_rect.right() - 8.0, thumb_rect.bottom() - 8.0);
+                            let galley = painter.layout_no_wrap(
+                                dur_text,
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                            let pill_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    pill_pos.x - galley.size().x - 10.0,
+                                    pill_pos.y - galley.size().y - 4.0,
+                                ),
+                                galley.size() + Vec2::new(10.0, 4.0),
+                            );
+                            painter.rect_filled(
+                                pill_rect,
+                                CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                            );
+                            painter.galley(pill_rect.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+
+                            // Sol üst seçim onay kutusu
+                            if selection_mode || is_selected || hovered {
+                                let chk_rect = Rect::from_min_size(
+                                    thumb_rect.left_top() + Vec2::new(6.0, 6.0),
+                                    Vec2::splat(22.0),
+                                );
+                                let chk_resp = ui.interact(
+                                    chk_rect,
+                                    ui.id().with(("chk", &clip.id)),
+                                    Sense::click(),
+                                );
+                                painter.rect_filled(
+                                    chk_rect,
+                                    CornerRadius::same(4),
+                                    if is_selected {
+                                        ACCENT_TEAL
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 160)
+                                    },
+                                );
+                                if is_selected {
+                                    painter.text(
+                                        chk_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "✓",
+                                        egui::FontId::proportional(13.0),
+                                        BG_CARD_HOVER,
+                                    );
+                                }
+                                if chk_resp.clicked() {
+                                    event = Some(GalleryEvent::ToggleSelect(clip.id.clone()));
+                                }
+                            }
+
+                            // Sağ üst favori yıldızı
+                            if clip.favorite || hovered {
+                                let fav_rect = Rect::from_min_size(
+                                    Pos2::new(thumb_rect.right() - 28.0, thumb_rect.top() + 6.0),
+                                    Vec2::splat(22.0),
+                                );
+                                let fav_resp = ui.interact(
+                                    fav_rect,
+                                    ui.id().with(("fav", &clip.id)),
+                                    Sense::click(),
+                                );
+                                painter.circle_filled(
+                                    fav_rect.center(),
+                                    11.0,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                                );
+                                painter.text(
+                                    fav_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    if clip.favorite { "★" } else { "☆" },
+                                    egui::FontId::proportional(13.0),
+                                    if clip.favorite { ACCENT_STAR } else { Color32::WHITE },
+                                );
+                                if fav_resp.clicked() {
+                                    event = Some(GalleryEvent::ToggleFavorite(clip.clone()));
+                                }
+                            }
+
+                            // Alt başlık alanı
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    let title = clip_display_title(clip);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                format_clip_datetime(clip.created_at),
+                                                format_size(clip.file_size_bytes)
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+
+                            if thumb_resp.clicked() && event.is_none() {
+                                let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                                if ctrl || selection_mode {
+                                    event = Some(GalleryEvent::ToggleSelect(clip.id.clone()));
+                                } else {
+                                    *focused_index = Some(idx);
+                                    event = Some(GalleryEvent::OpenClip(clip.clone()));
+                                }
+                            }
+                        });
+                        let _ = card_resp;
+                    }
+                });
+                ui.add_space(spacing);
+            }
+        }
+    });
+
+    event
+}

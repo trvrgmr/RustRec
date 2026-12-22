@@ -1,15 +1,23 @@
-//! Background daemon, Unix socket IPC, system tray, and global hotkeys.
+//! Background daemon, Unix socket / Windows Named Pipe IPC, system tray, and global hotkeys.
 
 pub mod client;
 pub mod error;
 pub mod hotkeys;
+#[cfg(unix)]
 pub mod hotkeys_wayland;
+#[cfg(windows)]
+pub mod hotkeys_windows;
+#[cfg(unix)]
 pub mod hotkeys_x11;
 pub mod notify;
 pub mod server;
 pub mod service;
+#[cfg(unix)]
 pub mod tray;
+#[cfg(windows)]
+pub mod tray_windows;
 
+#[cfg(unix)]
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,19 +50,29 @@ pub async fn run_daemon(
         }
     }
 
+    #[cfg(unix)]
     let tray_handle = tray::spawn_tray(Arc::clone(&service)).await;
+    #[cfg(windows)]
+    let tray_handle = tray_windows::spawn_tray(Arc::clone(&service)).await;
 
-    let is_wayland = env::var("XDG_SESSION_TYPE")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
-        || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    #[cfg(unix)]
+    {
+        let is_wayland = env::var("XDG_SESSION_TYPE")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+            || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
 
-    if is_wayland {
-        let svc = Arc::clone(&service);
-        tokio::spawn(async move {
-            hotkeys_wayland::run_wayland_hotkeys(svc).await;
-        });
-    } else {
-        hotkeys_x11::spawn_x11_hotkeys(Arc::clone(&service));
+        if is_wayland {
+            let svc = Arc::clone(&service);
+            tokio::spawn(async move {
+                hotkeys_wayland::run_wayland_hotkeys(svc).await;
+            });
+        } else {
+            hotkeys_x11::spawn_x11_hotkeys(Arc::clone(&service));
+        }
+    }
+    #[cfg(windows)]
+    {
+        hotkeys_windows::spawn_windows_hotkeys(Arc::clone(&service));
     }
 
     // SIGINT / SIGTERM sinyallerini temiz kapanışa bağla.

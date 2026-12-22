@@ -1,0 +1,891 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Stroke};
+use rustrec_core::{AppConfig, ClipMetadata};
+use rustrec_media::{
+    cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir, export_for_discord,
+    extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
+    prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip, trim_video,
+    update_clip_metadata, waveform_cache_dir, AudioChannelMix, AudioExportMode,
+    DiscordExportRequest, TrimMode, TrimRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
+    DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
+};
+
+use crate::clipboard::{copy_file_to_clipboard, open_external_player, reveal_in_file_manager};
+use crate::player::EmbeddedPlayer;
+use crate::theme::{
+    clip_display_title, format_clip_datetime, format_duration, format_size, ACCENT_DISCORD,
+    ACCENT_RED, ACCENT_STAR, ACCENT_TEAL, BG_DECK, BG_PANEL, BG_STAGE, BORDER_SUBTLE, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
+use crate::timeline::TrimTimeline;
+
+enum ExportKind {
+    LibraryTrim,
+    OneOffDiscord,
+}
+
+enum ExportMsg {
+    Progress(f32),
+    Done {
+        kind: ExportKind,
+        label: String,
+        path: PathBuf,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+pub enum EditorOutcome {
+    None,
+    Close,
+    ClipUpdated(ClipMetadata),
+    ClipDeleted(String),
+    Toast(String),
+}
+
+pub struct EditorView {
+    clip: ClipMetadata,
+    config: AppConfig,
+    player: EmbeddedPlayer,
+    timeline: TrimTimeline,
+    mixes: Vec<AudioChannelMix>,
+    fullscreen: bool,
+    title_input: String,
+    desc_input: String,
+    tags_input: String,
+    confirm_delete: bool,
+    export_progress: Option<(String, f32)>,
+    export_cancel: Option<Arc<AtomicBool>>,
+    export_rx: Option<mpsc::Receiver<ExportMsg>>,
+    discord_ready_path: Option<PathBuf>,
+    media_cancel: Arc<AtomicBool>,
+    media_rx: Option<mpsc::Receiver<(Vec<f32>, Vec<PathBuf>)>>,
+    media_started: bool,
+    opened_at: Instant,
+}
+
+impl EditorView {
+    pub fn new(clip: ClipMetadata, config: AppConfig) -> Self {
+        let stale = discord_temp_dir(&config);
+        thread::spawn(move || {
+            cleanup_stale_discord_exports(&stale, DEFAULT_DISCORD_TEMP_MAX_AGE);
+        });
+
+        let mixes: Vec<AudioChannelMix> = (0..clip.audio_streams.len())
+            .map(|i| AudioChannelMix {
+                stream_index: i,
+                volume: 1.0,
+                muted: false,
+            })
+            .collect();
+        let player = EmbeddedPlayer::new(
+            clip.file_path.clone(),
+            clip.width,
+            clip.height,
+            clip.duration_secs,
+            mixes.clone(),
+            clip.audio_streams.len(),
+        );
+        let timeline = TrimTimeline::new(clip.duration_secs);
+        let title_input = clip_display_title(&clip);
+        let desc_input = clip.description.clone();
+        let tags_input = clip.tags.join(", ");
+
+        Self {
+            clip,
+            config,
+            player,
+            timeline,
+            mixes,
+            fullscreen: false,
+            title_input,
+            desc_input,
+            tags_input,
+            confirm_delete: false,
+            export_progress: None,
+            export_cancel: None,
+            export_rx: None,
+            discord_ready_path: None,
+            media_cancel: Arc::new(AtomicBool::new(false)),
+            media_rx: None,
+            media_started: false,
+            opened_at: Instant::now(),
+        }
+    }
+
+    pub fn teardown(&mut self) {
+        self.media_cancel.store(true, Ordering::Release);
+        if let Some(cancel) = self.export_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(path) = self.discord_ready_path.take() {
+            remove_one_off_discord_export(&path);
+        }
+        self.timeline.clear_media();
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) -> Option<EditorOutcome> {
+        if !self.media_started && self.opened_at.elapsed() >= Duration::from_millis(200) {
+            self.media_started = true;
+            let (tx, rx) = mpsc::channel();
+            let path = self.clip.file_path.clone();
+            let id = self.clip.id.clone();
+            let dur = self.clip.duration_secs;
+            let wf_dir = waveform_cache_dir(&self.config);
+            let fs_dir = filmstrip_cache_dir(&self.config);
+            let cancel = Arc::clone(&self.media_cancel);
+            thread::spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let peaks =
+                    extract_waveform_peaks(&path, &wf_dir, &id, DEFAULT_WAVEFORM_BUCKETS)
+                        .unwrap_or_default();
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let frames =
+                    extract_filmstrip_frames(&path, &fs_dir, &id, dur, DEFAULT_FILMSTRIP_FRAMES)
+                        .unwrap_or_default();
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send((peaks, frames));
+                }
+            });
+            self.media_rx = Some(rx);
+        }
+
+        if let Some(rx) = &self.media_rx {
+            if let Ok((peaks, frames)) = rx.try_recv() {
+                if !peaks.is_empty() {
+                    self.timeline.set_waveform(peaks);
+                }
+                if !frames.is_empty() {
+                    self.timeline.set_filmstrip(ctx, &frames);
+                }
+                self.media_rx = None;
+            }
+        }
+
+        let mut done_msg = None;
+        if let Some(rx) = &self.export_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ExportMsg::Progress(p)) => {
+                        if let Some((_, cur)) = &mut self.export_progress {
+                            *cur = p.clamp(0.0, 1.0);
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(60));
+                    }
+                    Ok(other) => {
+                        done_msg = Some(other);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done_msg = Some(ExportMsg::Failed("Dışa aktarma beklenmedik şekilde durdu".into()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = done_msg {
+            self.export_rx = None;
+            self.export_progress = None;
+            self.export_cancel = None;
+            match msg {
+                ExportMsg::Done { kind, label, path } => match kind {
+                    ExportKind::LibraryTrim => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("klip");
+                        return Some(EditorOutcome::Toast(format!("{label} hazır: {name}")));
+                    }
+                    ExportKind::OneOffDiscord => {
+                        if let Some(prev) = self.discord_ready_path.replace(path) {
+                            remove_one_off_discord_export(&prev);
+                        }
+                        return Some(EditorOutcome::Toast(
+                            "Discord klibi hazır! Panoya kopyalayıp Ctrl+V ile yapıştırabilirsiniz.".into(),
+                        ));
+                    }
+                },
+                ExportMsg::Cancelled => return Some(EditorOutcome::Toast("Dışa aktarma iptal edildi".into())),
+                ExportMsg::Failed(e) => return Some(EditorOutcome::Toast(format!("Hata: {e}"))),
+                ExportMsg::Progress(_) => {}
+            }
+        }
+
+        None
+    }
+
+    fn start_trim_export(&mut self, accurate: bool) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let stem = self
+            .clip
+            .file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("klip");
+        let ext = self
+            .clip
+            .file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4");
+        let out_dir = self
+            .clip
+            .file_path
+            .parent()
+            .unwrap_or_else(|| self.config.general.clips_dir.as_path());
+        let mut out_path = out_dir.join(format!("{stem}_kirpilmis.{ext}"));
+        let mut n = 2u32;
+        while out_path.exists() {
+            out_path = out_dir.join(format!("{stem}_kirpilmis_{n}.{ext}"));
+            n += 1;
+        }
+
+        let req = TrimRequest {
+            input_path: self.clip.file_path.clone(),
+            output_path: out_path.clone(),
+            start_secs: self.timeline.start,
+            end_secs: self.timeline.end,
+            mode: if accurate {
+                TrimMode::AccurateReencode
+            } else {
+                TrimMode::FastCopy
+            },
+            audio_mode: if accurate {
+                AudioExportMode::MixToStereo
+            } else {
+                AudioExportMode::KeepSeparateTracks
+            },
+            audio_stream_count: self.clip.audio_streams.len(),
+            audio_mixes: self.mixes.clone(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_job = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let label = if accurate {
+            "Hassas Dışa Aktarma".to_string()
+        } else {
+            "Hızlı Kırpma".to_string()
+        };
+        self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
+        self.export_cancel = Some(cancel);
+        self.export_rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = trim_video(&req, &cancel_job, |p| {
+                let _ = tx.send(ExportMsg::Progress(p as f32));
+            });
+            match res {
+                Ok(_path) => {
+                    let _ = tx.send(ExportMsg::Done {
+                        kind: ExportKind::LibraryTrim,
+                        label,
+                        path: out_path,
+                    });
+                }
+                Err(rustrec_media::MediaError::Cancelled) => {
+                    let _ = tx.send(ExportMsg::Cancelled);
+                }
+                Err(e) => {
+                    let _ = tx.send(ExportMsg::Failed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn start_discord_export(&mut self) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let out_path = prepare_one_off_discord_output(&self.config, &self.clip.file_path);
+        let req = DiscordExportRequest {
+            input_path: self.clip.file_path.clone(),
+            output_path: out_path.clone(),
+            start_secs: Some(self.timeline.start),
+            end_secs: Some(self.timeline.end),
+            target_mb: self.config.export.discord_target_mb,
+            audio_kbps: self.config.export.discord_audio_kbps,
+            audio_mixes: self.mixes.clone(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_job = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.export_progress = Some(("Discord (<10 MB) sıkıştırılıyor…".to_string(), 0.0));
+        self.export_cancel = Some(cancel);
+        self.export_rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = export_for_discord(&req, &cancel_job, |p| {
+                let _ = tx.send(ExportMsg::Progress(p as f32));
+            });
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(ExportMsg::Done {
+                        kind: ExportKind::OneOffDiscord,
+                        label: "Discord (<10 MB)".to_string(),
+                        path: out_path,
+                    });
+                }
+                Err(rustrec_media::MediaError::Cancelled) => {
+                    let _ = tx.send(ExportMsg::Cancelled);
+                }
+                Err(e) => {
+                    let _ = tx.send(ExportMsg::Failed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> EditorOutcome {
+        let mut outcome = EditorOutcome::None;
+
+        if let Some(bg_out) = self.poll_background(ctx) {
+            outcome = bg_out;
+        }
+
+        // Klavye kısayolları (metin kutusu odaklı değilken)
+        if !ctx.wants_keyboard_input() && !self.confirm_delete {
+            let mut close = false;
+            let mut toggle_fs = false;
+            let mut toggle_play = false;
+            let mut seek_delta = 0.0f64;
+            let mut step_dir: Option<bool> = None;
+            let mut set_in = false;
+            let mut set_out = false;
+            let mut toggle_mute = false;
+
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    if self.fullscreen {
+                        toggle_fs = true;
+                    } else {
+                        close = true;
+                    }
+                }
+                if i.key_pressed(egui::Key::Space) {
+                    toggle_play = true;
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    if i.modifiers.shift {
+                        step_dir = Some(false);
+                    } else {
+                        seek_delta = -1.0;
+                    }
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    if i.modifiers.shift {
+                        step_dir = Some(true);
+                    } else {
+                        seek_delta = 1.0;
+                    }
+                }
+                if i.key_pressed(egui::Key::I) {
+                    set_in = true;
+                }
+                if i.key_pressed(egui::Key::O) {
+                    set_out = true;
+                }
+                if i.key_pressed(egui::Key::M) {
+                    toggle_mute = true;
+                }
+                if i.key_pressed(egui::Key::F) {
+                    toggle_fs = true;
+                }
+            });
+
+            if close {
+                self.teardown();
+                return EditorOutcome::Close;
+            }
+            if toggle_fs {
+                self.fullscreen = !self.fullscreen;
+            }
+            if toggle_play {
+                self.player.toggle_pause();
+            }
+            if seek_delta != 0.0 {
+                self.player.seek_relative(seek_delta);
+            }
+            if let Some(fwd) = step_dir {
+                self.player.step_frame(fwd);
+            }
+            if set_in {
+                self.timeline.set_in_at_playhead();
+            }
+            if set_out {
+                self.timeline.set_out_at_playhead();
+            }
+            if toggle_mute {
+                let m = !self.player.is_muted();
+                self.player.set_muted(m);
+            }
+        }
+
+        // Sağ panel (tam ekranda gizli)
+        if !self.fullscreen {
+            egui::SidePanel::right("editor_right_panel")
+                .exact_width(296.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(16))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("KLİP DÜZENLEYİCİ")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("✕").on_hover_text("Kapat (Esc)").clicked() {
+                                self.teardown();
+                                outcome = EditorOutcome::Close;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+
+                    let busy = self.export_rx.is_some();
+                    // Discord (<10 MB) birincil düğme
+                    let discord_btn = egui::Button::new(
+                        RichText::new("Discord İçin Küçült (<10 MB)")
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(ACCENT_DISCORD)
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui.add_enabled(!busy, discord_btn).clicked() {
+                        self.start_discord_export();
+                    }
+                    ui.add_space(6.0);
+
+                    // Hazır tek kullanımlık Discord kartı
+                    if let Some(dpath) = self.discord_ready_path.clone() {
+                        let size_lbl = fs::metadata(&dpath)
+                            .map(|m| format_size(m.len()))
+                            .unwrap_or_else(|_| "<10 MB".to_string());
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(0x1f, 0x24, 0x33))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_DISCORD))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Discord klibi hazır · {size_lbl}"))
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Panoya Kopyala (Ctrl+V)").clicked() {
+                                        match copy_file_to_clipboard(&dpath) {
+                                            Ok(()) => {
+                                                outcome = EditorOutcome::Toast(
+                                                    "Panoya kopyalandı — Discord'da Ctrl+V yapın."
+                                                        .into(),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                outcome = EditorOutcome::Toast(format!("Hata: {e}"));
+                                            }
+                                        }
+                                    }
+                                    if ui.button("Klasörde Aç").clicked() {
+                                        reveal_in_file_manager(&dpath);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+
+                    // Dışa Aktarma düğmeleri
+                    ui.columns(2, |cols| {
+                        let fast_btn = egui::Button::new("Hızlı Kırp")
+                            .min_size(egui::vec2(cols[0].available_width(), 32.0));
+                        if cols[0].add_enabled(!busy, fast_btn).clicked() {
+                            self.start_trim_export(false);
+                        }
+                        let acc_btn = egui::Button::new("Hassas Aktar")
+                            .min_size(egui::vec2(cols[1].available_width(), 32.0));
+                        if cols[1].add_enabled(!busy, acc_btn).clicked() {
+                            self.start_trim_export(true);
+                        }
+                    });
+
+                    // İlerleme çubuğu
+                    if let Some((title, frac)) = &self.export_progress {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(title).size(11.5).color(TEXT_MUTED));
+                        ui.add(egui::ProgressBar::new(*frac).show_percentage());
+                        if ui.button("İptal").clicked() {
+                            if let Some(c) = &self.export_cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 56.0).max(120.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("KLİP DETAYLARI")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let star_txt = if self.clip.favorite { "★" } else { "☆" };
+                                        let star_col = if self.clip.favorite {
+                                            ACCENT_STAR
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        if ui
+                                            .button(RichText::new(star_txt).color(star_col))
+                                            .on_hover_text("Favori")
+                                            .clicked()
+                                        {
+                                            let mut updated = self.clip.clone();
+                                            updated.favorite = !self.clip.favorite;
+                                            if update_clip_metadata(&updated, &self.config).is_ok() {
+                                                self.clip = updated.clone();
+                                                outcome = EditorOutcome::ClipUpdated(updated);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Başlık").size(11.0).color(TEXT_MUTED));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.title_input)
+                                        .desired_width(185.0),
+                                );
+                                if ui.add_enabled(!busy, egui::Button::new("Kaydet")).clicked() {
+                                    let stem = self.title_input.trim().to_string();
+                                    if !stem.is_empty() && stem != clip_display_title(&self.clip) {
+                                        match rename_clip(&self.clip, &stem, &self.config) {
+                                            Ok(updated) => {
+                                                self.player.set_path(updated.file_path.clone());
+                                                self.clip = updated.clone();
+                                                self.title_input = clip_display_title(&updated);
+                                                outcome = EditorOutcome::ClipUpdated(updated);
+                                            }
+                                            Err(e) => {
+                                                outcome = EditorOutcome::Toast(format!(
+                                                    "Yeniden adlandırılamadı: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Açıklama").size(11.0).color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.desc_input)
+                                    .hint_text("Kısa not…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Etiketler").size(11.0).color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.tags_input)
+                                    .hint_text("clutch, mirage")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            if ui.button("Bilgileri Kaydet").clicked() {
+                                let tags: Vec<String> = self
+                                    .tags_input
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                                let mut updated = self.clip.clone();
+                                updated.description = self.desc_input.trim().to_string();
+                                updated.tags = tags;
+                                match update_clip_metadata(&updated, &self.config) {
+                                    Ok(()) => {
+                                        self.clip = updated.clone();
+                                        outcome = EditorOutcome::ClipUpdated(updated);
+                                    }
+                                    Err(e) => {
+                                        outcome = EditorOutcome::Toast(format!("Hata: {e}"));
+                                    }
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("DOSYA BİLGİLERİ")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.label(format!("Oyun: {}", self.clip.game.name));
+                            ui.label(format!("Tarih: {}", format_clip_datetime(self.clip.created_at)));
+                            ui.label(format!(
+                                "Çözünürlük: {}×{} · {:.0} fps",
+                                self.clip.width, self.clip.height, self.clip.fps
+                            ));
+                            ui.label(format!("Boyut: {}", format_size(self.clip.file_size_bytes)));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Klasörde Göster").clicked() {
+                                    reveal_in_file_manager(&self.clip.file_path);
+                                }
+                                if ui.button("Harici Aç").clicked() {
+                                    open_external_player(&self.clip.file_path);
+                                }
+                            });
+                        });
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        let del_btn = egui::Button::new(RichText::new("Klibi Sil").color(ACCENT_RED))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                            .min_size(egui::vec2(ui.available_width(), 34.0));
+                        if ui.add(del_btn).clicked() {
+                            self.confirm_delete = true;
+                        }
+                    });
+                });
+        }
+
+        // Alt zaman çizelgesi güvertesi
+        egui::TopBottomPanel::bottom("editor_deck")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_DECK)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                // Kontrol satırı
+                ui.horizontal(|ui| {
+                    let play_txt = if self.player.is_paused() {
+                        "▶"
+                    } else {
+                        "⏸"
+                    };
+                    if ui.button(play_txt).on_hover_text("Oynat/Duraklat (Space)").clicked() {
+                        self.player.toggle_pause();
+                    }
+                    let mute_txt = if self.player.is_muted() { "🔇" } else { "🔊" };
+                    if ui.button(mute_txt).on_hover_text("Sessiz (M)").clicked() {
+                        let next = !self.player.is_muted();
+                        self.player.set_muted(next);
+                    }
+                    let mut vol = self.player.volume();
+                    if ui
+                        .add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
+                        .changed()
+                    {
+                        self.player.set_volume(vol);
+                    }
+
+                    // Oynatma hızı
+                    let cur_speed = self.player.speed();
+                    egui::ComboBox::from_id_salt("editor_speed")
+                        .width(64.0)
+                        .selected_text(format!("{cur_speed:.1}×"))
+                        .show_ui(ui, |ui| {
+                            for sp in [0.5, 1.0, 1.5, 2.0] {
+                                if ui
+                                    .selectable_label((cur_speed - sp).abs() < 0.05, format!("{sp:.1}×"))
+                                    .clicked()
+                                {
+                                    self.player.set_speed(sp);
+                                }
+                            }
+                        });
+
+                    if ui.button("[ G").on_hover_text("Başlangıç (I)").clicked() {
+                        self.timeline.set_in_at_playhead();
+                    }
+                    if ui.button("Ç ]").on_hover_text("Bitiş (O)").clicked() {
+                        self.timeline.set_out_at_playhead();
+                    }
+
+                    let range_len = (self.timeline.end - self.timeline.start).max(0.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} – {} ({})",
+                            format_duration(self.timeline.start),
+                            format_duration(self.timeline.end),
+                            format_duration(range_len)
+                        ))
+                        .size(11.5)
+                        .color(ACCENT_TEAL),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fs_lbl = if self.fullscreen { "Küçült" } else { "Tam Ekran" };
+                        if ui.button(fs_lbl).on_hover_text("Tam Ekran (F)").clicked() {
+                            self.fullscreen = !self.fullscreen;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                format_duration(self.timeline.position),
+                                format_duration(self.timeline.duration)
+                            ))
+                            .monospace()
+                            .color(TEXT_PRIMARY),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+                let tl_action = self.timeline.show(ui);
+                if let Some((t, exact)) = tl_action.seek {
+                    self.player.seek(t, exact);
+                }
+
+                // Kanal bazlı ses mikseri
+                if !self.clip.audio_streams.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let mut changed = false;
+                        for (idx, stream) in self.clip.audio_streams.iter().enumerate() {
+                            if let Some(mix) = self.mixes.get_mut(idx) {
+                                let label = stream
+                                    .title
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or_else(|| format!("Kanal {}", idx + 1));
+                                let m_icon = if mix.muted { "🔇" } else { "🔊" };
+                                if ui.button(m_icon).clicked() {
+                                    mix.muted = !mix.muted;
+                                    changed = true;
+                                }
+                                ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
+                                let mut pct = (mix.volume * 100.0).round() as i32;
+                                if ui
+                                    .add(egui::Slider::new(&mut pct, 0..=200).suffix("%"))
+                                    .changed()
+                                {
+                                    mix.volume = pct as f64 / 100.0;
+                                    changed = true;
+                                }
+                                ui.add_space(12.0);
+                            }
+                        }
+                        if changed {
+                            self.player.set_audio_mixer(self.mixes.clone());
+                        }
+                    });
+                }
+
+                ui.label(
+                    RichText::new(
+                        "Kısayollar: Space Oynat/Duraklat · ←/→ ±1 sn · Shift+←/→ Kare · I/O Kırp · M Sessiz · F Tam Ekran · Esc Geri",
+                    )
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+
+        // Orta video sahnesi
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG_STAGE))
+            .show(ctx, |ui| {
+                self.timeline.position = self.player.position();
+                let avail = ui.available_size();
+                let mut toggle_click = false;
+                if let Some(tex) = self.player.tick(ctx) {
+                    let tex_size = tex.size_vec2();
+                    let scale = (avail.x / tex_size.x.max(1.0))
+                        .min(avail.y / tex_size.y.max(1.0))
+                        .max(0.01);
+                    let draw_size = tex_size * scale;
+                    let pad = (avail - draw_size) * 0.5;
+                    ui.add_space(pad.y.max(0.0));
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad.x.max(0.0));
+                        let resp = ui.add(
+                            egui::Image::from_texture(tex)
+                                .fit_to_exact_size(draw_size)
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.clicked() {
+                            toggle_click = true;
+                        }
+                    });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("Video yükleniyor…").color(TEXT_MUTED));
+                    });
+                }
+                if toggle_click {
+                    self.player.toggle_pause();
+                }
+            });
+
+        // Silme onay penceresi
+        if self.confirm_delete {
+            egui::Window::new("Klip silinsin mi?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "\"{}\" diskten kalıcı olarak silinecek.",
+                        clip_display_title(&self.clip)
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Vazgeç").clicked() {
+                            self.confirm_delete = false;
+                        }
+                        if ui
+                            .button(RichText::new("Sil").color(ACCENT_RED).strong())
+                            .clicked()
+                        {
+                            self.confirm_delete = false;
+                            let id = self.clip.id.clone();
+                            let _ = fs::remove_file(&self.clip.file_path);
+                            delete_clip_caches(&self.config, &id);
+                            self.teardown();
+                            outcome = EditorOutcome::ClipDeleted(id);
+                        }
+                    });
+                });
+        }
+
+        outcome
+    }
+}
