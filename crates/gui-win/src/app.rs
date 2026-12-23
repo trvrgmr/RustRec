@@ -6,7 +6,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use rustrec_core::updater::{
+    is_newer_version, should_auto_check, UpdateManifest, RELEASES_PAGE_URL,
+};
 use rustrec_core::{
     configure_background_command, default_socket_path, resolve_bundled_binary, AppConfig,
     ClipMetadata, IpcData, IpcRequest, IpcResponse, RecorderState,
@@ -16,18 +20,32 @@ use rustrec_media::{delete_clip_caches, scan_library, update_clip_metadata};
 
 use crate::editor::{EditorOutcome, EditorView};
 use crate::gallery::{show_gallery, GalleryCache, GalleryEvent};
-use crate::preferences::{PreferencesModal, PrefsOutcome};
+use crate::preferences::{PreferencesModal, PrefsAction, PrefsOutcome};
 use crate::theme::{
     apply_dark_theme, filter_and_sort_clips, format_size, group_game_counts,
-    total_library_size_bytes, FilterState, SortOrder, ACCENT_RED, ACCENT_STAR, ACCENT_TEAL,
-    BG_CARD, BG_CARD_HOVER, BG_DECK, BG_DISABLED, BG_STAGE, BORDER_STRONG, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
+    total_library_size_bytes, FilterState, SortOrder, ACCENT_PRIMARY, ACCENT_RED, ACCENT_STAR,
+    ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BG_DECK, BG_DISABLED, BG_STAGE, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_ON_PRIMARY, TEXT_PRIMARY,
+};
+use crate::updater::{
+    fetch_manifest, install_update_and_relaunch, open_url_in_browser, UpdateInstallStage,
+    UpdateUiState,
 };
 
 enum BgMsg {
     Status(Option<(RecorderState, u32)>),
     Library(Vec<ClipMetadata>),
     Toast(String),
+    UpdateCheckDone {
+        result: Result<UpdateManifest, String>,
+        manual: bool,
+    },
+    UpdateProgress {
+        done: u64,
+        total: u64,
+        stage_text: String,
+    },
+    UpdateInstallResult(Result<(), String>),
 }
 
 pub struct RustRecWinApp {
@@ -39,12 +57,15 @@ pub struct RustRecWinApp {
     filter: FilterState,
     selection_mode: bool,
     selected_ids: HashSet<String>,
+    pinned_unfavorited_ids: HashSet<String>,
     focused_index: Option<usize>,
     daemon_state: Option<(RecorderState, u32)>,
     gallery_cache: GalleryCache,
     editor: Option<EditorView>,
     prefs: Option<PreferencesModal>,
     confirm_bulk_delete: Option<Vec<ClipMetadata>>,
+    update_state: UpdateUiState,
+    update_banner_dismissed: bool,
     toast: Option<(String, Instant)>,
     bg_rx: mpsc::Receiver<BgMsg>,
     bg_tx: mpsc::Sender<BgMsg>,
@@ -71,12 +92,15 @@ impl RustRecWinApp {
             filter: FilterState::default(),
             selection_mode: false,
             selected_ids: HashSet::new(),
+            pinned_unfavorited_ids: HashSet::new(),
             focused_index: None,
             daemon_state: None,
             gallery_cache: GalleryCache::default(),
             editor: None,
             prefs: None,
             confirm_bulk_delete: None,
+            update_state: UpdateUiState::default(),
+            update_banner_dismissed: false,
             toast: None,
             bg_rx,
             bg_tx,
@@ -85,7 +109,73 @@ impl RustRecWinApp {
         };
         app.trigger_poll();
         app.trigger_scan();
+        if should_auto_check(&app.config.updates, Utc::now().timestamp()) {
+            app.start_update_check(false);
+        }
         app
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_state.checking || self.update_state.downloading {
+            return;
+        }
+        self.update_state.checking = true;
+        self.update_state.error = None;
+        self.update_state.up_to_date = false;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let result = fetch_manifest();
+            let _ = tx.send(BgMsg::UpdateCheckDone { result, manual });
+        });
+    }
+
+    fn start_update_install(&mut self) {
+        let Some(manifest) = self.update_state.available.clone() else {
+            return;
+        };
+        if self.update_state.downloading {
+            return;
+        }
+        self.update_state.downloading = true;
+        self.update_state.error = None;
+        self.update_state.progress = Some((0, 0));
+        self.update_state.stage_text = "İndirme başlatılıyor…".to_string();
+        let sock = self.socket_path.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = install_update_and_relaunch(&manifest, &sock, |stage| {
+                let (done, total, stage_text) = match stage {
+                    UpdateInstallStage::Downloading(d, t) => {
+                        let txt = if t > 0 {
+                            format!(
+                                "İndiriliyor… {:.1} / {:.1} MB",
+                                d as f64 / (1024.0 * 1024.0),
+                                t as f64 / (1024.0 * 1024.0)
+                            )
+                        } else {
+                            format!("İndiriliyor… {:.1} MB", d as f64 / (1024.0 * 1024.0))
+                        };
+                        (d, t, txt)
+                    }
+                    UpdateInstallStage::Verifying => (1, 1, "SHA-256 doğrulanıyor…".to_string()),
+                    UpdateInstallStage::Extracting => {
+                        (1, 1, "Güncelleme dosyaları çıkarılıyor…".to_string())
+                    }
+                    UpdateInstallStage::StoppingDaemon => {
+                        (1, 1, "Arka plan servisi kapatılıyor…".to_string())
+                    }
+                    UpdateInstallStage::Replacing => {
+                        (1, 1, "Dosyalar güncelleniyor ve yeniden başlatılıyor…".to_string())
+                    }
+                };
+                let _ = tx.send(BgMsg::UpdateProgress {
+                    done,
+                    total,
+                    stage_text,
+                });
+            });
+            let _ = tx.send(BgMsg::UpdateInstallResult(res));
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -128,7 +218,21 @@ impl RustRecWinApp {
     }
 
     fn refilter(&mut self) {
-        self.visible_clips = filter_and_sort_clips(&self.clips, &self.filter);
+        if self.filter.favorites_only && !self.pinned_unfavorited_ids.is_empty() {
+            let eligible: Vec<ClipMetadata> = self
+                .clips
+                .iter()
+                .filter(|c| c.favorite || self.pinned_unfavorited_ids.contains(&c.id))
+                .cloned()
+                .collect();
+            let relaxed = FilterState {
+                favorites_only: false,
+                ..self.filter.clone()
+            };
+            self.visible_clips = filter_and_sort_clips(&eligible, &relaxed);
+        } else {
+            self.visible_clips = filter_and_sort_clips(&self.clips, &self.filter);
+        }
     }
 
     fn send_daemon_action(&self, req: IpcRequest, spawn_if_offline: bool) {
@@ -182,6 +286,7 @@ impl RustRecWinApp {
                     let ids: HashSet<String> = clips.iter().map(|c| c.id.clone()).collect();
                     self.gallery_cache.retain_clips(&ids);
                     self.selected_ids.retain(|id| ids.contains(id));
+                    self.pinned_unfavorited_ids.retain(|id| ids.contains(id));
                     self.clips = clips;
                     self.refilter();
                 }
@@ -189,6 +294,67 @@ impl RustRecWinApp {
                     self.set_toast(t);
                     self.trigger_scan();
                     self.trigger_poll();
+                }
+                BgMsg::UpdateCheckDone { result, manual } => {
+                    self.update_state.checking = false;
+                    match result {
+                        Ok(manifest) => {
+                            self.config.updates.last_checked_epoch_secs =
+                                Some(Utc::now().timestamp());
+                            let _ = self.config.save_to(&self.config_path);
+                            if is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version) {
+                                let ver_clean = manifest.version.trim_start_matches('v').to_string();
+                                let skipped = self
+                                    .config
+                                    .updates
+                                    .skipped_version
+                                    .as_deref()
+                                    .is_some_and(|s| s.trim_start_matches('v') == ver_clean);
+                                self.update_state.available = Some(manifest);
+                                self.update_state.up_to_date = false;
+                                self.update_state.error = None;
+                                if manual || !skipped {
+                                    self.update_banner_dismissed = false;
+                                } else {
+                                    self.update_banner_dismissed = true;
+                                }
+                            } else {
+                                self.update_state.available = None;
+                                self.update_state.up_to_date = true;
+                                self.update_state.error = None;
+                                if manual {
+                                    self.set_toast("Güncel sürümü kullanıyorsunuz");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.update_state.error = Some(err.clone());
+                            if manual {
+                                self.set_toast(format!("Güncelleme denetimi başarısız: {err}"));
+                            }
+                        }
+                    }
+                }
+                BgMsg::UpdateProgress {
+                    done,
+                    total,
+                    stage_text,
+                } => {
+                    self.update_state.progress = Some((done, total));
+                    self.update_state.stage_text = stage_text;
+                }
+                BgMsg::UpdateInstallResult(res) => {
+                    self.update_state.downloading = false;
+                    self.update_state.progress = None;
+                    match res {
+                        Ok(()) => {
+                            std::process::exit(0);
+                        }
+                        Err(err) => {
+                            self.update_state.error = Some(err.clone());
+                            self.set_toast(format!("Güncelleme başarısız: {err}"));
+                        }
+                    }
                 }
             }
         }
@@ -204,6 +370,9 @@ impl eframe::App for RustRecWinApp {
         }
         if self.editor.is_none() && self.last_scan.elapsed() >= Duration::from_secs(5) {
             self.trigger_scan();
+        }
+        if self.update_state.checking || self.update_state.downloading {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         // Düzenleyici aktifse tüm ekranı düzenleyiciye ver
@@ -342,28 +511,49 @@ impl eframe::App for RustRecWinApp {
 
                     ui.separator();
 
-                    // Oyun filtresi
+                    // Oyun / Favori filtresi
                     let games = group_game_counts(&self.clips);
-                    let cur_game = self
-                        .filter
-                        .selected_game
-                        .clone()
-                        .unwrap_or_else(|| "Tüm Oyunlar".to_string());
+                    let fav_count = self.clips.iter().filter(|c| c.favorite).count();
+                    let total_count = self.clips.len();
+                    let cur_game = if self.filter.favorites_only {
+                        format!("★ Favoriler ({fav_count})")
+                    } else if let Some(ref g) = self.filter.selected_game {
+                        g.clone()
+                    } else {
+                        format!("Tüm Oyunlar ({total_count})")
+                    };
                     egui::ComboBox::from_id_salt("game_dd")
-                        .width(136.0)
+                        .width(156.0)
                         .selected_text(cur_game)
                         .show_ui(ui, |ui| {
+                            let all_sel =
+                                self.filter.selected_game.is_none() && !self.filter.favorites_only;
                             if ui
-                                .selectable_label(self.filter.selected_game.is_none(), "Tüm Oyunlar")
+                                .selectable_label(all_sel, format!("Tüm Oyunlar ({total_count})"))
                                 .clicked()
                             {
                                 self.filter.selected_game = None;
+                                self.filter.favorites_only = false;
+                                self.pinned_unfavorited_ids.clear();
+                                self.refilter();
+                            }
+                            let fav_sel =
+                                self.filter.selected_game.is_none() && self.filter.favorites_only;
+                            if ui
+                                .selectable_label(fav_sel, format!("★ Favoriler ({fav_count})"))
+                                .clicked()
+                            {
+                                self.filter.selected_game = None;
+                                self.filter.favorites_only = true;
                                 self.refilter();
                             }
                             for (g, cnt) in games {
-                                let sel = self.filter.selected_game.as_deref() == Some(g.as_str());
+                                let sel = !self.filter.favorites_only
+                                    && self.filter.selected_game.as_deref() == Some(g.as_str());
                                 if ui.selectable_label(sel, format!("{g} ({cnt})")).clicked() {
                                     self.filter.selected_game = Some(g);
+                                    self.filter.favorites_only = false;
+                                    self.pinned_unfavorited_ids.clear();
                                     self.refilter();
                                 }
                             }
@@ -396,28 +586,6 @@ impl eframe::App for RustRecWinApp {
                                 }
                             }
                         });
-
-                    let fav_active = self.filter.favorites_only;
-                    let fav_btn = egui::Button::new(
-                        RichText::new("Favoriler").color(if fav_active {
-                            ACCENT_STAR
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                    )
-                    .fill(if fav_active {
-                        Color32::from_rgba_unmultiplied(0xf5, 0xb9, 0x42, 0x26)
-                    } else {
-                        BG_CARD
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if fav_active { ACCENT_STAR } else { BORDER_SUBTLE },
-                    ));
-                    if ui.add(fav_btn).clicked() {
-                        self.filter.favorites_only = !self.filter.favorites_only;
-                        self.refilter();
-                    }
 
                     let sel_active = self.selection_mode;
                     let sel_btn = egui::Button::new(
@@ -489,6 +657,85 @@ impl eframe::App for RustRecWinApp {
                         );
                     });
                 });
+        }
+
+        // Güncelleme bildirimi şeridi
+        let show_update_banner = self.update_state.available.is_some()
+            && !self.update_banner_dismissed;
+        if show_update_banner {
+            if let Some(manifest) = self.update_state.available.clone() {
+                let ver = manifest.version.trim_start_matches('v').to_string();
+                let mut trigger_install = false;
+                let mut trigger_skip = false;
+                let mut trigger_dismiss = false;
+                let mut trigger_open = false;
+
+                egui::TopBottomPanel::top("update_banner")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 0x22))
+                            .inner_margin(Margin::symmetric(16, 8))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 0x88),
+                            )),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Yeni sürüm hazır: v{ver}"))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if self.update_state.downloading {
+                                let frac = match self.update_state.progress {
+                                    Some((d, t)) if t > 0 => (d as f32 / t as f32).clamp(0.0, 1.0),
+                                    _ => 0.0,
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(220.0)
+                                        .text(&self.update_state.stage_text),
+                                );
+                            } else {
+                                if manifest.windows_x64.is_some() {
+                                    let btn = egui::Button::new(
+                                        RichText::new("İndir ve Güncelle")
+                                            .strong()
+                                            .color(TEXT_ON_PRIMARY),
+                                    )
+                                    .fill(ACCENT_PRIMARY)
+                                    .stroke(Stroke::NONE);
+                                    if ui.add(btn).clicked() {
+                                        trigger_install = true;
+                                    }
+                                } else if ui.button("GitHub'da Gör").clicked() {
+                                    trigger_open = true;
+                                }
+                                if ui.button("Bu Sürümü Atla").clicked() {
+                                    trigger_skip = true;
+                                }
+                                if ui.button("Sonra").clicked() {
+                                    trigger_dismiss = true;
+                                }
+                            }
+                        });
+                    });
+
+                if trigger_install {
+                    self.start_update_install();
+                } else if trigger_open {
+                    open_url_in_browser(
+                        manifest.release_url.as_deref().unwrap_or(RELEASES_PAGE_URL),
+                    );
+                } else if trigger_skip {
+                    self.config.updates.skipped_version = Some(ver);
+                    let _ = self.config.save_to(&self.config_path);
+                    self.update_banner_dismissed = true;
+                } else if trigger_dismiss {
+                    self.update_banner_dismissed = true;
+                }
+            }
         }
 
         // Toplu seçim çubuğu
@@ -572,7 +819,23 @@ impl eframe::App for RustRecWinApp {
                         GalleryEvent::ToggleFavorite(mut clip) => {
                             clip.favorite = !clip.favorite;
                             if update_clip_metadata(&clip, &self.config).is_ok() {
-                                self.trigger_scan();
+                                if let Some(item) =
+                                    self.clips.iter_mut().find(|c| c.id == clip.id)
+                                {
+                                    item.favorite = clip.favorite;
+                                }
+                                if let Some(item) =
+                                    self.visible_clips.iter_mut().find(|c| c.id == clip.id)
+                                {
+                                    item.favorite = clip.favorite;
+                                }
+                                if self.filter.favorites_only {
+                                    if clip.favorite {
+                                        self.pinned_unfavorited_ids.remove(&clip.id);
+                                    } else {
+                                        self.pinned_unfavorited_ids.insert(clip.id);
+                                    }
+                                }
                             }
                         }
                         GalleryEvent::ToggleSelect(id) => {
@@ -592,8 +855,27 @@ impl eframe::App for RustRecWinApp {
 
         // Ayarlar penceresi
         if let Some(prefs) = self.prefs.as_mut() {
-            match prefs.show(ctx, &self.config_path) {
-                PrefsOutcome::Saved(cfg) => {
+            let (outcome, action) = prefs.show(ctx, &self.config_path, &self.update_state);
+            match action {
+                PrefsAction::CheckUpdates => self.start_update_check(true),
+                PrefsAction::InstallUpdate => self.start_update_install(),
+                PrefsAction::OpenReleases => {
+                    let url = self
+                        .update_state
+                        .available
+                        .as_ref()
+                        .and_then(|m| m.release_url.as_deref())
+                        .unwrap_or(RELEASES_PAGE_URL);
+                    open_url_in_browser(url);
+                }
+                PrefsAction::None => {}
+            }
+            match outcome {
+                PrefsOutcome::Saved(mut cfg) => {
+                    if let Some(ts) = self.config.updates.last_checked_epoch_secs {
+                        cfg.updates.last_checked_epoch_secs = Some(ts);
+                    }
+                    let _ = cfg.save_to(&self.config_path);
                     self.config = cfg;
                     self.prefs = None;
                     self.send_daemon_action(IpcRequest::ReloadConfig, false);

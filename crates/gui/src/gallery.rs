@@ -141,11 +141,21 @@ impl GalleryCache {
     }
 }
 
+fn set_overlay_shown(widget: &impl IsA<gtk4::Widget>, shown: bool) {
+    if shown {
+        widget.remove_css_class("overlay-hidden");
+    } else {
+        widget.add_css_class("overlay-hidden");
+    }
+    widget.set_can_target(shown);
+}
+
 /// Mevcut galeri kartlarını yeniden oluşturmadan (FlowBox yıkımı olmadan) yerinde güncellemek için tutamak.
 pub struct TileHandle {
     pub clip_id: String,
     pub root: gtk4::Box,
-    select_check: gtk4::CheckButton,
+    select_btn: gtk4::ToggleButton,
+    select_icon: gtk4::Image,
     fav_btn: gtk4::ToggleButton,
     selection_mode: Rc<Cell<bool>>,
     hover_active: Rc<Cell<bool>>,
@@ -164,22 +174,29 @@ impl TileHandle {
     pub fn set_selected(&self, selected: bool) {
         if selected {
             self.root.add_css_class("selected");
+            self.select_btn.add_css_class("selected");
+            self.select_icon.set_opacity(1.0);
         } else {
             self.root.remove_css_class("selected");
+            self.select_btn.remove_css_class("selected");
+            self.select_icon.set_opacity(0.0);
         }
         self.updating_ui.set(true);
-        if self.select_check.is_active() != selected {
-            self.select_check.set_active(selected);
+        if self.select_btn.is_active() != selected {
+            self.select_btn.set_active(selected);
         }
         self.updating_ui.set(false);
-        self.select_check
-            .set_visible(selected || self.selection_mode.get() || self.hover_active.get());
+        set_overlay_shown(
+            &self.select_btn,
+            selected || self.selection_mode.get() || self.hover_active.get(),
+        );
     }
 
     pub fn set_selection_mode(&self, active: bool) {
         self.selection_mode.set(active);
-        self.select_check.set_visible(
-            active || self.select_check.is_active() || self.hover_active.get(),
+        set_overlay_shown(
+            &self.select_btn,
+            active || self.select_btn.is_active() || self.hover_active.get(),
         );
     }
 
@@ -196,10 +213,10 @@ impl TileHandle {
         });
         if favorite {
             self.fav_btn.add_css_class("starred");
-            self.fav_btn.set_visible(true);
+            set_overlay_shown(&self.fav_btn, true);
         } else {
             self.fav_btn.remove_css_class("starred");
-            self.fav_btn.set_visible(self.hover_active.get());
+            set_overlay_shown(&self.fav_btn, self.hover_active.get());
         }
     }
 }
@@ -262,6 +279,7 @@ pub fn build_clip_tile(
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .opacity(0.35)
+            .can_target(false)
             .build();
         thumb_frame.add_overlay(&placeholder_icon);
     }
@@ -270,6 +288,7 @@ pub fn build_clip_tile(
     let scrub_bar = gtk4::ProgressBar::builder()
         .valign(gtk4::Align::End)
         .hexpand(true)
+        .can_target(false)
         .visible(false)
         .css_classes(["hover-scrub-bar"])
         .build();
@@ -279,6 +298,7 @@ pub fn build_clip_tile(
         .label(format_duration(clip.duration_secs))
         .halign(gtk4::Align::End)
         .valign(gtk4::Align::End)
+        .can_target(false)
         .css_classes(["duration-pill"])
         .build();
     thumb_frame.add_overlay(&duration_label);
@@ -287,27 +307,57 @@ pub fn build_clip_tile(
     let hover_active = Rc::new(Cell::new(false));
     let updating_ui = Rc::new(Cell::new(false));
 
-    // Sol üst çoklu seçim kutusu
-    let select_check = gtk4::CheckButton::builder()
+    // Sol üst çoklu seçim butonu (opacity ile gizlenir — GtkOverlay yeniden düzenleme titremesini önler)
+    let select_icon = gtk4::Image::builder()
+        .icon_name("object-select-symbolic")
+        .pixel_size(14)
+        .opacity(if tile_state.selected { 1.0 } else { 0.0 })
+        .build();
+    let select_btn = gtk4::ToggleButton::builder()
         .active(tile_state.selected)
+        .child(&select_icon)
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::Start)
-        .visible(tile_state.selection_mode || tile_state.selected)
         .tooltip_text("Toplu seçim")
-        .css_classes(["tile-select-check"])
+        .css_classes(if tile_state.selected {
+            vec!["tile-select-btn", "selected"]
+        } else {
+            vec!["tile-select-btn"]
+        })
         .build();
+    select_btn.set_cursor_from_name(Some("pointer"));
+    set_overlay_shown(
+        &select_btn,
+        tile_state.selection_mode || tile_state.selected,
+    );
     {
         let on_toggle_select = Rc::clone(&cb.on_toggle_select);
         let clip_id = clip.id.clone();
         let updating_ui = Rc::clone(&updating_ui);
-        select_check.connect_toggled(move |chk| {
+        let select_icon_ref = select_icon.clone();
+        let tile_ref = tile.clone();
+        let hover_active = Rc::clone(&hover_active);
+        let selection_mode = Rc::clone(&selection_mode);
+        select_btn.connect_toggled(move |btn| {
             if updating_ui.get() {
                 return;
             }
-            on_toggle_select(clip_id.clone(), chk.is_active());
+            let active = btn.is_active();
+            if active {
+                btn.add_css_class("selected");
+                tile_ref.add_css_class("selected");
+                select_icon_ref.set_opacity(1.0);
+                set_overlay_shown(btn, true);
+            } else {
+                btn.remove_css_class("selected");
+                tile_ref.remove_css_class("selected");
+                select_icon_ref.set_opacity(0.0);
+                set_overlay_shown(btn, selection_mode.get() || hover_active.get());
+            }
+            on_toggle_select(clip_id.clone(), active);
         });
     }
-    thumb_frame.add_overlay(&select_check);
+    thumb_frame.add_overlay(&select_btn);
 
     // Sağ üst favori yıldız butonu
     let fav_btn = gtk4::ToggleButton::builder()
@@ -319,7 +369,6 @@ pub fn build_clip_tile(
         .active(clip.favorite)
         .halign(gtk4::Align::End)
         .valign(gtk4::Align::Start)
-        .visible(clip.favorite)
         .tooltip_text("Favorilere ekle / çıkar")
         .css_classes(if clip.favorite {
             vec!["tile-fav-btn", "starred"]
@@ -327,6 +376,8 @@ pub fn build_clip_tile(
             vec!["tile-fav-btn"]
         })
         .build();
+    fav_btn.set_cursor_from_name(Some("pointer"));
+    set_overlay_shown(&fav_btn, clip.favorite);
     {
         let on_toggle_favorite = Rc::clone(&cb.on_toggle_favorite);
         let clip_clone = clip.clone();
@@ -344,10 +395,10 @@ pub fn build_clip_tile(
             });
             if active {
                 btn.add_css_class("starred");
-                btn.set_visible(true);
+                set_overlay_shown(btn, true);
             } else {
                 btn.remove_css_class("starred");
-                btn.set_visible(hover_active.get());
+                set_overlay_shown(btn, hover_active.get());
             }
             on_toggle_favorite(clip_clone.clone(), active);
         });
@@ -365,7 +416,7 @@ pub fn build_clip_tile(
     let motion = gtk4::EventControllerMotion::new();
     {
         let fav_btn_ref = fav_btn.clone();
-        let select_check_ref = select_check.clone();
+        let select_btn_ref = select_btn.clone();
         let scrub_bar_ref = scrub_bar.clone();
         let hover_active = Rc::clone(&hover_active);
         let last_frame_idx = Rc::clone(&last_frame_idx);
@@ -377,8 +428,8 @@ pub fn build_clip_tile(
 
         motion.connect_enter(move |_, _, _| {
             hover_active.set(true);
-            fav_btn_ref.set_visible(true);
-            select_check_ref.set_visible(true);
+            set_overlay_shown(&fav_btn_ref, true);
+            set_overlay_shown(&select_btn_ref, true);
             scrub_bar_ref.set_visible(true);
 
             let has_cached = cache_ref
@@ -499,7 +550,7 @@ pub fn build_clip_tile(
     }
     {
         let fav_btn_ref = fav_btn.clone();
-        let select_check_ref = select_check.clone();
+        let select_btn_ref = select_btn.clone();
         let scrub_bar_ref = scrub_bar.clone();
         let hover_active = Rc::clone(&hover_active);
         let last_frame_idx = Rc::clone(&last_frame_idx);
@@ -511,36 +562,47 @@ pub fn build_clip_tile(
             last_frame_idx.set(None);
             scrub_bar_ref.set_visible(false);
             if !fav_btn_ref.is_active() {
-                fav_btn_ref.set_visible(false);
+                set_overlay_shown(&fav_btn_ref, false);
             }
-            if !selection_mode.get() && !select_check_ref.is_active() {
-                select_check_ref.set_visible(false);
+            if !selection_mode.get() && !select_btn_ref.is_active() {
+                set_overlay_shown(&select_btn_ref, false);
             }
             picture_ref.set_paintable(Some(&orig_paintable));
         });
     }
     thumb_frame.add_controller(motion);
 
-    // Tıklama: Ctrl+tık veya seçim modunda seçimi değiştir, normalde editörü aç
+    // Tıklama: doğrudan `picture` üzerinde `connect_released` — kardeş overlay butonlarına
+    // (favori/seçim) yapılan tıklamalar asla klibi açmaz veya çift tetiklenmez.
     {
-        let click = gtk4::GestureClick::new();
+        let click = gtk4::GestureClick::builder().button(1).build();
         let clip_for_click = clip.clone();
         let on_edit_click = Rc::clone(&cb.on_edit);
-        let select_check_ref = select_check.clone();
+        let select_btn_ref = select_btn.clone();
         let selection_mode = Rc::clone(&selection_mode);
-        click.connect_pressed(move |gesture, n_press, _, _| {
-            if n_press == 1 {
-                let ctrl = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK);
-                if ctrl || selection_mode.get() {
-                    select_check_ref.set_active(!select_check_ref.is_active());
-                } else {
-                    on_edit_click(clip_for_click.clone());
-                }
+        let pic_weak = picture.downgrade();
+        click.connect_released(move |gesture, n_press, x, y| {
+            let Some(pic) = pic_weak.upgrade() else {
+                return;
+            };
+            if n_press != 1
+                || x < 0.0
+                || y < 0.0
+                || x > f64::from(pic.width())
+                || y > f64::from(pic.height())
+            {
+                return;
+            }
+            let ctrl = gesture
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            if ctrl || selection_mode.get() {
+                select_btn_ref.set_active(!select_btn_ref.is_active());
+            } else {
+                on_edit_click(clip_for_click.clone());
             }
         });
-        thumb_frame.add_controller(click);
+        picture.add_controller(click);
     }
 
     aspect.set_child(Some(&thumb_frame));
@@ -560,21 +622,31 @@ pub fn build_clip_tile(
         .build();
     meta_box.set_cursor_from_name(Some("pointer"));
     {
-        let click = gtk4::GestureClick::new();
+        let click = gtk4::GestureClick::builder().button(1).build();
         let clip_for_click = clip.clone();
         let on_edit_click = Rc::clone(&cb.on_edit);
-        let select_check_ref = select_check.clone();
+        let select_btn_ref = select_btn.clone();
         let selection_mode = Rc::clone(&selection_mode);
-        click.connect_pressed(move |gesture, n_press, _, _| {
-            if n_press == 1 {
-                let ctrl = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK);
-                if ctrl || selection_mode.get() {
-                    select_check_ref.set_active(!select_check_ref.is_active());
-                } else {
-                    on_edit_click(clip_for_click.clone());
-                }
+        let meta_weak = meta_box.downgrade();
+        click.connect_released(move |gesture, n_press, x, y| {
+            let Some(mb) = meta_weak.upgrade() else {
+                return;
+            };
+            if n_press != 1
+                || x < 0.0
+                || y < 0.0
+                || x > f64::from(mb.width())
+                || y > f64::from(mb.height())
+            {
+                return;
+            }
+            let ctrl = gesture
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            if ctrl || selection_mode.get() {
+                select_btn_ref.set_active(!select_btn_ref.is_active());
+            } else {
+                on_edit_click(clip_for_click.clone());
             }
         });
         meta_box.add_controller(click);
@@ -671,7 +743,8 @@ pub fn build_clip_tile(
     TileHandle {
         clip_id: clip.id.clone(),
         root: tile,
-        select_check,
+        select_btn,
+        select_icon,
         fav_btn,
         selection_mode,
         hover_active,

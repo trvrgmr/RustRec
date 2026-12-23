@@ -11,24 +11,26 @@ use eframe::egui::{
 };
 use rustrec_core::ClipMetadata;
 
-pub const BG_STAGE: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x14);
-pub const BG_DECK: Color32 = Color32::from_rgb(0x12, 0x16, 0x20);
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x15, 0x1a, 0x26);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x1b, 0x22, 0x30);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x24, 0x2d, 0x40);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x0f, 0x13, 0x1c);
-pub const BG_DISABLED: Color32 = Color32::from_rgb(0x20, 0x27, 0x36);
+pub const BG_STAGE: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x20);
+pub const BG_DECK: Color32 = Color32::from_rgb(0x22, 0x22, 0x26);
+pub const BG_PANEL: Color32 = Color32::from_rgb(0x26, 0x26, 0x2b);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x33);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x36, 0x36, 0x3c);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1d);
+pub const BG_DISABLED: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2f);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x27, 0x30, 0x43);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x35, 0x41, 0x5a);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x38, 0x38, 0x3e);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x52);
 
+pub const ACCENT_PRIMARY: Color32 = Color32::from_rgb(0x35, 0x84, 0xe4);
+pub const TEXT_ON_PRIMARY: Color32 = Color32::WHITE;
 pub const ACCENT_TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
 pub const ACCENT_DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
-pub const ACCENT_RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
+pub const ACCENT_RED: Color32 = Color32::from_rgb(0xe0, 0x4f, 0x4f);
 pub const ACCENT_STAR: Color32 = Color32::from_rgb(0xf5, 0xb9, 0x42);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf1, 0xf5, 0xf9);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf5, 0xf5, 0xf7);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xa0, 0xa0, 0xab);
 pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(0x07, 0x12, 0x14);
 
 const MONTHS_TR: [&str; 12] = [
@@ -131,8 +133,8 @@ pub fn apply_dark_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x2b, 0x36, 0x4d);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2b, 0x36, 0x4d);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x3d, 0x3d, 0x45);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x3d, 0x3d, 0x45);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_TEAL);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
@@ -244,6 +246,225 @@ pub fn draw_pill_badge(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired_size = Vec2::new(40.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+    let radius = rect.height() * 0.5;
+    let bg = if *on {
+        ACCENT_PRIMARY
+    } else if response.hovered() {
+        BG_CARD_HOVER
+    } else {
+        BG_INPUT
+    };
+    let border = if *on {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, BORDER_STRONG)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius.round() as u8), bg);
+    if border != Stroke::NONE {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius.round() as u8),
+            border,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let knob_r = radius - 3.0;
+    let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    let knob_color = if *on { Color32::WHITE } else { TEXT_PRIMARY };
+    painter.circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, knob_color);
+    response
+}
+
+pub fn keycap_badge(ui: &mut egui::Ui, text: &str) {
+    let label = if text.trim().is_empty() {
+        "Atanmadı".to_string()
+    } else {
+        text.replace('+', " + ")
+    };
+    egui::Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .monospace()
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+        });
+}
+
+pub fn tab_pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 0x2e)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if active {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 0xb8))
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let text_color = if active { TEXT_PRIMARY } else { TEXT_MUTED };
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .size(12.5)
+            .strong()
+            .color(text_color),
+    )
+    .fill(fill)
+    .stroke(border)
+    .corner_radius(CornerRadius::same(16))
+    .min_size(Vec2::new(0.0, 30.0));
+    ui.add(btn)
+}
+
+pub fn segmented_pill_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+) {
+    egui::Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(val, label) in options {
+                    let selected = *current == val;
+                    let fill = if selected {
+                        ACCENT_PRIMARY
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if selected {
+                        TEXT_ON_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).size(12.0).strong().color(fg),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(15))
+                    .min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(btn).clicked() {
+                        *current = val;
+                    }
+                }
+            });
+        });
+}
+
+pub fn settings_tab_banner(ui: &mut egui::Ui, title: &str, desc: &str) {
+    let resp = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 0x15))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x12),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title)
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if !desc.is_empty() {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(desc).size(12.0).color(TEXT_MUTED));
+            }
+        });
+    let r = resp.response.rect;
+    let stripe = Rect::from_min_max(r.min, Pos2::new(r.min.x + 3.0, r.max.y));
+    ui.painter()
+        .rect_filled(stripe, CornerRadius::same(2), ACCENT_PRIMARY);
+}
+
+pub fn settings_section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.5)
+            .strong()
+            .color(Color32::from_rgba_unmultiplied(0xf5, 0xf5, 0xf7, 0x8f)),
+    );
+}
+
+pub fn settings_card(ui: &mut egui::Ui, add_rows: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_rows(ui);
+        });
+}
+
+pub fn setting_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    desc: &str,
+    first: bool,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
+    if !first {
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(sep_rect.shrink2(Vec2::new(18.0, 0.0)), CornerRadius::ZERO, BORDER_SUBTLE);
+    }
+    egui::Frame::NONE
+        .inner_margin(Margin::symmetric(18, 12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let left_w = (ui.available_width() * 0.44).clamp(180.0, 380.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        if !desc.is_empty() {
+                            ui.label(egui::RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                        }
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    add_control(ui);
+                });
+            });
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

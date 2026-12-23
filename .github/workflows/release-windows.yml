@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build unsigned Windows x64 binaries
+    name: Build Windows x64 binaries
     runs-on: windows-latest
     env:
       RUSTFLAGS: "-C target-feature=+crt-static"
@@ -19,6 +19,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Cargo.toml icinde [workspace.package] version bulunamadi."
+          }
+          $pkgVersion = $Matches[1]
+          $expectedTag = "v$pkgVersion"
+          if ($tag -ne $expectedTag) {
+            throw "Tag ($tag) ile Cargo.toml surumu ($expectedTag) uyusmuyor!"
+          }
+          Write-Host "Surum dogrulandi: $tag"
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,16 +74,21 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-binaries
 
-      - name: Download static FFmpeg (Gyan.dev essentials) and package ZIP
+      - name: Package portable ZIP, update ZIP, and update-manifest.json
         shell: pwsh
         run: |
           $pkg = "dist/rustrec-windows-x64"
+          $updPkg = "dist/rustrec-windows-x64-update"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          New-Item -ItemType Directory -Force -Path $updPkg | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
           if (Test-Path "signed-binaries") {
             Copy-Item signed-binaries/*.exe $pkg/ -Force
+            Copy-Item signed-binaries/*.exe $updPkg/ -Force
           } else {
             Copy-Item unsigned-binaries/*.exe $pkg/ -Force
+            Copy-Item unsigned-binaries/*.exe $updPkg/ -Force
           }
 
           $ffZip = "ffmpeg-release-essentials.zip"
@@ -93,22 +114,51 @@ jobs:
           Varsayilan Kisayollar
           ---------------------
           - Alt + F10 : Anlik klibi kaydet
-          - Alt + F9  : Kayit tamponunu baslat / durdur
+          - Alt + F9  : Anlik klip kaydini baslat / durdur
           '@ | Set-Content -Path (Join-Path $pkg "README-WINDOWS.txt") -Encoding UTF8
 
-          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
           Compress-Archive -Path "$pkg/*" -DestinationPath "release-assets/rustrec-windows-x64.zip" -Force
 
-      - name: Upload packaged ZIP artifact
+          $updZip = "release-assets/rustrec-windows-x64-update.zip"
+          Compress-Archive -Path "$updPkg/*" -DestinationPath $updZip -Force
+
+          $cargoToml = Get-Content -Raw Cargo.toml
+          $null = $cargoToml -match '(?m)^version\s*=\s*"([^"]+)"'
+          $version = $Matches[1]
+          $tag = if ("${{ github.ref }}".StartsWith("refs/tags/v")) { "${{ github.ref_name }}" } else { "v$version" }
+          $hash = (Get-FileHash -Path $updZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -Path $updZip).Length
+          $repo = "${{ github.repository }}"
+
+          $manifest = [ordered]@{
+            version      = $version
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes        = "RustRec $tag surumu yayinlandi."
+            release_url  = "https://github.com/$repo/releases/tag/$tag"
+            windows_x64  = [ordered]@{
+              url        = "https://github.com/$repo/releases/download/$tag/rustrec-windows-x64-update.zip"
+              sha256     = $hash
+              size_bytes = $size
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "release-assets/update-manifest.json" -Encoding UTF8
+
+      - name: Upload packaged release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rustrec-windows-x64-zip
-          path: release-assets/rustrec-windows-x64.zip
+          name: rustrec-windows-x64-assets
+          path: |
+            release-assets/rustrec-windows-x64.zip
+            release-assets/rustrec-windows-x64-update.zip
+            release-assets/update-manifest.json
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/rustrec-windows-x64.zip
+          files: |
+            release-assets/rustrec-windows-x64.zip
+            release-assets/rustrec-windows-x64-update.zip
+            release-assets/update-manifest.json
           generate_release_notes: true

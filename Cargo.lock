@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-cli"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "clap",
  "rustrec-core",
@@ -2765,12 +2765,16 @@ dependencies = [
 
 [[package]]
 name = "rustrec-core"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
+ "crc32fast",
  "dirs",
+ "flate2",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.2",
@@ -2778,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-daemon"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "ashpd",
  "chrono",
@@ -2801,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-game-detect"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "dirs",
  "rustrec-core",
@@ -2816,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-gui"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "gtk4",
@@ -2833,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-gui-win"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "eframe",
@@ -2843,6 +2847,7 @@ dependencies = [
  "rustrec-daemon",
  "rustrec-media",
  "rustrec-recorder",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.59.0",
@@ -2851,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-media"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "hex",
@@ -2867,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-recorder"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "libc",

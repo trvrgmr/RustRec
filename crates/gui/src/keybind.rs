@@ -4,8 +4,6 @@ use std::rc::Rc;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
 
 /// `gdk::Key` + modifier bilgisini `rustrec_daemon::hotkeys::parse_hotkey` uyumlu
 /// metne çevirir (`Alt+F10`, `Ctrl+Shift+S`, `Super+F9`, `Print`).
@@ -78,23 +76,34 @@ pub fn format_gdk_key(keyval: gdk::Key, mods: gdk::ModifierType) -> Option<Strin
     Some(parts.join("+"))
 }
 
-/// Görsel kısayol yakalayıcı satırı (`Tuşlara basın…`).
-pub fn build_keybind_row(
-    title: &str,
+fn format_keycap_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Atanmadı".to_string()
+    } else {
+        trimmed.replace('+', " + ")
+    }
+}
+
+/// Lapse tarzı `[ Alt + F10 ]` keycap rozeti + `Tuşu Değiştir` butonu döndürür.
+pub fn build_keybind_control(
     initial: &str,
     value: Rc<RefCell<String>>,
-) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .subtitle("Atamak için butona tıklayıp tuş kombinasyonuna basın.")
+) -> (gtk4::Box, gtk4::Label) {
+    let container = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+
+    let keycap = gtk4::Label::builder()
+        .label(format_keycap_display(initial))
+        .css_classes(["settings-keycap"])
+        .valign(gtk4::Align::Center)
         .build();
 
     let btn = gtk4::Button::builder()
-        .label(if initial.trim().is_empty() {
-            "Atanmadı"
-        } else {
-            initial
-        })
+        .label("Tuşu Değiştir")
         .valign(gtk4::Align::Center)
         .css_classes(["keybind-btn"])
         .build();
@@ -103,22 +112,16 @@ pub fn build_keybind_row(
 
     {
         let capturing = Rc::clone(&capturing);
-        let value_click = Rc::clone(&value);
         btn.connect_clicked(move |b| {
             let next = !capturing.get();
             capturing.set(next);
             if next {
-                b.set_label("Tuşlara basın… (Esc: iptal)");
+                b.set_label("Tuşlara basın…");
                 b.add_css_class("capturing");
                 b.grab_focus();
             } else {
                 b.remove_css_class("capturing");
-                let cur = value_click.borrow().clone();
-                b.set_label(if cur.trim().is_empty() {
-                    "Atanmadı"
-                } else {
-                    &cur
-                });
+                b.set_label("Tuşu Değiştir");
             }
         });
     }
@@ -127,22 +130,17 @@ pub fn build_keybind_row(
     key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let capturing_focus = Rc::clone(&capturing);
-        let value_focus = Rc::clone(&value);
         btn.connect_has_focus_notify(move |b| {
             if !b.has_focus() && capturing_focus.get() {
                 capturing_focus.set(false);
                 b.remove_css_class("capturing");
-                let cur = value_focus.borrow().clone();
-                b.set_label(if cur.trim().is_empty() {
-                    "Atanmadı"
-                } else {
-                    &cur
-                });
+                b.set_label("Tuşu Değiştir");
             }
         });
         let capturing = Rc::clone(&capturing);
         let value = Rc::clone(&value);
         let btn_ref = btn.clone();
+        let keycap_ref = keycap.clone();
         key_ctrl.connect_key_pressed(move |_, keyval, _, mods| {
             if !capturing.get() {
                 return glib::Propagation::Proceed;
@@ -150,17 +148,13 @@ pub fn build_keybind_row(
             if keyval == gdk::Key::Escape {
                 capturing.set(false);
                 btn_ref.remove_css_class("capturing");
-                let cur = value.borrow().clone();
-                btn_ref.set_label(if cur.trim().is_empty() {
-                    "Atanmadı"
-                } else {
-                    &cur
-                });
+                btn_ref.set_label("Tuşu Değiştir");
                 return glib::Propagation::Stop;
             }
             if let Some(formatted) = format_gdk_key(keyval, mods) {
                 *value.borrow_mut() = formatted.clone();
-                btn_ref.set_label(&formatted);
+                keycap_ref.set_label(&format_keycap_display(&formatted));
+                btn_ref.set_label("Tuşu Değiştir");
                 btn_ref.remove_css_class("capturing");
                 capturing.set(false);
                 return glib::Propagation::Stop;
@@ -170,8 +164,9 @@ pub fn build_keybind_row(
     }
     btn.add_controller(key_ctrl);
 
-    row.add_suffix(&btn);
-    row
+    container.append(&keycap);
+    container.append(&btn);
+    (container, keycap)
 }
 
 #[cfg(test)]

@@ -9,9 +9,11 @@ pub mod error;
 pub mod ipc;
 pub mod naming;
 pub mod types;
+pub mod updater;
 
 pub use config::{
-    AppConfig, AudioConfig, ExportConfig, GeneralConfig, HotkeyConfig, NamingConfig, RecorderConfig,
+    AppConfig, AudioConfig, ExportConfig, GeneralConfig, HotkeyConfig, NamingConfig,
+    RecorderConfig, UpdatesConfig,
 };
 pub use error::CoreError;
 pub use ipc::{default_socket_path, IpcData, IpcRequest, IpcResponse};

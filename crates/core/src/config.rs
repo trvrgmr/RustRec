@@ -155,6 +155,24 @@ impl Default for ExportConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub auto_check: bool,
+    pub skipped_version: Option<String>,
+    pub last_checked_epoch_secs: Option<i64>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            skipped_version: None,
+            last_checked_epoch_secs: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -164,6 +182,7 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     pub naming: NamingConfig,
     pub export: ExportConfig,
+    pub updates: UpdatesConfig,
 }
 
 impl AppConfig {
@@ -449,5 +468,35 @@ autostart_replay = false
 
         let reloaded_ws = AppConfig::load_from(&path).unwrap();
         assert_eq!(reloaded_ws.general.notification_sound_path, None);
+    }
+
+    #[test]
+    fn legacy_toml_without_updates_defaults_auto_check_true_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy.toml");
+        fs::write(
+            &path,
+            r#"
+[general]
+notifications_enabled = true
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert!(cfg.updates.auto_check);
+        assert_eq!(cfg.updates.skipped_version, None);
+        assert_eq!(cfg.updates.last_checked_epoch_secs, None);
+
+        let mut updated = cfg;
+        updated.updates.auto_check = false;
+        updated.updates.skipped_version = Some("0.1.9".to_string());
+        updated.updates.last_checked_epoch_secs = Some(1_798_000_000);
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert!(!reloaded.updates.auto_check);
+        assert_eq!(reloaded.updates.skipped_version.as_deref(), Some("0.1.9"));
+        assert_eq!(reloaded.updates.last_checked_epoch_secs, Some(1_798_000_000));
     }
 }

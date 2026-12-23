@@ -100,25 +100,67 @@
     border-radius: 0;
 }
 
-.tile-select-check {
-    margin: 6px;
+.overlay-hidden {
+    opacity: 0;
+}
+
+.tile-select-btn {
+    margin: 7px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    border-radius: 7px;
+    background-color: rgba(0, 0, 0, 0.62);
+    color: #071214;
+    border: 1.5px solid rgba(255, 255, 255, 0.35);
+    box-shadow: none;
+    transition: opacity 110ms ease, background-color 110ms ease, border-color 110ms ease;
+}
+
+.tile-select-btn:hover {
+    background-color: rgba(0, 0, 0, 0.78);
+    border-color: rgba(255, 255, 255, 0.72);
+}
+
+.tile-select-btn.selected {
+    background-color: #2dd4bf;
+    color: #071214;
+    border-color: #2dd4bf;
+}
+
+.tile-select-btn.selected:hover {
+    background-color: #5eead4;
+    border-color: #5eead4;
 }
 
 .tile-fav-btn {
-    margin: 6px;
+    margin: 7px;
     min-width: 26px;
     min-height: 26px;
     padding: 0;
     border-radius: 999px;
     background-color: rgba(0, 0, 0, 0.62);
-    color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: none;
+    transition: opacity 110ms ease, background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.tile-fav-btn:hover {
+    background-color: rgba(0, 0, 0, 0.82);
+    border-color: rgba(255, 255, 255, 0.48);
+    color: #ffffff;
 }
 
 .tile-fav-btn.starred {
     color: #f5b942;
-    background-color: rgba(20, 20, 24, 0.82);
-    border-color: rgba(245, 185, 66, 0.55);
+    background-color: rgba(20, 20, 24, 0.86);
+    border-color: rgba(245, 185, 66, 0.60);
+}
+
+.tile-fav-btn.starred:hover {
+    background-color: rgba(28, 28, 34, 0.94);
+    border-color: #f5b942;
 }
 
 .clip-tile.selected {
@@ -180,4 +222,196 @@ window.hud-window {
     font-size: 12px;
     font-weight: 700;
     letter-spacing: 0.4px;
+}
+
+/* Kütüphane temasıyla uyumlu kategorize Ayarlar penceresi */
+.settings-surface {
+    background-color: var(--window-bg-color);
+    color: var(--window-fg-color);
+}
+
+.settings-header {
+    padding: 18px 22px 10px 22px;
+}
+
+.settings-title {
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--window-fg-color);
+}
+
+.settings-subtitle {
+    font-size: 12px;
+    color: alpha(currentColor, 0.65);
+}
+
+.settings-save-pill {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    font-weight: 700;
+    font-size: 12.5px;
+    border-radius: 999px;
+    padding: 6px 16px;
+    border: none;
+}
+
+.settings-save-pill:hover {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 86%, white);
+}
+
+.settings-cancel-pill {
+    background-color: alpha(currentColor, 0.08);
+    color: var(--window-fg-color);
+    font-size: 12.5px;
+    border-radius: 999px;
+    padding: 6px 14px;
+    border: 1px solid alpha(currentColor, 0.10);
+}
+
+.settings-cancel-pill:hover {
+    background-color: alpha(currentColor, 0.13);
+}
+
+.settings-tab-bar {
+    padding: 4px 22px 14px 22px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+
+.settings-tab-pill {
+    background-color: transparent;
+    color: alpha(currentColor, 0.70);
+    font-size: 12.5px;
+    font-weight: 600;
+    border-radius: 999px;
+    padding: 5px 14px;
+    border: 1px solid alpha(currentColor, 0.10);
+    box-shadow: none;
+}
+
+.settings-tab-pill:hover {
+    background-color: alpha(currentColor, 0.06);
+    color: var(--window-fg-color);
+}
+
+.settings-tab-pill:checked {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+    color: var(--window-fg-color);
+    border-color: color-mix(in srgb, var(--accent-bg-color) 75%, transparent);
+}
+
+.settings-scroll-body {
+    padding: 16px 22px 22px 22px;
+}
+
+/* Sekme özet kartı (etkileşimsiz bilgi şeridi) */
+.settings-tab-banner {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 8%, alpha(currentColor, 0.02));
+    border: 1px solid alpha(currentColor, 0.07);
+    border-left: 3px solid var(--accent-bg-color);
+    border-radius: 10px;
+    padding: 12px 16px;
+}
+
+.settings-tab-banner-icon {
+    color: var(--accent-color);
+    opacity: 0.92;
+}
+
+.settings-tab-banner-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--window-fg-color);
+}
+
+.settings-tab-banner-desc {
+    font-size: 12px;
+    color: alpha(currentColor, 0.68);
+}
+
+.settings-section-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: alpha(currentColor, 0.56);
+    padding: 6px 4px 0 4px;
+}
+
+.settings-card {
+    background-color: alpha(currentColor, 0.045);
+    border: 1px solid alpha(currentColor, 0.09);
+    border-radius: 12px;
+}
+
+.settings-row {
+    padding: 12px 18px;
+}
+
+.settings-row-sep {
+    border-top: 1px solid alpha(currentColor, 0.07);
+}
+
+.settings-row-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--window-fg-color);
+}
+
+.settings-row-desc {
+    font-size: 11.5px;
+    color: alpha(currentColor, 0.62);
+}
+
+.settings-keycap {
+    background-color: var(--view-bg-color);
+    border: 1px solid alpha(currentColor, 0.16);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--window-fg-color);
+    font-variant-numeric: tabular-nums;
+}
+
+.settings-seg-box {
+    background-color: var(--view-bg-color);
+    border: 1px solid alpha(currentColor, 0.10);
+    border-radius: 999px;
+    padding: 3px;
+}
+
+.settings-seg-btn {
+    background-color: transparent;
+    color: alpha(currentColor, 0.68);
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 999px;
+    padding: 3px 11px;
+    min-height: 24px;
+    border: none;
+    box-shadow: none;
+}
+
+.settings-seg-btn:hover {
+    color: var(--window-fg-color);
+}
+
+.settings-seg-btn:checked {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    font-weight: 700;
+}
+
+.settings-seg-btn:disabled {
+    opacity: 0.35;
+}
+
+.settings-info-pill {
+    background-color: var(--view-bg-color);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: monospace;
+    font-size: 11.5px;
+    color: alpha(currentColor, 0.80);
 }

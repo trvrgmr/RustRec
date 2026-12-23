@@ -201,6 +201,7 @@ struct AppState {
     gallery_cache: Rc<RefCell<GalleryCache>>,
     filter: RefCell<FilterState>,
     selected_ids: RefCell<HashSet<String>>,
+    pinned_unfavorited_ids: RefCell<HashSet<String>>,
     selection_mode: Cell<bool>,
     focused_index: Cell<Option<usize>>,
     is_recording: Cell<bool>,
@@ -242,6 +243,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         gallery_cache: Rc::new(RefCell::new(GalleryCache::new())),
         filter: RefCell::new(FilterState::default()),
         selected_ids: RefCell::new(HashSet::new()),
+        pinned_unfavorited_ids: RefCell::new(HashSet::new()),
         selection_mode: Cell::new(false),
         focused_index: Cell::new(None),
         is_recording: Cell::new(false),
@@ -290,12 +292,12 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
 
     let toggle_btn = gtk4::Button::builder()
         .label("Başlat")
-        .tooltip_text("Anlık tekrar kaydını başlat veya durdur")
+        .tooltip_text("Anlık klip kaydını başlat veya durdur")
         .valign(gtk4::Align::Center)
         .build();
     let save_btn = gtk4::Button::builder()
         .label("Klip Al")
-        .tooltip_text("Mevcut tekrar tamponunu klip olarak kaydet")
+        .tooltip_text("Son anları klip olarak kaydet")
         .sensitive(false)
         .valign(gtk4::Align::Center)
         .css_classes(["suggested-action"])
@@ -338,12 +340,6 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         .tooltip_text("Oyuna göre filtrele")
         .build();
 
-    let fav_filter_btn = gtk4::ToggleButton::builder()
-        .icon_name("starred-symbolic")
-        .label("Favoriler")
-        .tooltip_text("Yalnızca favori klipleri göster")
-        .build();
-
     let select_mode_btn = gtk4::ToggleButton::builder()
         .icon_name("selection-mode-symbolic")
         .label("Seç")
@@ -374,7 +370,6 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         .css_classes(["filter-bar"])
         .build();
     filter_bar.append(&game_dropdown);
-    filter_bar.append(&fav_filter_btn);
     filter_bar.append(&search_entry);
     filter_bar.append(&count_label);
     filter_bar.append(&sort_dropdown);
@@ -473,10 +468,14 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let state = Rc::clone(&state);
         let bulk_bar = bulk_bar.clone();
         let bulk_count_lbl = bulk_count_lbl.clone();
+        let bulk_fav_btn = bulk_fav_btn.clone();
+        let bulk_delete_btn = bulk_delete_btn.clone();
         Rc::new(move || {
             let n = state.selected_ids.borrow().len();
             bulk_count_lbl.set_label(&format!("{n} klip seçildi"));
-            bulk_bar.set_visible(n > 0);
+            bulk_fav_btn.set_sensitive(n > 0);
+            bulk_delete_btn.set_sensitive(n > 0);
+            bulk_bar.set_visible(n > 0 || state.selection_mode.get());
         })
     };
 
@@ -575,6 +574,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                     clip.thumbnail_path.as_deref(),
                                 );
                                 state.selected_ids.borrow_mut().remove(&clip.id);
+                                state.pinned_unfavorited_ids.borrow_mut().remove(&clip.id);
                                 update_bulk_bar();
                                 toast_overlay.add_toast(adw::Toast::new("Klip silindi"));
                                 trigger_library_scan(&state);
@@ -626,6 +626,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     for clip in &targets {
                         if delete_clip_files(clip, &cfg).is_ok() {
                             cache.evict_clip(&clip.id, clip.thumbnail_path.as_deref());
+                            state.pinned_unfavorited_ids.borrow_mut().remove(&clip.id);
                             deleted += 1;
                         }
                     }
@@ -699,10 +700,18 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     };
 
     // --- Render yardımcıları ---
-    let dropdown_game_names: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(vec![None]));
+    #[derive(Clone)]
+    enum GameFilterEntry {
+        All,
+        Favorites,
+        Game(String),
+    }
+
+    let dropdown_entries: Rc<RefCell<Vec<GameFilterEntry>>> =
+        Rc::new(RefCell::new(vec![GameFilterEntry::All, GameFilterEntry::Favorites]));
     let updating_game_dropdown = Rc::new(Cell::new(false));
-    type RenderGallerySlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-    let render_gallery_cell: RenderGallerySlot = Rc::new(RefCell::new(None));
+    type RenderDropdownSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let render_game_dropdown_cell: RenderDropdownSlot = Rc::new(RefCell::new(None));
 
     let render_gallery: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -713,13 +722,30 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let open_editor = Rc::clone(&open_editor);
         let gallery_delete_handler = Rc::clone(&gallery_delete_handler);
         let update_bulk_bar = Rc::clone(&update_bulk_bar);
-        let render_gallery_cell_ref = Rc::clone(&render_gallery_cell);
+        let render_dropdown_cell_ref = Rc::clone(&render_game_dropdown_cell);
         let toast_overlay = toast_overlay.clone();
 
         Rc::new(move || {
             let clips = state.clips.borrow();
             let filter = state.filter.borrow();
-            let filtered = filter_and_sort_clips(&clips, &filter);
+            let pinned = state.pinned_unfavorited_ids.borrow();
+            let filtered = if filter.favorites_only && !pinned.is_empty() {
+                let eligible: Vec<ClipMetadata> = clips
+                    .iter()
+                    .filter(|c| c.favorite || pinned.contains(&c.id))
+                    .cloned()
+                    .collect();
+                let relaxed = FilterState {
+                    selected_game: filter.selected_game.clone(),
+                    query: filter.query.clone(),
+                    sort: filter.sort,
+                    favorites_only: false,
+                };
+                filter_and_sort_clips(&eligible, &relaxed)
+            } else {
+                filter_and_sort_clips(&clips, &filter)
+            };
+            drop(pinned);
             let sort = filter.sort;
             let total_bytes = total_library_size_bytes(&filtered);
             drop(filter);
@@ -768,7 +794,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             let on_toggle_favorite: Rc<dyn Fn(ClipMetadata, bool)> = {
                 let state = Rc::clone(&state);
                 let toast_overlay = toast_overlay.clone();
-                let render_cell = Rc::clone(&render_gallery_cell_ref);
+                let render_dd_cell = Rc::clone(&render_dropdown_cell_ref);
                 Rc::new(move |clip: ClipMetadata, fav: bool| {
                     let mut updated = clip.clone();
                     updated.favorite = fav;
@@ -789,10 +815,16 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     {
                         item.favorite = fav;
                     }
-                    if state.filter.borrow().favorites_only && !fav {
-                        if let Some(r) = render_cell.borrow().as_ref() {
-                            r();
+                    if state.filter.borrow().favorites_only {
+                        let mut pinned = state.pinned_unfavorited_ids.borrow_mut();
+                        if fav {
+                            pinned.remove(&clip.id);
+                        } else {
+                            pinned.insert(clip.id.clone());
                         }
+                    }
+                    if let Some(r_dd) = render_dd_cell.borrow().as_ref() {
+                        r_dd();
                     }
                 })
             };
@@ -891,51 +923,62 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             *state.tile_handles.borrow_mut() = handles;
         })
     };
-    *render_gallery_cell.borrow_mut() = Some(Rc::clone(&render_gallery));
 
     let render_game_dropdown: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
         let game_dropdown = game_dropdown.clone();
-        let dropdown_game_names = Rc::clone(&dropdown_game_names);
+        let dropdown_entries = Rc::clone(&dropdown_entries);
         let updating_game_dropdown = Rc::clone(&updating_game_dropdown);
 
         Rc::new(move || {
             updating_game_dropdown.set(true);
             let clips = state.clips.borrow();
-            let selected = state.filter.borrow().selected_game.clone();
+            let fav_count = clips.iter().filter(|c| c.favorite).count();
+            let (selected_game, fav_only) = {
+                let f = state.filter.borrow();
+                (f.selected_game.clone(), f.favorites_only)
+            };
 
-            let mut names: Vec<Option<String>> = Vec::new();
+            let mut entries: Vec<GameFilterEntry> = Vec::new();
             let mut labels: Vec<String> = Vec::new();
             let mut selected_index = 0u32;
 
             labels.push(format!("Tüm Oyunlar ({})", clips.len()));
-            names.push(None);
+            entries.push(GameFilterEntry::All);
 
-            for (idx, (game, count)) in group_game_counts(&clips).into_iter().enumerate() {
-                if selected.as_deref() == Some(game.as_str()) {
-                    selected_index = (idx + 1) as u32;
-                }
-                labels.push(format!("{game} ({count})"));
-                names.push(Some(game));
+            labels.push(format!("★ Favoriler ({fav_count})"));
+            entries.push(GameFilterEntry::Favorites);
+
+            if fav_only && selected_game.is_none() {
+                selected_index = 1;
             }
 
-            if selected.is_some() && selected_index == 0 {
+            for (idx, (game, count)) in group_game_counts(&clips).into_iter().enumerate() {
+                if selected_game.as_deref() == Some(game.as_str()) {
+                    selected_index = (idx + 2) as u32;
+                }
+                labels.push(format!("{game} ({count})"));
+                entries.push(GameFilterEntry::Game(game));
+            }
+
+            if selected_game.is_some() && selected_index == 0 {
                 state.filter.borrow_mut().selected_game = None;
             }
 
             let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
             let new_model = gtk4::StringList::new(&label_refs);
-            *dropdown_game_names.borrow_mut() = names;
+            *dropdown_entries.borrow_mut() = entries;
             game_dropdown.set_model(Some(&new_model));
             game_dropdown.set_selected(selected_index);
             updating_game_dropdown.set(false);
         })
     };
+    *render_game_dropdown_cell.borrow_mut() = Some(Rc::clone(&render_game_dropdown));
 
     // --- Sinyal bağlantıları ---
     {
         let state = Rc::clone(&state);
-        let dropdown_game_names = Rc::clone(&dropdown_game_names);
+        let dropdown_entries = Rc::clone(&dropdown_entries);
         let updating_game_dropdown = Rc::clone(&updating_game_dropdown);
         let render_gallery = Rc::clone(&render_gallery);
         game_dropdown.connect_selected_notify(move |dd| {
@@ -943,22 +986,30 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 return;
             }
             let idx = dd.selected() as usize;
-            let chosen = dropdown_game_names
+            let entry = dropdown_entries
                 .borrow()
                 .get(idx)
                 .cloned()
-                .flatten();
-            state.filter.borrow_mut().selected_game = chosen;
-            state.focused_index.set(None);
-            render_gallery();
-        });
-    }
-
-    {
-        let state = Rc::clone(&state);
-        let render_gallery = Rc::clone(&render_gallery);
-        fav_filter_btn.connect_toggled(move |btn| {
-            state.filter.borrow_mut().favorites_only = btn.is_active();
+                .unwrap_or(GameFilterEntry::All);
+            {
+                let mut f = state.filter.borrow_mut();
+                match entry {
+                    GameFilterEntry::All => {
+                        f.selected_game = None;
+                        f.favorites_only = false;
+                        state.pinned_unfavorited_ids.borrow_mut().clear();
+                    }
+                    GameFilterEntry::Favorites => {
+                        f.selected_game = None;
+                        f.favorites_only = true;
+                    }
+                    GameFilterEntry::Game(g) => {
+                        f.selected_game = Some(g);
+                        f.favorites_only = false;
+                        state.pinned_unfavorited_ids.borrow_mut().clear();
+                    }
+                }
+            }
             state.focused_index.set(None);
             render_gallery();
         });
@@ -973,8 +1024,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             state.selection_mode.set(active);
             if !active {
                 state.selected_ids.borrow_mut().clear();
-                update_bulk_bar();
             }
+            update_bulk_bar();
             sync_selection_in_place();
         });
     }
@@ -997,6 +1048,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     {
         let state = Rc::clone(&state);
         let toast_overlay = toast_overlay.clone();
+        let render_game_dropdown = Rc::clone(&render_game_dropdown);
         bulk_fav_btn.connect_clicked(move |_| {
             let ids = state.selected_ids.borrow().clone();
             let cfg = state.config.borrow().clone();
@@ -1022,6 +1074,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                         handle.set_favorite(true);
                     }
                 }
+                render_game_dropdown();
             }
             toast_overlay.add_toast(adw::Toast::new(&format!("{changed} klip favorilendi")));
         });
@@ -1333,6 +1386,12 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 match msg {
                     UiMsg::LibraryLoaded(clips) => {
                         state.gallery_cache.borrow_mut().retain_clips(&clips);
+                        let valid_ids: HashSet<&str> =
+                            clips.iter().map(|c| c.id.as_str()).collect();
+                        state
+                            .pinned_unfavorited_ids
+                            .borrow_mut()
+                            .retain(|id| valid_ids.contains(id.as_str()));
                         *state.clips.borrow_mut() = clips;
                         render_game_dropdown();
                         render_gallery();

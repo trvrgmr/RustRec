@@ -1,17 +1,21 @@
 use std::path::PathBuf;
 use std::thread;
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use rustrec_core::updater::RELEASES_PAGE_URL;
 use rustrec_core::{
-    AppConfig, CaptureTarget, QualityPreset, ReplayStorage, Resolution, VideoCodec,
+    AppConfig, CaptureTarget, ContainerFormat, QualityPreset, Resolution, VideoCodec,
 };
 use rustrec_daemon::notify;
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo};
 
 use crate::theme::{
-    section_card_frame, ACCENT_TEAL, BG_CARD_HOVER, BORDER_STRONG, TEXT_MUTED, TEXT_ON_ACCENT,
+    keycap_badge, segmented_pill_row, setting_row, settings_card, settings_section_label,
+    settings_tab_banner, tab_pill_button, toggle_switch, ACCENT_PRIMARY, ACCENT_RED,
+    BG_CARD_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_PRIMARY,
     TEXT_PRIMARY,
 };
+use crate::updater::UpdateUiState;
 
 pub enum PrefsOutcome {
     None,
@@ -19,8 +23,49 @@ pub enum PrefsOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefsAction {
+    None,
+    CheckUpdates,
+    InstallUpdate,
+    OpenReleases,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefsTab {
+    Recording,
+    Audio,
+    Hotkeys,
+    NotifyExport,
+    StorageAdvanced,
+    Updates,
+}
+
+impl PrefsTab {
+    const ALL: [Self; 6] = [
+        Self::Recording,
+        Self::Audio,
+        Self::Hotkeys,
+        Self::NotifyExport,
+        Self::StorageAdvanced,
+        Self::Updates,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Recording => "Kayıt",
+            Self::Audio => "Ses",
+            Self::Hotkeys => "Kısayollar",
+            Self::NotifyExport => "Bildirim ve Dışa Aktarım",
+            Self::StorageAdvanced => "Depolama ve Gelişmiş",
+            Self::Updates => "Güncelleme",
+        }
+    }
+}
+
 pub struct PreferencesModal {
     draft: AppConfig,
+    active_tab: PrefsTab,
     monitors: Vec<MonitorInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
     capturing_save_key: bool,
@@ -34,6 +79,7 @@ impl PreferencesModal {
         let audio_devices = discover::list_audio_devices().unwrap_or_default();
         Self {
             draft: current,
+            active_tab: PrefsTab::Recording,
             monitors,
             audio_devices,
             capturing_save_key: false,
@@ -50,7 +96,10 @@ impl PreferencesModal {
         {
             return dev.description.clone();
         }
-        if source_id.trim().is_empty() || source_id == "default_output" || source_id == "default_input" {
+        if source_id.trim().is_empty()
+            || source_id == "default_output"
+            || source_id == "default_input"
+        {
             return if is_input {
                 "Varsayılan Mikrofon".to_string()
             } else {
@@ -127,8 +176,14 @@ impl PreferencesModal {
         out
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, config_path: &PathBuf) -> PrefsOutcome {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        config_path: &PathBuf,
+        update_state: &UpdateUiState,
+    ) -> (PrefsOutcome, PrefsAction) {
         let mut outcome = PrefsOutcome::None;
+        let mut action = PrefsAction::None;
 
         if self.capturing_save_key {
             if let Some(res) = Self::capture_hotkey(ctx) {
@@ -144,9 +199,11 @@ impl PreferencesModal {
                     self.draft.hotkeys.toggle_replay = k;
                 }
             }
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return (PrefsOutcome::Cancelled, PrefsAction::None);
         }
 
-        // Modal arka plan karartması
+        // Arka plan karartması
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("prefs_backdrop"))
             .order(egui::Order::Middle)
@@ -154,436 +211,969 @@ impl PreferencesModal {
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter()
-                    .rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_black_alpha(150));
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(165));
                 if resp.clicked() {
                     outcome = PrefsOutcome::Cancelled;
                 }
             });
 
-        let mut open = true;
-        egui::Window::new("Ayarlar")
-            .open(&mut open)
+        let max_w = (screen.width() - 48.0).clamp(760.0, 940.0);
+        let max_h = (screen.height() - 48.0).clamp(480.0, 680.0);
+
+        egui::Window::new("prefs_window")
+            .title_bar(false)
             .order(egui::Order::Foreground)
             .collapsible(false)
-            .resizable(true)
-            .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .resizable(false)
+            .fixed_size(Vec2::new(max_w, max_h))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(0)),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(520.0)
+                // Üst başlık
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(22, 16))
                     .show(ui, |ui| {
-                        // KAYIT
-                        section_card_frame().show(ui, |ui| {
-                            ui.label(
-                                RichText::new("KAYIT")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(ACCENT_TEAL),
-                            );
-                            ui.add_space(6.0);
-
-                            egui::Grid::new("prefs_rec")
-                                .num_columns(2)
-                                .spacing([18.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Tekrar süresi:").color(TEXT_MUTED));
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.draft.recorder.replay_seconds,
-                                            10..=600,
-                                        )
-                                        .suffix(" sn"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("FPS:").color(TEXT_MUTED));
-                                    egui::ComboBox::from_id_salt("p_fps")
-                                        .width(180.0)
-                                        .selected_text(format!("{} FPS", self.draft.recorder.fps))
-                                        .show_ui(ui, |ui| {
-                                            for fps in [30u32, 60, 120] {
-                                                ui.selectable_value(
-                                                    &mut self.draft.recorder.fps,
-                                                    fps,
-                                                    format!("{fps} FPS"),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Çözünürlük:").color(TEXT_MUTED));
-                                    let cur_res = if self.draft.recorder.resolution.width == 0 {
-                                        "Ekran Çözünürlüğü".to_string()
-                                    } else {
-                                        format!(
-                                            "{}×{}",
-                                            self.draft.recorder.resolution.width,
-                                            self.draft.recorder.resolution.height
-                                        )
-                                    };
-                                    egui::ComboBox::from_id_salt("p_res")
-                                        .width(180.0)
-                                        .selected_text(cur_res)
-                                        .show_ui(ui, |ui| {
-                                            for (w, h, lbl) in [
-                                                (0, 0, "Ekran Çözünürlüğü"),
-                                                (1920, 1080, "1920×1080"),
-                                                (1280, 720, "1280×720"),
-                                                (2560, 1440, "2560×1440"),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.draft.recorder.resolution,
-                                                    Resolution { width: w, height: h },
-                                                    lbl,
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Kodek:").color(TEXT_MUTED));
-                                    let cur_codec = match self.draft.recorder.codec {
-                                        VideoCodec::Auto => "Otomatik (NVENC/AMF/QSV)",
-                                        VideoCodec::H264 => "H.264",
-                                        VideoCodec::Hevc => "HEVC (H.265)",
-                                        VideoCodec::Av1 => "AV1",
-                                    };
-                                    egui::ComboBox::from_id_salt("p_codec")
-                                        .width(220.0)
-                                        .selected_text(cur_codec)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.codec,
-                                                VideoCodec::Auto,
-                                                "Otomatik (NVENC/AMF/QSV)",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.codec,
-                                                VideoCodec::H264,
-                                                "H.264",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.codec,
-                                                VideoCodec::Hevc,
-                                                "HEVC (H.265)",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.codec,
-                                                VideoCodec::Av1,
-                                                "AV1",
-                                            );
-                                        });
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Kalite:").color(TEXT_MUTED));
-                                    let cur_q = match self.draft.recorder.quality {
-                                        QualityPreset::Medium => "Orta",
-                                        QualityPreset::High => "Yüksek",
-                                        QualityPreset::VeryHigh => "Çok Yüksek",
-                                        QualityPreset::Ultra => "Ultra",
-                                    };
-                                    egui::ComboBox::from_id_salt("p_qual")
-                                        .width(180.0)
-                                        .selected_text(cur_q)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.quality,
-                                                QualityPreset::Medium,
-                                                "Orta",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.quality,
-                                                QualityPreset::High,
-                                                "Yüksek",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.quality,
-                                                QualityPreset::VeryHigh,
-                                                "Çok Yüksek",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.quality,
-                                                QualityPreset::Ultra,
-                                                "Ultra",
-                                            );
-                                        });
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Ekran:").color(TEXT_MUTED));
-                                    let cur_mon = match &self.draft.recorder.capture_target {
-                                        CaptureTarget::Screen => "Birincil Ekran".to_string(),
-                                        CaptureTarget::Monitor(m) => m.clone(),
-                                        _ => "Birincil Ekran".to_string(),
-                                    };
-                                    egui::ComboBox::from_id_salt("p_mon")
-                                        .width(220.0)
-                                        .selected_text(cur_mon)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.draft.recorder.capture_target,
-                                                CaptureTarget::Screen,
-                                                "Birincil Ekran",
-                                            );
-                                            for m in &self.monitors {
-                                                ui.selectable_value(
-                                                    &mut self.draft.recorder.capture_target,
-                                                    CaptureTarget::Monitor(m.name.clone()),
-                                                    format!("{} ({}×{})", m.name, m.width, m.height),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                });
-
-                            ui.add_space(4.0);
-                            ui.checkbox(
-                                &mut self.draft.recorder.record_cursor,
-                                "Fare imlecini kaydet",
-                            );
-                            let _ = ReplayStorage::Disk;
-                        });
-
-                        ui.add_space(10.0);
-
-                        // SES (WASAPI)
-                        section_card_frame().show(ui, |ui| {
-                            ui.label(
-                                RichText::new("SES (WASAPI)")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(ACCENT_TEAL),
-                            );
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.draft.audio.desktop.enabled,
-                                "Oyun / masaüstü sesini kaydet (Loopback)",
-                            );
-                            let desktop_label = self
-                                .audio_device_label(&self.draft.audio.desktop.source, false);
-                            egui::ComboBox::from_id_salt("p_desktop_dev")
-                                .width(ui.available_width().min(480.0))
-                                .selected_text(desktop_label)
-                                .show_ui(ui, |ui| {
-                                    for d in self.audio_devices.iter().filter(|d| !d.is_input) {
-                                        ui.selectable_value(
-                                            &mut self.draft.audio.desktop.source,
-                                            d.id.clone(),
-                                            &d.description,
-                                        );
-                                    }
-                                });
-
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.draft.audio.microphone.enabled,
-                                "Mikrofonu ayrı kanalda kaydet",
-                            );
-                            let mic_label = self
-                                .audio_device_label(&self.draft.audio.microphone.source, true);
-                            egui::ComboBox::from_id_salt("p_mic_dev")
-                                .width(ui.available_width().min(480.0))
-                                .selected_text(mic_label)
-                                .show_ui(ui, |ui| {
-                                    for d in self.audio_devices.iter().filter(|d| d.is_input) {
-                                        ui.selectable_value(
-                                            &mut self.draft.audio.microphone.source,
-                                            d.id.clone(),
-                                            &d.description,
-                                        );
-                                    }
-                                });
-                        });
-
-                        ui.add_space(10.0);
-
-                        // KISAYOLLAR
-                        section_card_frame().show(ui, |ui| {
-                            ui.label(
-                                RichText::new("KISAYOLLAR")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(ACCENT_TEAL),
-                            );
-                            ui.add_space(6.0);
-                            egui::Grid::new("prefs_keys")
-                                .num_columns(2)
-                                .spacing([18.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Klip kaydet:").color(TEXT_MUTED));
-                                    let lbl = if self.capturing_save_key {
-                                        "Tuşlara basın… (Esc: iptal)".to_string()
-                                    } else {
-                                        self.draft.hotkeys.save_clip.clone()
-                                    };
-                                    let btn = egui::Button::new(
-                                        RichText::new(lbl).monospace().color(
-                                            if self.capturing_save_key {
-                                                ACCENT_TEAL
-                                            } else {
-                                                TEXT_PRIMARY
-                                            },
-                                        ),
-                                    )
-                                    .fill(BG_CARD_HOVER)
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if self.capturing_save_key {
-                                            ACCENT_TEAL
-                                        } else {
-                                            BORDER_STRONG
-                                        },
-                                    ));
-                                    if ui.add(btn).clicked() {
-                                        self.capturing_save_key = !self.capturing_save_key;
-                                        self.capturing_toggle_key = false;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label(
-                                        RichText::new("Replay başlat / durdur:").color(TEXT_MUTED),
-                                    );
-                                    let lbl = if self.capturing_toggle_key {
-                                        "Tuşlara basın… (Esc: iptal)".to_string()
-                                    } else {
-                                        self.draft.hotkeys.toggle_replay.clone()
-                                    };
-                                    let btn = egui::Button::new(
-                                        RichText::new(lbl).monospace().color(
-                                            if self.capturing_toggle_key {
-                                                ACCENT_TEAL
-                                            } else {
-                                                TEXT_PRIMARY
-                                            },
-                                        ),
-                                    )
-                                    .fill(BG_CARD_HOVER)
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if self.capturing_toggle_key {
-                                            ACCENT_TEAL
-                                        } else {
-                                            BORDER_STRONG
-                                        },
-                                    ));
-                                    if ui.add(btn).clicked() {
-                                        self.capturing_toggle_key = !self.capturing_toggle_key;
-                                        self.capturing_save_key = false;
-                                    }
-                                    ui.end_row();
-                                });
-                        });
-
-                        ui.add_space(10.0);
-
-                        // GENEL VE BİLDİRİMLER
-                        section_card_frame().show(ui, |ui| {
-                            ui.label(
-                                RichText::new("GENEL VE BİLDİRİMLER")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(ACCENT_TEAL),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Kayıt klasörü:").color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Ayarlar")
+                                        .size(20.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
                                 ui.label(
                                     RichText::new(
-                                        self.draft.general.clips_dir.display().to_string(),
+                                        "Kayıt kalitesi, klip süresi, ses kanalları ve kısayol ayarlarını buradan yönetin.",
                                     )
-                                    .color(TEXT_PRIMARY),
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
                                 );
-                                if ui.button("Seç…").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.draft.general.clips_dir = dir;
-                                    }
-                                }
                             });
-                            ui.checkbox(
-                                &mut self.draft.general.notifications_enabled,
-                                "Klip kaydedildiğinde bildirim göster",
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                let cur_sound = self
-                                    .draft
-                                    .general
-                                    .notification_sound_path
-                                    .as_deref()
-                                    .and_then(|p| p.file_name())
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("Varsayılan sistem sesi");
-                                ui.label(RichText::new("Bildirim sesi:").color(TEXT_MUTED));
-                                ui.label(RichText::new(cur_sound).color(TEXT_PRIMARY));
-                                if ui.button("Ses Seç…").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new()
-                                        .add_filter("Ses", &["wav", "mp3", "ogg", "m4a"])
-                                        .pick_file()
-                                    {
-                                        self.draft.general.notification_sound_path = Some(f);
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let save_btn = egui::Button::new(
+                                        RichText::new("Kaydet ve Uygula")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_ON_PRIMARY),
+                                    )
+                                    .fill(ACCENT_PRIMARY)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(18))
+                                    .min_size(Vec2::new(138.0, 34.0));
+                                    if ui.add(save_btn).clicked() {
+                                        match self.draft.save_to(config_path) {
+                                            Ok(()) => {
+                                                self.error = None;
+                                                outcome = PrefsOutcome::Saved(self.draft.clone());
+                                            }
+                                            Err(e) => {
+                                                self.error = Some(format!("Kaydedilemedi: {e}"));
+                                            }
+                                        }
                                     }
-                                }
-                                if let Some(snd) =
-                                    self.draft.general.notification_sound_path.clone()
+
+                                    let cancel_btn = egui::Button::new(
+                                        RichText::new("Vazgeç").size(12.5).color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_CARD_HOVER)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                    .corner_radius(CornerRadius::same(18))
+                                    .min_size(Vec2::new(82.0, 34.0));
+                                    if ui.add(cancel_btn).clicked() {
+                                        outcome = PrefsOutcome::Cancelled;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                // Yatay kategori hap sekmeleri
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 22,
+                        right: 22,
+                        top: 0,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            for tab in PrefsTab::ALL {
+                                if tab_pill_button(ui, tab.label(), self.active_tab == tab)
+                                    .clicked()
                                 {
-                                    if ui.button("Test Et").clicked() {
-                                        thread::spawn(move || {
-                                            let _ = notify::play_notification_sound(&snd);
-                                        });
+                                    self.active_tab = tab;
+                                    self.capturing_save_key = false;
+                                    self.capturing_toggle_key = false;
+                                }
+                            }
+                        });
+                    });
+
+                let (sep, _) = ui
+                    .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, CornerRadius::ZERO, BORDER_SUBTLE);
+
+                // Hata şeridi
+                if let Some(err) = &self.error {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 0x24))
+                        .inner_margin(Margin::symmetric(22, 8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(err).color(Color32::from_rgb(0xfc, 0xa5, 0xa5)));
+                        });
+                }
+
+                // Kaydırılabilir içerik
+                let scroll_h = (ui.available_height() - 4.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::symmetric(22, 16))
+                            .show(ui, |ui| {
+                                match self.active_tab {
+                                    PrefsTab::Recording => self.show_recording_tab(ui),
+                                    PrefsTab::Audio => self.show_audio_tab(ui),
+                                    PrefsTab::Hotkeys => self.show_hotkeys_tab(ui),
+                                    PrefsTab::NotifyExport => self.show_notify_export_tab(ui),
+                                    PrefsTab::StorageAdvanced => {
+                                        self.show_storage_tab(ui, config_path)
                                     }
-                                    if ui.button("Temizle").clicked() {
-                                        self.draft.general.notification_sound_path = None;
+                                    PrefsTab::Updates => {
+                                        let a = self.show_updates_tab(ui, update_state);
+                                        if a != PrefsAction::None {
+                                            action = a;
+                                        }
                                     }
                                 }
                             });
-                            ui.checkbox(
-                                &mut self.draft.general.autostart_replay,
-                                "Servis açılışında kaydı otomatik başlat",
-                            );
-                            ui.add_space(4.0);
+                    });
+            });
+
+        (outcome, action)
+    }
+
+    fn show_recording_tab(&mut self, ui: &mut egui::Ui) {
+        settings_tab_banner(
+            ui,
+            "Kayıt ve Görüntü",
+            "Anlık klip süresini, görüntü kalitesini, donanım kodlayıcısını ve hangi ekranın kaydedileceğini buradan yönetebilirsiniz.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Görüntü ve Kalite");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Klip Süresi",
+                    "Kısayola bastığınızda geriye dönük kaydedilecek maksimum süre (10–600 sn).",
+                    true,
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.recorder.replay_seconds)
+                                .range(10..=600)
+                                .suffix(" sn"),
+                        );
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.replay_seconds,
+                            &[(30, "30 sn"), (60, "60 sn"), (120, "120 sn"), (300, "300 sn")],
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Kare Hızı (FPS)",
+                    "Yüksek FPS daha akıcı görüntü verir ancak kodlayıcı yükünü artırır.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.fps,
+                            &[(30, "30 FPS"), (60, "60 FPS"), (120, "120 FPS")],
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Çözünürlük",
+                    "Otomatik seçildiğinde seçili ekranın gerçek fiziksel çözünürlüğü kullanılır.",
+                    false,
+                    |ui| {
+                        let cur_res = match (
+                            self.draft.recorder.resolution.width,
+                            self.draft.recorder.resolution.height,
+                        ) {
+                            (0, 0) => "Ekran Çözünürlüğü",
+                            (1280, 720) => "1280×720 (HD)",
+                            (1920, 1080) => "1920×1080 (FHD)",
+                            (2560, 1440) => "2560×1440 (2K)",
+                            (3840, 2160) => "3840×2160 (4K)",
+                            _ => "Özel Çözünürlük",
+                        };
+                        egui::ComboBox::from_id_salt("p_res")
+                            .width(210.0)
+                            .selected_text(cur_res)
+                            .show_ui(ui, |ui| {
+                                for (w, h, lbl) in [
+                                    (0, 0, "Ekran Çözünürlüğü"),
+                                    (1280, 720, "1280×720 (HD)"),
+                                    (1920, 1080, "1920×1080 (FHD)"),
+                                    (2560, 1440, "2560×1440 (2K)"),
+                                    (3840, 2160, "3840×2160 (4K)"),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.draft.recorder.resolution,
+                                        Resolution { width: w, height: h },
+                                        lbl,
+                                    );
+                                }
+                            });
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Görüntü Kodlayıcı",
+                    "Otomatik mod uygun ekran kartı kodlayıcısını (NVENC → AMF → QSV → x264) seçer.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.codec,
+                            &[
+                                (VideoCodec::Auto, "Otomatik"),
+                                (VideoCodec::H264, "H.264"),
+                                (VideoCodec::Hevc, "HEVC"),
+                                (VideoCodec::Av1, "AV1"),
+                            ],
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Kayıt Kalitesi",
+                    "Değişken bit hızlı sabit kalite hedefi. Daha yüksek kalite daha büyük dosya boyutu üretir.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.quality,
+                            &[
+                                (QualityPreset::Medium, "Orta"),
+                                (QualityPreset::High, "Yüksek"),
+                                (QualityPreset::VeryHigh, "Çok Yüksek"),
+                                (QualityPreset::Ultra, "Ultra"),
+                            ],
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Dosya Biçimi",
+                    "Kaydedilen kliplerin dosya biçimi.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.container,
+                            &[(ContainerFormat::Mp4, "MP4"), (ContainerFormat::Mkv, "MKV")],
+                        );
+                    },
+                );
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Ekran ve Kayıt Davranışı");
+        ui.add_space(4.0);
+
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Kaydedilecek Ekran",
+                    "Kayıt için hedef monitörü seçin.",
+                    true,
+                    |ui| {
+                        let cur_mon = match &self.draft.recorder.capture_target {
+                            CaptureTarget::Screen => "Birincil Ekran".to_string(),
+                            CaptureTarget::Monitor(m) => self
+                                .monitors
+                                .iter()
+                                .find(|info| &info.name == m)
+                                .map(|info| format!("{} ({}×{})", info.name, info.width, info.height))
+                                .unwrap_or_else(|| m.clone()),
+                            _ => "Birincil Ekran".to_string(),
+                        };
+                        egui::ComboBox::from_id_salt("p_mon")
+                            .width(230.0)
+                            .selected_text(cur_mon)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.draft.recorder.capture_target,
+                                    CaptureTarget::Screen,
+                                    "Birincil Ekran",
+                                );
+                                for m in &self.monitors {
+                                    ui.selectable_value(
+                                        &mut self.draft.recorder.capture_target,
+                                        CaptureTarget::Monitor(m.name.clone()),
+                                        format!("{} ({}×{})", m.name, m.width, m.height),
+                                    );
+                                }
+                            });
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Geçici Kayıt Alanı",
+                    "Windows sürümü düşük bellek kullanımı için disk üzerinde kısa parçalar halinde kayıt tutar.",
+                    false,
+                    |ui| {
+                        keycap_badge(ui, "Disk (Otomatik)");
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Fare İmleci",
+                    "Kayıt sırasında fare imlecini videoya dahil et.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.recorder.record_cursor);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Klip Aldıktan Sonra Kaydı Sıfırla",
+                    "Bir klip kaydedildikten sonra geçici kaydı temizleyip yeniden başlatır.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.recorder.restart_replay_on_save);
+                    },
+                );
+        });
+    }
+
+    fn show_audio_tab(&mut self, ui: &mut egui::Ui) {
+        settings_tab_banner(
+            ui,
+            "Ses Kanalları ve Kalite",
+            "Oyun sesi ve mikrofon ayrı izlere kaydedilir; düzenleyicide her birinin sesini bağımsız ayarlayabilirsiniz.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Ses Kaynakları");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Oyun ve Sistem Sesi",
+                    "Bilgisayar çıkış sesini 1. ses kanalı olarak kaydet.",
+                    true,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.audio.desktop.enabled);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Masaüstü Ses Cihazı",
+                    "Oyun ve uygulama seslerinin alınacağı çıkış cihazı.",
+                    false,
+                    |ui| {
+                        let desktop_label =
+                            self.audio_device_label(&self.draft.audio.desktop.source, false);
+                        egui::ComboBox::from_id_salt("p_desktop_dev")
+                            .width(340.0)
+                            .selected_text(desktop_label)
+                            .show_ui(ui, |ui| {
+                                for d in self.audio_devices.iter().filter(|d| !d.is_input) {
+                                    ui.selectable_value(
+                                        &mut self.draft.audio.desktop.source,
+                                        d.id.clone(),
+                                        &d.description,
+                                    );
+                                }
+                            });
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Mikrofon",
+                    "Mikrofon sesini ayrı 2. kanal olarak kaydet.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.audio.microphone.enabled);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Mikrofon Cihazı",
+                    "Sesli yorumlarınız için kullanılacak giriş cihazı.",
+                    false,
+                    |ui| {
+                        let mic_label =
+                            self.audio_device_label(&self.draft.audio.microphone.source, true);
+                        egui::ComboBox::from_id_salt("p_mic_dev")
+                            .width(340.0)
+                            .selected_text(mic_label)
+                            .show_ui(ui, |ui| {
+                                for d in self.audio_devices.iter().filter(|d| d.is_input) {
+                                    ui.selectable_value(
+                                        &mut self.draft.audio.microphone.source,
+                                        d.id.clone(),
+                                        &d.description,
+                                    );
+                                }
+                            });
+                    },
+                );
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Ses Kalitesi");
+        ui.add_space(4.0);
+
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Ses Bit Hızı",
+                    "Her ses kanalı için hedef bit hızı.",
+                    true,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.audio.audio_bitrate_kbps,
+                            &[
+                                (96, "96 kbps"),
+                                (128, "128 kbps"),
+                                (160, "160 kbps"),
+                                (192, "192 kbps"),
+                            ],
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Ses Biçimi",
+                    "Windows sürümü kayıt sırasında AAC kullanır; bu tercih ayar dosyasında saklanır.",
+                    false,
+                    |ui| {
+                        let mut is_aac = self.draft.audio.audio_codec.eq_ignore_ascii_case("aac");
+                        segmented_pill_row(ui, &mut is_aac, &[(false, "Opus"), (true, "AAC")]);
+                        self.draft.audio.audio_codec =
+                            if is_aac { "aac" } else { "opus" }.to_string();
+                    },
+                );
+        });
+    }
+
+    fn show_hotkeys_tab(&mut self, ui: &mut egui::Ui) {
+        settings_tab_banner(
+            ui,
+            "Genel Kısayollar",
+            "Oyun içindeyken veya masaüstündeyken tek tuşla klip almak ve kaydı açıp kapatmak için kısayollarınızı belirleyin.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Tuş Atamaları");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Klip Al",
+                    "Son anları klip kütüphanesine kaydeder.",
+                    true,
+                    |ui| {
+                        let lbl = if self.capturing_save_key {
+                            "Tuşlara basın… (Esc)"
+                        } else {
+                            "Tuşu Değiştir"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(12.0).color(if self.capturing_save_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.capturing_save_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                BORDER_STRONG
+                            },
+                        ));
+                        if ui.add(btn).clicked() {
+                            self.capturing_save_key = !self.capturing_save_key;
+                            self.capturing_toggle_key = false;
+                        }
+                        keycap_badge(ui, &self.draft.hotkeys.save_clip);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Kaydı Başlat / Durdur",
+                    "Arka plandaki anlık klip kaydını açar veya kapatır.",
+                    false,
+                    |ui| {
+                        let lbl = if self.capturing_toggle_key {
+                            "Tuşlara basın… (Esc)"
+                        } else {
+                            "Tuşu Değiştir"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(12.0).color(if self.capturing_toggle_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.capturing_toggle_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                BORDER_STRONG
+                            },
+                        ));
+                        if ui.add(btn).clicked() {
+                            self.capturing_toggle_key = !self.capturing_toggle_key;
+                            self.capturing_save_key = false;
+                        }
+                        keycap_badge(ui, &self.draft.hotkeys.toggle_replay);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Varsayılan Kısayollar",
+                    "Alt+F10 klibi kaydeder, Alt+F9 kaydı başlatır/durdurur.",
+                    false,
+                    |ui| {
+                        if ui.button("Varsayılana Sıfırla").clicked() {
+                            let def = AppConfig::default();
+                            self.draft.hotkeys = def.hotkeys;
+                            self.capturing_save_key = false;
+                            self.capturing_toggle_key = false;
+                        }
+                    },
+                );
+        });
+    }
+
+    fn show_notify_export_tab(&mut self, ui: &mut egui::Ui) {
+        settings_tab_banner(
+            ui,
+            "Bildirimler ve Discord Paylaşımı",
+            "Klip kaydedildiğinde alacağınız sesli/görsel uyarıları ve Discord (< 10 MB) sıkıştırma hedeflerini ayarlayın.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Bildirimler");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Klip Kaydedildi Bildirimi",
+                    "Yalnızca klip kaydedildiğinde sistem bildirimi gösterir.",
+                    true,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.general.notifications_enabled);
+                    },
+                );
+
+                let cur_sound = self
+                    .draft
+                    .general
+                    .notification_sound_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Varsayılan sistem sesi")
+                    .to_string();
+                setting_row(ui, "Özel Bildirim Sesi", &cur_sound, false, |ui| {
+                    if let Some(snd) = self.draft.general.notification_sound_path.clone() {
+                        if ui.button("Temizle").clicked() {
+                            self.draft.general.notification_sound_path = None;
+                        }
+                        if ui.button("Test Et").clicked() {
+                            thread::spawn(move || {
+                                let _ = notify::play_notification_sound(&snd);
+                            });
+                        }
+                    }
+                    if ui.button("Seç…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("Ses", &["wav", "mp3", "ogg", "m4a"])
+                            .pick_file()
+                        {
+                            self.draft.general.notification_sound_path = Some(f);
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Discord Dışa Aktarım (< 10 MB)");
+        ui.add_space(4.0);
+
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Hedef Dosya Boyutu",
+                    "Discord yükleme sınırının altında kalacak şekilde otomatik iki aşamalı sıkıştırma hedefi.",
+                    true,
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.export.discord_target_mb)
+                                .range(1.0..=10.0)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" MB"),
+                        );
+                        let preset_idx = if (self.draft.export.discord_target_mb - 7.5).abs() < 0.05
+                        {
+                            0u8
+                        } else if (self.draft.export.discord_target_mb - 8.5).abs() < 0.05 {
+                            1
+                        } else if (self.draft.export.discord_target_mb - 9.5).abs() < 0.05 {
+                            2
+                        } else {
+                            9
+                        };
+                        let mut selected = preset_idx;
+                        segmented_pill_row(
+                            ui,
+                            &mut selected,
+                            &[(0, "7.5 MB"), (1, "8.5 MB"), (2, "9.5 MB")],
+                        );
+                        if selected != preset_idx {
+                            self.draft.export.discord_target_mb = match selected {
+                                0 => 7.5,
+                                1 => 8.5,
+                                _ => 9.5,
+                            };
+                        }
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Discord Ses Bit Hızı",
+                    "Düşük ses bit hızı görüntü kalitesine daha fazla alan bırakır.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.export.discord_audio_kbps,
+                            &[(64, "64 kbps"), (96, "96 kbps"), (128, "128 kbps")],
+                        );
+                    },
+                );
+        });
+    }
+
+    fn show_storage_tab(&mut self, ui: &mut egui::Ui, config_path: &PathBuf) {
+        settings_tab_banner(
+            ui,
+            "Depolama ve Genel",
+            "Kliplerin kaydedileceği klasörleri, dosya adlandırma biçimini ve uygulama açılış davranışını düzenleyin.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Klasörler ve Adlandırma");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+                let clips_str = self.draft.general.clips_dir.display().to_string();
+                setting_row(ui, "Klip Klasörü", &clips_str, true, |ui| {
+                    if ui.button("Gözat…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.draft.general.clips_dir = dir;
+                        }
+                    }
+                });
+
+                let tmp_str = self.draft.general.temp_dir.display().to_string();
+                setting_row(ui, "Geçici Kayıt Klasörü", &tmp_str, false, |ui| {
+                    if ui.button("Gözat…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.draft.general.temp_dir = dir;
+                        }
+                    }
+                });
+
+                let is_dot = self.draft.naming.date_separator == ".";
+                let example = if is_dot {
+                    "Örnek: Oyun-23.12.26-14.30.mp4"
+                } else {
+                    "Örnek: Oyun-23-12-26-14-30.mp4"
+                };
+                setting_row(ui, "Tarih Ayırıcısı", example, false, |ui| {
+                    let mut dot_flag = is_dot;
+                    segmented_pill_row(
+                        ui,
+                        &mut dot_flag,
+                        &[(false, "Tire (-)"), (true, "Nokta (.)")],
+                    );
+                    self.draft.naming.date_separator =
+                        if dot_flag { "." } else { "-" }.to_string();
+                });
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Genel ve Yapılandırma");
+        ui.add_space(4.0);
+
+        settings_card(ui, |ui| {
+                setting_row(
+                    ui,
+                    "Açılışta Kaydı Otomatik Başlat",
+                    "Arka plan servisi başladığında anlık klip kaydını otomatik açar.",
+                    true,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.general.autostart_replay);
+                    },
+                );
+
+                let cfg_str = config_path.display().to_string();
+                setting_row(ui, "Ayar Dosyası", &cfg_str, false, |ui| {
+                    egui::Frame::NONE
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
                             ui.label(
-                                RichText::new("Tamamen yerel, çevrimdışı ve telemetrisiz.")
+                                RichText::new("config.toml")
+                                    .monospace()
                                     .size(11.5)
                                     .color(TEXT_MUTED),
                             );
                         });
-
-                        if let Some(err) = &self.error {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(err).color(Color32::from_rgb(0xfc, 0xa5, 0xa5)));
-                        }
-                    });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let cancel_btn = egui::Button::new("Vazgeç")
-                        .fill(BG_CARD_HOVER)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
-                    if ui.add(cancel_btn).clicked() {
-                        outcome = PrefsOutcome::Cancelled;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let save_btn = egui::Button::new(
-                            RichText::new("Kaydet").strong().color(TEXT_ON_ACCENT),
-                        )
-                        .fill(ACCENT_TEAL)
-                        .min_size(egui::vec2(104.0, 34.0));
-                        if ui.add(save_btn).clicked() {
-                            match self.draft.save_to(config_path) {
-                                Ok(()) => {
-                                    outcome = PrefsOutcome::Saved(self.draft.clone());
-                                }
-                                Err(e) => {
-                                    self.error = Some(format!("Kaydedilemedi: {e}"));
-                                }
-                            }
-                        }
-                    });
                 });
+
+                setting_row(
+                    ui,
+                    "Tüm Ayarları Sıfırla",
+                    "Değişiklikleri varsayılan fabrika değerlerine döndürür (Kaydet ve Uygula'ya basana kadar diske yazılmaz).",
+                    false,
+                    |ui| {
+                        let reset_btn = egui::Button::new(
+                            RichText::new("Varsayılana Sıfırla")
+                                .size(12.0)
+                                .color(ACCENT_RED),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(0xe0, 0x4f, 0x4f, 0x16))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_RED));
+                        if ui.add(reset_btn).clicked() {
+                            self.draft = AppConfig::default();
+                            self.error = None;
+                        }
+                    },
+                );
+        });
+    }
+
+    fn show_updates_tab(&mut self, ui: &mut egui::Ui, state: &UpdateUiState) -> PrefsAction {
+        let mut action = PrefsAction::None;
+        let current_ver = concat!("v", env!("CARGO_PKG_VERSION"));
+
+        settings_tab_banner(
+            ui,
+            "Uygulama Güncellemeleri",
+            "Mevcut sürümü görüntüleyin, yeni sürümleri elle denetleyin ve otomatik kontrol tercihini yönetin.",
+        );
+        ui.add_space(12.0);
+        settings_section_label(ui, "Sürüm ve Denetim");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+            let status_desc = if state.downloading {
+                if state.stage_text.is_empty() {
+                    "Güncelleme indiriliyor ve hazırlanıyor…".to_string()
+                } else {
+                    state.stage_text.clone()
+                }
+            } else if state.checking {
+                "Güncellemeler denetleniyor…".to_string()
+            } else if let Some(ref m) = state.available {
+                format!("Yeni sürüm mevcut: v{}", m.version.trim_start_matches('v'))
+            } else if state.up_to_date {
+                "Güncel sürümü kullanıyorsunuz.".to_string()
+            } else {
+                "Yeni sürümleri GitHub Releases üzerinden denetler.".to_string()
+            };
+
+            setting_row(ui, "Mevcut Sürüm", &status_desc, true, |ui| {
+                let busy = state.checking || state.downloading;
+                let check_btn = egui::Button::new(
+                    RichText::new(if state.checking {
+                        "Denetleniyor…"
+                    } else {
+                        "Güncellemeleri Denetle"
+                    })
+                    .size(12.0)
+                    .color(if busy { TEXT_MUTED } else { TEXT_PRIMARY }),
+                )
+                .fill(BG_CARD_HOVER)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                if ui.add_enabled(!busy, check_btn).clicked() {
+                    action = PrefsAction::CheckUpdates;
+                }
+                keycap_badge(ui, current_ver);
             });
 
-        if !open && matches!(outcome, PrefsOutcome::None) {
-            outcome = PrefsOutcome::Cancelled;
-        }
-        outcome
+            if let Some(ref manifest) = state.available {
+                let ver = manifest.version.trim_start_matches('v');
+                let size_mb = manifest
+                    .windows_x64
+                    .as_ref()
+                    .map(|a| format!(" · {:.1} MB", a.size_bytes as f64 / (1024.0 * 1024.0)))
+                    .unwrap_or_default();
+                let notes = if manifest.notes.trim().is_empty() {
+                    format!("RustRec v{ver} yayında{size_mb}.")
+                } else {
+                    format!("{}{size_mb}", manifest.notes.trim())
+                };
+
+                setting_row(
+                    ui,
+                    &format!("Yeni Sürüm: v{ver}"),
+                    &notes,
+                    false,
+                    |ui| {
+                        let gh_btn = egui::Button::new(
+                            RichText::new("GitHub'da Gör").size(12.0).color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                        if ui.add(gh_btn).clicked() {
+                            action = PrefsAction::OpenReleases;
+                        }
+                        if manifest.windows_x64.is_some() {
+                            let install_btn = egui::Button::new(
+                                RichText::new(if state.downloading {
+                                    "İndiriliyor…"
+                                } else {
+                                    "İndir ve Güncelle"
+                                })
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT_ON_PRIMARY),
+                            )
+                            .fill(ACCENT_PRIMARY)
+                            .stroke(Stroke::NONE);
+                            if ui.add_enabled(!state.downloading, install_btn).clicked() {
+                                action = PrefsAction::InstallUpdate;
+                            }
+                        }
+                    },
+                );
+
+                if state.downloading {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 18,
+                            right: 18,
+                            top: 0,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            let frac = match state.progress {
+                                Some((done, total)) if total > 0 => {
+                                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                                }
+                                _ => 0.0,
+                            };
+                            let text = if state.stage_text.is_empty() {
+                                "Hazırlanıyor…".to_string()
+                            } else {
+                                state.stage_text.clone()
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(ui.available_width())
+                                    .text(text),
+                            );
+                        });
+                }
+            } else if let Some(ref err) = state.error {
+                setting_row(ui, "Denetim Hatası", err, false, |ui| {
+                    let gh_btn = egui::Button::new(
+                        RichText::new("GitHub Sayfasını Aç")
+                            .size(12.0)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                    if ui.add(gh_btn).clicked() {
+                        action = PrefsAction::OpenReleases;
+                    }
+                });
+            }
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Otomatik Denetim");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                "Açılışta Güncelleme Denetle",
+                "Uygulama açıldığında günde en fazla bir kez yeni sürüm olup olmadığını kontrol eder.",
+                true,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.updates.auto_check);
+                },
+            );
+
+            if let Some(skipped) = self.draft.updates.skipped_version.clone() {
+                setting_row(
+                    ui,
+                    "Atlanan Sürüm",
+                    &format!("v{} sürümü için açılış uyarısı gizleniyor.", skipped.trim_start_matches('v')),
+                    false,
+                    |ui| {
+                        if ui.button("Sıfırla").clicked() {
+                            self.draft.updates.skipped_version = None;
+                        }
+                    },
+                );
+            }
+
+            setting_row(
+                ui,
+                "Sürüm Sayfası",
+                RELEASES_PAGE_URL,
+                false,
+                |ui| {
+                    if ui.button("Tarayıcıda Aç").clicked() {
+                        action = PrefsAction::OpenReleases;
+                    }
+                },
+            );
+        });
+
+        action
     }
 }

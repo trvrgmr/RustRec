@@ -415,7 +415,7 @@ pub fn show_gallery(
                                 Color32::from_rgb(0x0d, 0x11, 0x18),
                             );
 
-                            let hovered = thumb_resp.hovered();
+                            let hovered = thumb_resp.hovered() || ui.rect_contains_pointer(thumb_rect);
                             if hovered {
                                 cache.maybe_start_hover_extract(clip, config);
                                 ctx.request_repaint_after(Duration::from_millis(60));
