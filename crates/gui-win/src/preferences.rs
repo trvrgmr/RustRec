@@ -9,6 +9,7 @@ use rustrec_core::{
 use rustrec_daemon::notify;
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo};
 
+use crate::startup;
 use crate::theme::{
     keycap_badge, segmented_pill_row, setting_row, settings_card, settings_section_label,
     settings_tab_banner, tab_pill_button, toggle_switch, ACCENT_PRIMARY, ACCENT_RED,
@@ -70,6 +71,7 @@ pub struct PreferencesModal {
     audio_devices: Vec<AudioDeviceInfo>,
     capturing_save_key: bool,
     capturing_toggle_key: bool,
+    windows_startup: bool,
     error: Option<String>,
 }
 
@@ -84,6 +86,7 @@ impl PreferencesModal {
             audio_devices,
             capturing_save_key: false,
             capturing_toggle_key: false,
+            windows_startup: startup::is_windows_startup_enabled(),
             error: None,
         }
     }
@@ -272,8 +275,21 @@ impl PreferencesModal {
                                     if ui.add(save_btn).clicked() {
                                         match self.draft.save_to(config_path) {
                                             Ok(()) => {
-                                                self.error = None;
-                                                outcome = PrefsOutcome::Saved(self.draft.clone());
+                                                let sc_res = if self.draft.general.start_menu_shortcut {
+                                                    startup::install_start_menu_shortcut().map(|_| ())
+                                                } else {
+                                                    startup::remove_start_menu_shortcut()
+                                                };
+                                                let reg_res = startup::set_windows_startup_enabled(
+                                                    self.windows_startup,
+                                                );
+                                                if let Err(e) = sc_res.and(reg_res) {
+                                                    self.error = Some(e);
+                                                } else {
+                                                    self.error = None;
+                                                    outcome =
+                                                        PrefsOutcome::Saved(self.draft.clone());
+                                                }
                                             }
                                             Err(e) => {
                                                 self.error = Some(format!("Kaydedilemedi: {e}"));
@@ -953,6 +969,26 @@ impl PreferencesModal {
                     true,
                     |ui| {
                         toggle_switch(ui, &mut self.draft.general.autostart_replay);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Başlat Menüsünde Göster",
+                    "Windows Başlat menüsü ve arama çubuğunda RustRec kısayolu oluşturur.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.general.start_menu_shortcut);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Windows ile Birlikte Başlat",
+                    "Bilgisayar açıldığında RustRec'i sistem tepsisinde arka planda başlatır.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.windows_startup);
                     },
                 );
 

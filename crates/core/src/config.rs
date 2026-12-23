@@ -23,6 +23,7 @@ pub struct GeneralConfig {
     pub notifications_enabled: bool,
     pub notification_sound_path: Option<PathBuf>,
     pub autostart_replay: bool,
+    pub start_menu_shortcut: bool,
     pub hud_overlay_enabled: bool,
     pub hud_position: HudPosition,
 }
@@ -43,6 +44,7 @@ impl Default for GeneralConfig {
             notifications_enabled: true,
             notification_sound_path: None,
             autostart_replay: false,
+            start_menu_shortcut: true,
             hud_overlay_enabled: true,
             hud_position: HudPosition::TopRight,
         }
@@ -498,5 +500,29 @@ notifications_enabled = true
         assert!(!reloaded.updates.auto_check);
         assert_eq!(reloaded.updates.skipped_version.as_deref(), Some("0.1.9"));
         assert_eq!(reloaded.updates.last_checked_epoch_secs, Some(1_798_000_000));
+    }
+
+    #[test]
+    fn legacy_toml_without_start_menu_shortcut_defaults_true_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy.toml");
+        fs::write(
+            &path,
+            r#"
+[general]
+autostart_replay = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert!(cfg.general.start_menu_shortcut);
+
+        let mut updated = cfg;
+        updated.general.start_menu_shortcut = false;
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert!(!reloaded.general.start_menu_shortcut);
     }
 }
