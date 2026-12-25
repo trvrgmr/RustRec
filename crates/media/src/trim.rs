@@ -3,8 +3,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rustrec_core::AudioStreamInfo;
+
 use crate::error::MediaError;
 use crate::progress::{ffmpeg_path_arg, run_ffmpeg_with_progress};
+
+pub const COMBINED_AUDIO_TRACK_TITLE: &str = "Birleşik (Oyun + Mikrofon)";
+
+pub fn is_combined_audio_track(stream: &AudioStreamInfo) -> bool {
+    stream.title.as_deref().is_some_and(|t| {
+        let low = t.trim().to_lowercase();
+        low.contains("birleşik") || low.contains("birlesik") || low.contains("combined")
+    })
+}
+
+/// 3-kanallı kliplerde (0: Birleşik, 1: Oyun/Masaüstü, 2: Mikrofon) düzenleyici mikserinin
+/// çift ses üretmemesi için yalnızca bağımsız iz indekslerini döndürür.
+pub fn editable_audio_indices(streams: &[AudioStreamInfo]) -> Vec<usize> {
+    if streams.len() >= 3 && is_combined_audio_track(&streams[0]) {
+        (1..streams.len()).collect()
+    } else {
+        (0..streams.len()).collect()
+    }
+}
 
 static TRIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -498,5 +519,42 @@ mod tests {
         assert_eq!(probe_mix.audio_streams[0].channels, 2);
         assert_eq!(probe_mix.audio_streams[0].codec, "aac");
         assert!(probe_mix.duration_secs >= 2.5 && probe_mix.duration_secs <= 3.5);
+    }
+
+    #[test]
+    fn editable_audio_indices_skips_combined_track_only_for_three_track_clips() {
+        let make_stream = |idx: u32, title: &str| AudioStreamInfo {
+            index: idx,
+            codec: "aac".to_string(),
+            channels: 2,
+            sample_rate: 48_000,
+            title: Some(title.to_string()),
+        };
+
+        let three_track = vec![
+            make_stream(1, COMBINED_AUDIO_TRACK_TITLE),
+            make_stream(2, "Oyun / Masaüstü"),
+            make_stream(3, "Mikrofon"),
+        ];
+        assert_eq!(editable_audio_indices(&three_track), vec![1, 2]);
+
+        let mixes: Vec<AudioChannelMix> = editable_audio_indices(&three_track)
+            .into_iter()
+            .map(|i| AudioChannelMix {
+                stream_index: i,
+                volume: 1.0,
+                muted: false,
+            })
+            .collect();
+        assert_eq!(
+            build_mixed_audio_filter(three_track.len(), &mixes).as_deref(),
+            Some("[0:a:1]volume=1.00[a0];[0:a:2]volume=1.00[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]")
+        );
+
+        let legacy_two_track = vec![
+            make_stream(1, "Oyun / Masaüstü"),
+            make_stream(2, "Mikrofon"),
+        ];
+        assert_eq!(editable_audio_indices(&legacy_two_track), vec![0, 1]);
     }
 }

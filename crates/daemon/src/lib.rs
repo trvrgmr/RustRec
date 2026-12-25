@@ -3,6 +3,8 @@
 pub mod client;
 pub mod error;
 pub mod hotkeys;
+#[cfg(windows)]
+pub mod hud_windows;
 #[cfg(unix)]
 pub mod hotkeys_wayland;
 #[cfg(windows)]

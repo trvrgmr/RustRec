@@ -1,25 +1,32 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rustrec_core::{configure_background_command, resolve_bundled_binary};
 use rustrec_media::{build_mixed_audio_filter, AudioChannelMix};
 
-const MAX_PREVIEW_W: u32 = 1920;
-const MAX_PREVIEW_H: u32 = 1080;
+const MIN_PREVIEW_W: u32 = 640;
+const MIN_PREVIEW_H: u32 = 360;
+const MAX_PREVIEW_W: u32 = 1280;
+const MAX_PREVIEW_H: u32 = 720;
+const MAX_PREVIEW_FPS: u32 = 30;
+const SCRUB_THROTTLE: Duration = Duration::from_millis(90);
+const VIEWPORT_RESIZE_THROTTLE: Duration = Duration::from_millis(250);
 const AUDIO_SR: u32 = 48_000;
 const AUDIO_CHANNELS: u32 = 2;
 
-fn compute_preview_size(src_w: u32, src_h: u32) -> (u32, u32) {
+fn compute_preview_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let w = src_w.max(2);
     let h = src_h.max(2);
-    let scale = (MAX_PREVIEW_W as f64 / w as f64)
-        .min(MAX_PREVIEW_H as f64 / h as f64)
+    let cap_w = max_w.clamp(MIN_PREVIEW_W, MAX_PREVIEW_W);
+    let cap_h = max_h.clamp(MIN_PREVIEW_H, MAX_PREVIEW_H);
+    let scale = (cap_w as f64 / w as f64)
+        .min(cap_h as f64 / h as f64)
         .min(1.0);
     let out_w = ((w as f64 * scale).round() as u32 / 2 * 2).max(2);
     let out_h = ((h as f64 * scale).round() as u32 / 2 * 2).max(2);
@@ -29,24 +36,31 @@ fn compute_preview_size(src_w: u32, src_h: u32) -> (u32, u32) {
 struct SharedFrame {
     width: usize,
     height: usize,
-    rgba: Vec<u8>,
+    pixels: Vec<egui::Color32>,
+    gen: u64,
     seq: u64,
 }
 
 struct SessionHandles {
     stop: Arc<AtomicBool>,
-    video_join: Option<JoinHandle<()>>,
-    audio_join: Option<JoinHandle<()>>,
+    video_child: Arc<Mutex<Option<Child>>>,
+    audio_child: Arc<Mutex<Option<Child>>>,
+    has_audio: bool,
 }
 
 impl SessionHandles {
-    fn stop(&mut self) {
+    /// UI iş parçacığını bloke etmeden (`join` yok) aktif FFmpeg alt süreçlerini sonlandırır.
+    fn stop_nonblocking(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(j) = self.video_join.take() {
-            let _ = j.join();
+        if let Ok(mut guard) = self.video_child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
         }
-        if let Some(j) = self.audio_join.take() {
-            let _ = j.join();
+        if let Ok(mut guard) = self.audio_child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
         }
     }
 }
@@ -55,6 +69,8 @@ impl SessionHandles {
 /// Harici `libmpv` / `libvlc` / GTK DLL'lerine sıfır bağımlılık.
 pub struct EmbeddedPlayer {
     path: PathBuf,
+    src_w: u32,
+    src_h: u32,
     width: u32,
     height: u32,
     preview_fps: u32,
@@ -65,10 +81,17 @@ pub struct EmbeddedPlayer {
     speed: f64,
     muted: bool,
     volume: f32,
+    live_volume_bits: Arc<AtomicU32>,
+    live_muted: Arc<AtomicBool>,
     mixes: Vec<AudioChannelMix>,
     clock_anchor: Instant,
     clock_pos: f64,
+    last_scrub_restart: Option<Instant>,
+    last_resize_restart: Option<Instant>,
+    generation: Arc<AtomicU64>,
     frame_slot: Arc<Mutex<Option<SharedFrame>>>,
+    egui_ctx: Option<egui::Context>,
+    last_uploaded_gen: u64,
     last_uploaded_seq: u64,
     texture: Option<egui::TextureHandle>,
     session: Option<SessionHandles>,
@@ -84,14 +107,17 @@ impl EmbeddedPlayer {
         mixes: Vec<AudioChannelMix>,
         audio_stream_count: usize,
     ) -> Self {
-        let (width, height) = compute_preview_size(src_w, src_h);
+        let (width, height) = compute_preview_size(src_w, src_h, MAX_PREVIEW_W, MAX_PREVIEW_H);
         let preview_fps = if src_fps.is_finite() && src_fps > 1.0 {
-            src_fps.clamp(24.0, 60.0).round() as u32
+            src_fps.clamp(24.0, MAX_PREVIEW_FPS as f64).round() as u32
         } else {
-            60
+            MAX_PREVIEW_FPS
         };
+        let initial_vol: f32 = 0.8;
         let mut player = Self {
             path,
+            src_w: src_w.max(2),
+            src_h: src_h.max(2),
             width,
             height,
             preview_fps,
@@ -101,21 +127,51 @@ impl EmbeddedPlayer {
             paused: false,
             speed: 1.0,
             muted: false,
-            volume: 0.8,
+            volume: initial_vol,
+            live_volume_bits: Arc::new(AtomicU32::new(initial_vol.to_bits())),
+            live_muted: Arc::new(AtomicBool::new(false)),
             mixes,
             clock_anchor: Instant::now(),
             clock_pos: 0.0,
+            last_scrub_restart: None,
+            last_resize_restart: None,
+            generation: Arc::new(AtomicU64::new(0)),
             frame_slot: Arc::new(Mutex::new(None)),
+            egui_ctx: None,
+            last_uploaded_gen: 0,
             last_uploaded_seq: 0,
             texture: None,
             session: None,
         };
-        player.restart_stream(0.0, true);
+        player.restart_stream(0.0, true, true);
         player
     }
 
     pub fn set_path(&mut self, path: PathBuf) {
         self.path = path;
+    }
+
+    /// Önizleme çözünürlüğünü görünüm alanına göre `640x360..=1280x720` aralığında günceller.
+    pub fn set_viewport_hint(&mut self, w: u32, h: u32) {
+        let cap_w = w.clamp(MIN_PREVIEW_W, MAX_PREVIEW_W);
+        let cap_h = h.clamp(MIN_PREVIEW_H, MAX_PREVIEW_H);
+        let (target_w, target_h) = compute_preview_size(self.src_w, self.src_h, cap_w, cap_h);
+        let dw = target_w.abs_diff(self.width);
+        let dh = target_h.abs_diff(self.height);
+        if dw < 96 && dh < 64 {
+            return;
+        }
+        let ready = self
+            .last_resize_restart
+            .is_none_or(|t| t.elapsed() >= VIEWPORT_RESIZE_THROTTLE);
+        if !ready {
+            return;
+        }
+        self.width = target_w;
+        self.height = target_h;
+        self.last_resize_restart = Some(Instant::now());
+        let continuous = !self.paused;
+        self.restart_stream(self.position, continuous, continuous);
     }
 
     pub fn position(&self) -> f64 {
@@ -138,29 +194,36 @@ impl EmbeddedPlayer {
         self.speed
     }
 
+    fn has_active_audio(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.has_audio)
+    }
+
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         if self.paused {
             self.stop_session();
-            self.restart_stream(self.position, false);
+            self.restart_stream(self.position, false, false);
         } else {
             self.clock_anchor = Instant::now();
             self.clock_pos = self.position;
-            self.restart_stream(self.position, true);
+            self.restart_stream(self.position, true, true);
         }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        if !self.paused {
-            self.restart_stream(self.position, true);
+        self.live_muted.store(muted, Ordering::Release);
+        if !muted && !self.paused && self.volume > 0.005 && !self.has_active_audio() {
+            self.restart_stream(self.position, true, true);
         }
     }
 
     pub fn set_volume(&mut self, vol: f32) {
-        self.volume = vol.clamp(0.0, 1.0);
-        if !self.paused && !self.muted {
-            self.restart_stream(self.position, true);
+        let clamped = vol.clamp(0.0, 1.0);
+        self.volume = clamped;
+        self.live_volume_bits.store(clamped.to_bits(), Ordering::Release);
+        if !self.paused && !self.muted && clamped > 0.005 && !self.has_active_audio() {
+            self.restart_stream(self.position, true, true);
         }
     }
 
@@ -173,14 +236,14 @@ impl EmbeddedPlayer {
         self.clock_anchor = Instant::now();
         self.clock_pos = self.position;
         if !self.paused {
-            self.restart_stream(self.position, true);
+            self.restart_stream(self.position, true, true);
         }
     }
 
     pub fn set_audio_mixer(&mut self, mixes: Vec<AudioChannelMix>) {
         self.mixes = mixes;
         if !self.paused && !self.muted {
-            self.restart_stream(self.position, true);
+            self.restart_stream(self.position, true, true);
         }
     }
 
@@ -189,10 +252,17 @@ impl EmbeddedPlayer {
         self.position = clamped;
         self.clock_pos = clamped;
         self.clock_anchor = Instant::now();
-        if exact || !self.paused {
-            self.restart_stream(clamped, !self.paused);
+        if exact {
+            self.last_scrub_restart = None;
+            self.restart_stream(clamped, !self.paused, !self.paused);
         } else {
-            self.restart_stream(clamped, false);
+            let ready = self
+                .last_scrub_restart
+                .is_none_or(|t| t.elapsed() >= SCRUB_THROTTLE);
+            if ready {
+                self.last_scrub_restart = Some(Instant::now());
+                self.restart_stream(clamped, false, false);
+            }
         }
     }
 
@@ -207,6 +277,10 @@ impl EmbeddedPlayer {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
+
         if !self.paused {
             let elapsed = self.clock_anchor.elapsed().as_secs_f64() * self.speed;
             let next = (self.clock_pos + elapsed).min(self.duration.max(0.0));
@@ -215,15 +289,18 @@ impl EmbeddedPlayer {
                 self.paused = true;
                 self.stop_session();
             } else {
-                let wait_ms = (1000 / self.preview_fps.max(1)).clamp(12, 33);
+                let wait_ms = (1000 / self.preview_fps.max(1)).clamp(20, 40);
                 ctx.request_repaint_after(Duration::from_millis(u64::from(wait_ms)));
             }
         }
 
-        // Sıfır-klonlama swap: 1080p RGBA kareyi bellek kopyalamadan çek.
+        let current_gen = self.generation.load(Ordering::Acquire);
         let new_frame = self.frame_slot.lock().ok().and_then(|mut g| {
             let f = g.as_ref()?;
-            if f.seq > self.last_uploaded_seq {
+            if f.gen == current_gen
+                && (f.gen > self.last_uploaded_gen
+                    || (f.gen == self.last_uploaded_gen && f.seq > self.last_uploaded_seq))
+            {
                 g.take()
             } else {
                 None
@@ -231,7 +308,13 @@ impl EmbeddedPlayer {
         });
 
         if let Some(frame) = new_frame {
-            let img = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            self.last_uploaded_gen = frame.gen;
+            self.last_uploaded_seq = frame.seq;
+            // Sıfır kopya: decode iş parçacığında hazırlanmış `Vec<Color32>` doğrudan GPU'ya aktarılır.
+            let img = egui::ColorImage {
+                size: [frame.width, frame.height],
+                pixels: frame.pixels,
+            };
             match self.texture.as_mut() {
                 Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
                 None => {
@@ -242,68 +325,94 @@ impl EmbeddedPlayer {
                     ));
                 }
             }
-            self.last_uploaded_seq = frame.seq;
         }
 
         self.texture.as_ref()
     }
 
     fn stop_session(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(mut s) = self.session.take() {
-            s.stop();
+            s.stop_nonblocking();
         }
     }
 
-    fn restart_stream(&mut self, start_secs: f64, play_continuous: bool) {
+    fn restart_stream(&mut self, start_secs: f64, play_continuous: bool, with_audio: bool) {
         self.stop_session();
+        let my_gen = self.generation.load(Ordering::Acquire);
         let stop = Arc::new(AtomicBool::new(false));
+        let video_child = Arc::new(Mutex::new(None));
+        let audio_child = Arc::new(Mutex::new(None));
+
         let path = self.path.clone();
+        let src_w = self.src_w;
+        let src_h = self.src_h;
         let w = self.width;
         let h = self.height;
         let preview_fps = self.preview_fps;
         let speed = self.speed;
         let slot = Arc::clone(&self.frame_slot);
         let stop_v = Arc::clone(&stop);
+        let gen_v = Arc::clone(&self.generation);
+        let child_v = Arc::clone(&video_child);
+        let ctx_v = self.egui_ctx.clone();
 
-        let video_join = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("win-video-decode".to_string())
             .spawn(move || {
                 run_video_pipe(
                     &path,
                     start_secs,
+                    src_w,
+                    src_h,
                     w,
                     h,
                     preview_fps,
                     speed,
                     play_continuous,
+                    my_gen,
+                    gen_v,
                     stop_v,
+                    child_v,
                     slot,
+                    ctx_v,
                 );
-            })
-            .ok();
+            });
 
-        let audio_join = if play_continuous && !self.muted && self.volume > 0.005 {
+        let spawn_audio =
+            with_audio && play_continuous && !self.muted && self.volume > 0.005 && self.audio_stream_count > 0;
+        if spawn_audio {
             let path_a = self.path.clone();
             let stop_a = Arc::clone(&stop);
             let mixes = self.mixes.clone();
             let count = self.audio_stream_count;
-            let vol = self.volume;
-            thread::Builder::new()
+            let live_vol = Arc::clone(&self.live_volume_bits);
+            let live_muted = Arc::clone(&self.live_muted);
+            let child_a = Arc::clone(&audio_child);
+            let _ = thread::Builder::new()
                 .name("win-audio-decode".to_string())
                 .spawn(move || {
-                    run_audio_pipe(&path_a, start_secs, speed, vol, count, &mixes, stop_a);
-                })
-                .ok()
-        } else {
-            None
-        };
+                    run_audio_pipe(
+                        &path_a,
+                        start_secs,
+                        speed,
+                        live_vol,
+                        live_muted,
+                        count,
+                        &mixes,
+                        stop_a,
+                        child_a,
+                    );
+                });
+        }
 
         self.clock_anchor = Instant::now();
         self.clock_pos = start_secs;
         self.session = Some(SessionHandles {
             stop,
-            video_join,
-            audio_join,
+            video_child,
+            audio_child,
+            has_audio: spawn_audio,
         });
     }
 }
@@ -314,43 +423,50 @@ impl Drop for EmbeddedPlayer {
     }
 }
 
+fn build_video_filter(src_w: u32, src_h: u32, w: u32, h: u32, preview_fps: u32, speed: f64, continuous: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if continuous {
+        if (speed - 1.0).abs() > 0.01 {
+            parts.push(format!("setpts=PTS/{speed:.3}"));
+        }
+        parts.push(format!("fps={preview_fps}"));
+    }
+    if w != src_w || h != src_h {
+        parts.push(format!("scale={w}:{h}:flags=fast_bilinear"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_video_pipe(
     path: &Path,
     start_secs: f64,
+    src_w: u32,
+    src_h: u32,
     w: u32,
     h: u32,
     preview_fps: u32,
     speed: f64,
     continuous: bool,
+    my_gen: u64,
+    current_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
     slot: Arc<Mutex<Option<SharedFrame>>>,
+    ctx_opt: Option<egui::Context>,
 ) {
     let ffmpeg = resolve_bundled_binary("ffmpeg");
     let mut cmd = Command::new(&ffmpeg);
     configure_background_command(&mut cmd);
-    let vf = if continuous {
-        if (speed - 1.0).abs() > 0.01 {
-            format!(
-                "setpts=PTS/{speed:.3},fps={preview_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
-            )
-        } else {
-            format!(
-                "fps={preview_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
-            )
-        }
-    } else {
-        format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0b0e14"
-        )
-    };
 
     cmd.args([
         "-hide_banner",
         "-v",
         "error",
-        "-hwaccel",
-        "auto",
         "-threads",
         "2",
         "-ss",
@@ -358,7 +474,11 @@ fn run_video_pipe(
         "-i",
     ])
     .arg(path)
-    .args(["-an", "-vf", &vf]);
+    .args(["-an"]);
+
+    if let Some(vf) = build_video_filter(src_w, src_h, w, h, preview_fps, speed, continuous) {
+        cmd.args(["-vf", &vf]);
+    }
     if !continuous {
         cmd.args(["-frames:v", "1"]);
     }
@@ -371,36 +491,60 @@ fn run_video_pipe(
         return;
     };
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_child(&mut child);
         return;
     };
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    } else {
+        kill_child(&mut child);
+        return;
+    }
 
-    let frame_bytes = (w as usize) * (h as usize) * 4;
-    let mut buf = vec![0u8; frame_bytes];
+    let pixel_count = (w as usize) * (h as usize);
+    let frame_bytes = pixel_count * 4;
+    let mut raw_buf = vec![0u8; frame_bytes];
+    let mut pixel_buf: Vec<egui::Color32> = Vec::with_capacity(pixel_count);
     let frame_interval = Duration::from_secs_f64(1.0 / preview_fps.max(1) as f64);
     let start_wall = Instant::now();
     let mut frame_idx: u64 = 0;
     let mut seq: u64 = 0;
 
-    while !stop.load(Ordering::Acquire) {
-        if stdout.read_exact(&mut buf).is_err() {
+    while !stop.load(Ordering::Acquire) && current_gen.load(Ordering::Acquire) == my_gen {
+        if stdout.read_exact(&mut raw_buf).is_err() {
+            break;
+        }
+        if stop.load(Ordering::Acquire) || current_gen.load(Ordering::Acquire) != my_gen {
             break;
         }
         frame_idx += 1;
         seq += 1;
+
+        pixel_buf.clear();
+        for px in raw_buf.chunks_exact(4) {
+            pixel_buf.push(egui::Color32::from_rgb(px[0], px[1], px[2]));
+        }
+
         if let Ok(mut guard) = slot.lock() {
-            let next_buf = match guard.take() {
-                Some(old) => old.rgba,
-                None => vec![0u8; frame_bytes],
+            if current_gen.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+            let next_pixels = match guard.take() {
+                Some(old) if old.pixels.capacity() >= pixel_count => old.pixels,
+                _ => Vec::with_capacity(pixel_count),
             };
-            let ready = std::mem::replace(&mut buf, next_buf);
+            let ready = std::mem::replace(&mut pixel_buf, next_pixels);
             *guard = Some(SharedFrame {
                 width: w as usize,
                 height: h as usize,
-                rgba: ready,
+                pixels: ready,
+                gen: my_gen,
                 seq,
             });
+        }
+
+        if let Some(ref ctx) = ctx_opt {
+            ctx.request_repaint();
         }
         if !continuous {
             break;
@@ -413,7 +557,12 @@ fn run_video_pipe(
         }
     }
 
-    kill_child(&mut child);
+    drop(stdout);
+    if let Ok(mut guard) = child_slot.lock() {
+        if let Some(mut c) = guard.take() {
+            kill_child(&mut c);
+        }
+    }
 }
 
 fn kill_child(child: &mut Child) {
@@ -422,14 +571,17 @@ fn kill_child(child: &mut Child) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_audio_pipe(
     path: &Path,
     start_secs: f64,
     speed: f64,
-    master_vol: f32,
+    live_volume_bits: Arc<AtomicU32>,
+    live_muted: Arc<AtomicBool>,
     audio_count: usize,
     mixes: &[AudioChannelMix],
     stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
 ) {
     use windows_sys::Win32::Media::Audio::{
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
@@ -443,12 +595,11 @@ fn run_audio_pipe(
     let Some(base_filter) = build_mixed_audio_filter(audio_count, mixes) else {
         return;
     };
-    let atempo = if (speed - 1.0).abs() > 0.01 {
-        format!(",atempo={:.2}", speed.clamp(0.5, 2.0))
+    let filter = if (speed - 1.0).abs() > 0.01 {
+        format!("{base_filter};[aout]atempo={:.2}[final]", speed.clamp(0.5, 2.0))
     } else {
-        String::new()
+        format!("{base_filter};[aout]anull[final]")
     };
-    let filter = format!("{base_filter};[aout]volume={master_vol:.2}{atempo}[final]");
 
     let ffmpeg = resolve_bundled_binary("ffmpeg");
     let mut cmd = Command::new(&ffmpeg);
@@ -489,6 +640,12 @@ fn run_audio_pipe(
         kill_child(&mut child);
         return;
     };
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    } else {
+        kill_child(&mut child);
+        return;
+    }
 
     unsafe {
         let mut hwo: HWAVEOUT = std::ptr::null_mut();
@@ -502,7 +659,12 @@ fn run_audio_pipe(
             cbSize: 0,
         };
         if waveOutOpen(&mut hwo, u32::MAX, &wfx, 0, 0, 0) != 0 || hwo.is_null() {
-            kill_child(&mut child);
+            drop(stdout);
+            if let Ok(mut guard) = child_slot.lock() {
+                if let Some(mut c) = guard.take() {
+                    kill_child(&mut c);
+                }
+            }
             return;
         }
 
@@ -538,13 +700,28 @@ fn run_audio_pipe(
                     Ok(n) => filled += n,
                 }
             }
-            if filled == 0 || stop.load(Ordering::Acquire) {
+            let sample_bytes = filled & !3; // 16-bit stereo frame hizalaması
+            if sample_bytes == 0 || stop.load(Ordering::Acquire) {
                 break;
+            }
+
+            // Canlı ses seviyesi ve susturma doğrudan PCM tamponunda uygulanır (FFmpeg yeniden başlatılmaz).
+            let muted = live_muted.load(Ordering::Acquire);
+            let vol = f32::from_bits(live_volume_bits.load(Ordering::Acquire)).clamp(0.0, 1.0);
+            let pcm = &mut buffers[idx][..sample_bytes];
+            if muted || vol <= 0.001 {
+                pcm.fill(0);
+            } else if (vol - 1.0).abs() > 0.005 {
+                for s in pcm.chunks_exact_mut(2) {
+                    let v = i16::from_le_bytes([s[0], s[1]]);
+                    let scaled = (v as f32 * vol).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                    s.copy_from_slice(&scaled.to_le_bytes());
+                }
             }
 
             headers[idx] = std::mem::zeroed();
             headers[idx].lpData = buffers[idx].as_mut_ptr();
-            headers[idx].dwBufferLength = filled as u32;
+            headers[idx].dwBufferLength = sample_bytes as u32;
             waveOutPrepareHeader(
                 hwo,
                 &mut headers[idx],
@@ -567,17 +744,25 @@ fn run_audio_pipe(
         waveOutClose(hwo);
     }
 
-    kill_child(&mut child);
+    drop(stdout);
+    if let Ok(mut guard) = child_slot.lock() {
+        if let Some(mut c) = guard.take() {
+            kill_child(&mut c);
+        }
+    }
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn run_audio_pipe(
     _path: &Path,
     _start_secs: f64,
     _speed: f64,
-    _master_vol: f32,
+    _live_volume_bits: Arc<AtomicU32>,
+    _live_muted: Arc<AtomicBool>,
     _audio_count: usize,
     _mixes: &[AudioChannelMix],
     _stop: Arc<AtomicBool>,
+    _child_slot: Arc<Mutex<Option<Child>>>,
 ) {
 }

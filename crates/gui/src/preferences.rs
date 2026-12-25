@@ -16,6 +16,7 @@ use rustrec_core::{
 };
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo, SystemCapabilities};
 
+use crate::desktop_integration;
 use crate::ipc_client;
 use crate::keybind::build_keybind_control;
 
@@ -241,6 +242,7 @@ pub fn show_preferences_dialog(
     let audio_bitrate_state = Rc::new(Cell::new(initial.audio.audio_bitrate_kbps));
     let save_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.save_clip.clone()));
     let toggle_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_replay.clone()));
+    let mute_mic_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_mic_mute.clone()));
     let sound_path_state = Rc::new(RefCell::new(initial.general.notification_sound_path.clone()));
     let hud_pos_state = Rc::new(Cell::new(initial.general.hud_position));
     let discord_mb_state = Rc::new(Cell::new(initial.export.discord_target_mb));
@@ -620,6 +622,17 @@ pub fn show_preferences_dialog(
         false,
     );
     audio_ch_card.append(&r_row);
+
+    let mic_ns_sw = gtk4::Switch::builder()
+        .active(initial.audio.mic_noise_suppression)
+        .build();
+    let (r_row, _) = make_row(
+        "Mikrofon Gürültü Azaltma",
+        "Arka plan uğultusunu ve düşük frekanslı dip gürültüsünü azaltır.",
+        &mic_ns_sw,
+        false,
+    );
+    audio_ch_card.append(&r_row);
     audio_body.append(&audio_ch_card);
 
     audio_body.append(&make_section_label("Ses Kalitesi"));
@@ -691,20 +704,54 @@ pub fn show_preferences_dialog(
     );
     hk_card.append(&r_row);
 
+    let (mute_mic_hk_ctrl, mute_mic_hk_keycap) = build_keybind_control(
+        &initial.hotkeys.toggle_mic_mute,
+        Rc::clone(&mute_mic_hotkey_state),
+    );
+    let mute_mic_clear_btn = gtk4::Button::builder()
+        .label("Temizle")
+        .tooltip_text("Mikrofon susturma kısayolunu kaldır")
+        .valign(gtk4::Align::Center)
+        .build();
+    {
+        let mute_s = Rc::clone(&mute_mic_hotkey_state);
+        let mute_lbl = mute_mic_hk_keycap.clone();
+        mute_mic_clear_btn.connect_clicked(move |_| {
+            mute_s.borrow_mut().clear();
+            mute_lbl.set_label("Atanmadı");
+        });
+    }
+    mute_mic_hk_ctrl.append(&mute_mic_clear_btn);
+    let (r_row, _) = make_row(
+        "Mikrofonu Sustur / Aç",
+        "Kayıt sırasında mikrofon sesini tek tuşla susturur veya açar.",
+        &mute_mic_hk_ctrl,
+        false,
+    );
+    hk_card.append(&r_row);
+
     let reset_hk_btn = gtk4::Button::builder()
         .label("Varsayılana Sıfırla")
         .build();
     {
         let save_s = Rc::clone(&save_hotkey_state);
         let toggle_s = Rc::clone(&toggle_hotkey_state);
+        let mute_s = Rc::clone(&mute_mic_hotkey_state);
         let save_lbl = save_hk_keycap.clone();
         let toggle_lbl = toggle_hk_keycap.clone();
+        let mute_lbl = mute_mic_hk_keycap.clone();
         reset_hk_btn.connect_clicked(move |_| {
             let def = AppConfig::default();
             *save_s.borrow_mut() = def.hotkeys.save_clip.clone();
             *toggle_s.borrow_mut() = def.hotkeys.toggle_replay.clone();
+            *mute_s.borrow_mut() = def.hotkeys.toggle_mic_mute.clone();
             save_lbl.set_label(&def.hotkeys.save_clip.replace('+', " + "));
             toggle_lbl.set_label(&def.hotkeys.toggle_replay.replace('+', " + "));
+            if def.hotkeys.toggle_mic_mute.trim().is_empty() {
+                mute_lbl.set_label("Atanmadı");
+            } else {
+                mute_lbl.set_label(&def.hotkeys.toggle_mic_mute.replace('+', " + "));
+            }
         });
     }
     let (r_row, _) = make_row(
@@ -716,12 +763,12 @@ pub fn show_preferences_dialog(
     hk_card.append(&r_row);
 
     let cli_pill = gtk4::Label::builder()
-        .label("rustrec save")
+        .label("rustrec save · mute-mic")
         .css_classes(["settings-info-pill"])
         .build();
     let (r_row, _) = make_row(
         "Hyprland / Sway Komutu",
-        "Kısayolu masaüstü yöneticinizden doğrudan 'rustrec save' / 'rustrec toggle' olarak da bağlayabilirsiniz.",
+        "Kısayolu masaüstü yöneticinizden doğrudan 'rustrec save' / 'rustrec toggle' / 'rustrec mute-mic' olarak da bağlayabilirsiniz.",
         &cli_pill,
         false,
     );
@@ -1043,6 +1090,28 @@ pub fn show_preferences_dialog(
     );
     adv_card.append(&r_row);
 
+    let autostart_daemon_sw = gtk4::Switch::builder()
+        .active(desktop_integration::is_autostart_enabled())
+        .build();
+    let (r_row, _) = make_row(
+        "Oturum Açılışında Başlat",
+        "Masaüstü oturumu açıldığında RustRec arka plan servisini otomatik başlatır.",
+        &autostart_daemon_sw,
+        false,
+    );
+    adv_card.append(&r_row);
+
+    let start_menu_sw = gtk4::Switch::builder()
+        .active(initial.general.start_menu_shortcut)
+        .build();
+    let (r_row, _) = make_row(
+        "Uygulama Menüsünde Göster",
+        "Uygulama menüsü kısayolunu ve simgesini yerel kullanıcı dizinine ekler veya kaldırır.",
+        &start_menu_sw,
+        false,
+    );
+    adv_card.append(&r_row);
+
     let cfg_pill = gtk4::Label::builder()
         .label("config.toml")
         .css_classes(["settings-info-pill"])
@@ -1205,6 +1274,7 @@ pub fn show_preferences_dialog(
             if let Some(src) = mic_ids.borrow().get(mic_dd.selected() as usize) {
                 cfg.audio.microphone.source = src.clone();
             }
+            cfg.audio.mic_noise_suppression = mic_ns_sw.is_active();
             cfg.audio.audio_codec = audio_codec_state.borrow().clone();
             cfg.audio.audio_bitrate_kbps = if AUDIO_BITRATES.contains(&audio_bitrate_state.get()) {
                 audio_bitrate_state.get()
@@ -1214,6 +1284,7 @@ pub fn show_preferences_dialog(
 
             cfg.hotkeys.save_clip = save_hotkey_state.borrow().trim().to_string();
             cfg.hotkeys.toggle_replay = toggle_hotkey_state.borrow().trim().to_string();
+            cfg.hotkeys.toggle_mic_mute = mute_mic_hotkey_state.borrow().trim().to_string();
             cfg.general.notifications_enabled = notify_sw.is_active();
             cfg.general.notification_sound_path = sound_path_state.borrow().clone();
             cfg.general.hud_overlay_enabled = hud_sw.is_active();
@@ -1234,10 +1305,29 @@ pub fn show_preferences_dialog(
                 "-".to_string()
             };
             cfg.general.autostart_replay = autostart_sw.is_active();
+            cfg.general.start_menu_shortcut = start_menu_sw.is_active();
 
             if let Err(err) = cfg.save_to(&config_path) {
                 toast_overlay_c.add_toast(adw::Toast::new(&format!("Ayarlar kaydedilemedi: {err}")));
                 return;
+            }
+
+            let desktop_res = if cfg.general.start_menu_shortcut {
+                desktop_integration::install_desktop_entry().map(|_| ())
+            } else {
+                desktop_integration::remove_desktop_entry()
+            };
+            if let Err(err) = desktop_res {
+                toast_overlay_c.add_toast(adw::Toast::new(&format!(
+                    "Uygulama menüsü güncellenemedi: {err}"
+                )));
+            }
+
+            if let Err(err) = desktop_integration::set_autostart_enabled(autostart_daemon_sw.is_active())
+            {
+                toast_overlay_c.add_toast(adw::Toast::new(&format!(
+                    "Oturum başlangıcı güncellenemedi: {err}"
+                )));
             }
 
             let sock = socket_path.clone();

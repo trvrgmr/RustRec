@@ -184,19 +184,23 @@ async fn dispatch_request(req: IpcRequest, service: Arc<DaemonService>) -> IpcRe
             IpcRequest::Ping => Ok(IpcData::Pong),
             IpcRequest::GetStatus => {
                 let (state, replay_seconds, clips_dir) = service.status();
+                let mic_muted = service.is_mic_muted();
                 Ok(IpcData::Status {
                     state,
                     replay_seconds,
                     clips_dir,
+                    mic_muted,
                 })
             }
             IpcRequest::StartReplay => {
                 service.start_replay()?;
                 let (state, replay_seconds, clips_dir) = service.status();
+                let mic_muted = service.is_mic_muted();
                 Ok(IpcData::Status {
                     state,
                     replay_seconds,
                     clips_dir,
+                    mic_muted,
                 })
             }
             IpcRequest::StopReplay => {
@@ -206,11 +210,17 @@ async fn dispatch_request(req: IpcRequest, service: Arc<DaemonService>) -> IpcRe
             IpcRequest::ToggleReplay => {
                 let state = service.toggle_replay()?;
                 let cfg = service.config_snapshot();
+                let mic_muted = service.is_mic_muted();
                 Ok(IpcData::Status {
                     state,
                     replay_seconds: cfg.recorder.replay_seconds,
                     clips_dir: cfg.general.clips_dir,
+                    mic_muted,
                 })
+            }
+            IpcRequest::ToggleMicMute => {
+                let muted = service.toggle_mic_mute()?;
+                Ok(IpcData::MicMuteState { muted })
             }
             IpcRequest::SaveClip { seconds } => {
                 let clip = service.save_clip(seconds)?;
@@ -385,7 +395,13 @@ mod tests {
             } => {
                 assert!(clip.file_path.exists());
                 assert!(clip.file_path.starts_with(&cfg.general.clips_dir));
-                assert!(clip.thumbnail_path.as_ref().is_some_and(|p| p.exists()));
+                let expected_thumb =
+                    rustrec_media::thumbnail_path_for(&cfg.general.thumbnail_cache_dir, &clip.id);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !expected_thumb.exists() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(expected_thumb.exists(), "arka plan thumbnail üretilmeli");
             }
             other => panic!("ClipSaved beklendi, gelen: {other:?}"),
         }

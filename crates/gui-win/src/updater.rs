@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use rustrec_core::updater::UpdateManifest;
 
 #[derive(Debug, Clone)]

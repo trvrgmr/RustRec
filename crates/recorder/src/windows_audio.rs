@@ -30,10 +30,19 @@ static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct AudioCaptureHandle {
     pub pipe_name: String,
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl AudioCaptureHandle {
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         // If ConnectNamedPipe is still waiting on a client, unblock it cleanly by opening briefly.
@@ -114,32 +123,36 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
 
 fn resolve_device(enumerator: &DeviceEnumerator, source: &str, is_input: bool) -> Option<Device> {
     let trimmed = source.trim();
+    let dir = if is_input {
+        Direction::Capture
+    } else {
+        Direction::Render
+    };
     if trimmed.is_empty() || trimmed == "default_output" || trimmed == "default_input" {
-        let dir = if is_input {
-            Direction::Capture
-        } else {
-            Direction::Render
-        };
         return enumerator.get_default_device(&dir).ok();
     }
     let clean = trimmed.strip_prefix("device:").unwrap_or(trimmed);
-    enumerator
-        .get_device(clean)
-        .ok()
-        .or_else(|| {
-            let dir = if is_input {
-                Direction::Capture
-            } else {
-                Direction::Render
-            };
-            enumerator.get_default_device(&dir).ok()
-        })
+    // wasapi 0.22.0 DeviceEnumerator::get_device() içinde geçici HSTRING drop (UAF) hatası olduğundan
+    // cihazı güvenli şekilde koleksiyondan ID eşleşmesiyle bul:
+    if let Ok(col) = enumerator.get_device_collection(&dir) {
+        if let Ok(count) = col.get_nbr_devices() {
+            for idx in 0..count {
+                if let Ok(dev) = col.get_device_at_index(idx) {
+                    if dev.get_id().ok().as_deref() == Some(clean) {
+                        return Some(dev);
+                    }
+                }
+            }
+        }
+    }
+    enumerator.get_default_device(&dir).ok()
 }
 
 pub fn spawn_audio_pipe(
     role: &'static str,
     source: String,
     is_input: bool,
+    muted: Arc<AtomicBool>,
 ) -> Result<AudioCaptureHandle, String> {
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pipe_name = format!(
@@ -167,11 +180,12 @@ pub fn spawn_audio_pipe(
     let raw_handle = pipe_handle as usize;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let muted_clone = Arc::clone(&muted);
 
     let join = thread::Builder::new()
         .name(format!("wasapi-{role}"))
         .spawn(move || {
-            run_capture_thread(raw_handle as HANDLE, source, is_input, stop_clone);
+            run_capture_thread(raw_handle as HANDLE, source, is_input, stop_clone, muted_clone);
         })
         .map_err(|e| {
             unsafe { CloseHandle(pipe_handle) };
@@ -181,6 +195,7 @@ pub fn spawn_audio_pipe(
     Ok(AudioCaptureHandle {
         pipe_name,
         stop,
+        muted,
         join: Some(join),
     })
 }
@@ -205,7 +220,13 @@ fn write_all_pipe(pipe: HANDLE, mut bytes: &[u8]) -> bool {
     true
 }
 
-fn run_capture_thread(pipe: HANDLE, source: String, is_input: bool, stop: Arc<AtomicBool>) {
+fn run_capture_thread(
+    pipe: HANDLE,
+    source: String,
+    is_input: bool,
+    stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+) {
     let connected = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
     if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
         unsafe { CloseHandle(pipe) };
@@ -275,7 +296,12 @@ fn run_capture_thread(pipe: HANDLE, source: String, is_input: bool, stop: Arc<At
             if got_audio && !queue.is_empty() {
                 last_packet_at = Instant::now();
                 chunk.clear();
-                chunk.extend(queue.iter().copied());
+                if is_input && muted.load(Ordering::Acquire) {
+                    // Canlı mikrofon susturma: süreci yeniden başlatmadan PCM verisini sıfırla.
+                    chunk.resize(queue.len(), 0);
+                } else {
+                    chunk.extend(queue.iter().copied());
+                }
                 if !write_all_pipe(pipe, &chunk) {
                     break;
                 }
@@ -295,7 +321,7 @@ fn run_capture_thread(pipe: HANDLE, source: String, is_input: bool, stop: Arc<At
     })();
 
     if let Err(err) = capture_res {
-        tracing::warn!(role_input = is_input, error = %err, "WASAPI yakalama durdu; sessizlik akışına geçildi");
+        tracing::warn!(role_input = is_input, error = %err, "WASAPI ses akışı durdu; sessizlik gönderiliyor");
         while !stop.load(Ordering::Acquire) {
             if !write_all_pipe(pipe, &silence) {
                 break;

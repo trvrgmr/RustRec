@@ -29,6 +29,7 @@ pub enum IpcRequest {
     StopReplay,
     ToggleReplay,
     SaveClip { seconds: Option<u32> },
+    ToggleMicMute,
     PostSaveHook { raw_path: PathBuf, save_type: String },
     ReloadConfig,
     Shutdown,
@@ -73,6 +74,11 @@ pub enum IpcData {
         state: RecorderState,
         replay_seconds: u32,
         clips_dir: PathBuf,
+        #[serde(default)]
+        mic_muted: bool,
+    },
+    MicMuteState {
+        muted: bool,
     },
     ClipSaved {
         clip: Box<ClipMetadata>,
@@ -96,6 +102,7 @@ mod tests {
             IpcRequest::ToggleReplay,
             IpcRequest::SaveClip { seconds: None },
             IpcRequest::SaveClip { seconds: Some(30) },
+            IpcRequest::ToggleMicMute,
             IpcRequest::PostSaveHook {
                 raw_path: PathBuf::from("/tmp/raw.mp4"),
                 save_type: "replay".to_string(),
@@ -167,7 +174,14 @@ mod tests {
                     },
                     replay_seconds: 120,
                     clips_dir: PathBuf::from("/home/yunus/Videos"),
+                    mic_muted: true,
                 },
+            },
+            IpcResponse::Ok {
+                data: IpcData::MicMuteState { muted: true },
+            },
+            IpcResponse::Ok {
+                data: IpcData::MicMuteState { muted: false },
             },
             IpcResponse::Ok {
                 data: IpcData::ClipSaved {
@@ -186,5 +200,22 @@ mod tests {
             let parsed = IpcResponse::from_json_line(&line).unwrap();
             assert_eq!(resp, parsed);
         }
+    }
+
+    #[test]
+    fn legacy_status_json_defaults_mic_muted_false() {
+        let legacy = r#"{"result":"ok","data":{"kind":"status","state":{"state":"stopped"},"replay_seconds":120,"clips_dir":"/home/yunus/Videos"}}"#;
+        let parsed = IpcResponse::from_json_line(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    state: RecorderState::Stopped,
+                    replay_seconds: 120,
+                    clips_dir: PathBuf::from("/home/yunus/Videos"),
+                    mic_muted: false,
+                },
+            }
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,13 +51,26 @@ pub fn move_file_safely(src: &Path, dst: &Path) -> Result<(), MediaError> {
             let seq = LIB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
+            let wrap_io = |stage: &str, from: &Path, to: &Path, e: std::io::Error| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("{stage} başarısız ({} -> {}): {e}", from.display(), to.display()),
+                )
+            };
+
             let copy_res = (|| -> Result<(), std::io::Error> {
-                fs::copy(src, &tmp_path)?;
-                let file = File::open(&tmp_path)?;
-                file.sync_all()?;
+                fs::copy(src, &tmp_path).map_err(|e| wrap_io("copy", src, &tmp_path, e))?;
+                // Windows'ta FlushFileBuffers (sync_all) GENERIC_WRITE ister;
+                // salt-okunur File::open() üzerinde ERROR_ACCESS_DENIED (os error 5) döner.
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&tmp_path)
+                    .map_err(|e| wrap_io("open", &tmp_path, dst, e))?;
+                file.sync_all()
+                    .map_err(|e| wrap_io("sync", &tmp_path, dst, e))?;
                 drop(file);
-                fs::rename(&tmp_path, dst)?;
-                fs::remove_file(src)?;
+                fs::rename(&tmp_path, dst).map_err(|e| wrap_io("rename", &tmp_path, dst, e))?;
+                fs::remove_file(src).map_err(|e| wrap_io("remove_file", src, dst, e))?;
                 Ok(())
             })();
 
@@ -67,7 +80,14 @@ pub fn move_file_safely(src: &Path, dst: &Path) -> Result<(), MediaError> {
             }
             Ok(())
         }
-        Err(err) => Err(MediaError::Io(err)),
+        Err(err) => Err(MediaError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "rename başarısız ({} -> {}): {err}",
+                src.display(),
+                dst.display()
+            ),
+        ))),
     }
 }
 
@@ -137,9 +157,15 @@ pub fn delete_clip_caches(config: &AppConfig, clip_id: &str) {
         let _ = fs::remove_file(wf);
     }
 
-    let fs_dir = crate::waveform::filmstrip_cache_dir(config).join(clip_id);
+    let fs_root = crate::waveform::filmstrip_cache_dir(config);
+    let fs_dir = fs_root.join(clip_id);
     if fs_dir.is_dir() {
         let _ = fs::remove_dir_all(fs_dir);
+    }
+
+    let sprite = crate::waveform::sprite_path_for(&fs_root, clip_id);
+    if sprite.exists() {
+        let _ = fs::remove_file(sprite);
     }
 }
 
@@ -188,17 +214,38 @@ pub fn prune_orphaned_caches(config: &AppConfig, active_ids: &HashSet<String>) -
     if let Ok(entries) = fs::read_dir(&filmstrip_root) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
-            if is_hidden(&path) || !path.is_dir() {
+            if is_hidden(&path) {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if is_hex_clip_id(name)
-                && !active_ids.contains(name)
-                && fs::remove_dir_all(&path).is_ok()
-            {
-                removed += 1;
+            if path.is_dir() {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_hex_clip_id(name)
+                    && !active_ids.contains(name)
+                    && fs::remove_dir_all(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            } else if path.is_file() {
+                let is_jpg = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jpg"));
+                if !is_jpg {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some(clip_id) = stem.strip_suffix("_sprite") {
+                    if is_hex_clip_id(clip_id)
+                        && !active_ids.contains(clip_id)
+                        && fs::remove_file(&path).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
             }
         }
     }
@@ -301,6 +348,11 @@ pub fn rename_clip(
             let _ = fs::remove_dir_all(&target_fs);
         }
         let _ = fs::rename(old_fs, target_fs);
+    }
+    let old_sprite = crate::waveform::sprite_path_for(&fs_dir, &old_id);
+    if old_sprite.exists() {
+        let target_sprite = crate::waveform::sprite_path_for(&fs_dir, &new_id);
+        let _ = fs::rename(old_sprite, target_sprite);
     }
 
     let old_meta = metadata_dir_for(config).join(format!("{old_id}.json"));
@@ -583,6 +635,90 @@ pub fn scan_library(config: &AppConfig) -> Result<Vec<ClipMetadata>, MediaError>
     Ok(clips)
 }
 
+/// Klip klasörünün içerik parmak izi: ekleme, silme, yeniden adlandırma, klasör taşıma ve
+/// dosya boyutu/değişiklik zamanı güncellemelerinin tamamını algılar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipsDirFingerprint {
+    pub clips_dir: PathBuf,
+    pub count: usize,
+    pub content_hash: u64,
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+/// `scan_library` ile uyumlu şekilde `clips_dir/<ProgramAdı>/*.{mp4,mkv}` yapısının
+/// kararlı içerik parmak izini hesaplar (gizli dosya/klasörleri atlar).
+pub fn compute_clips_dir_fingerprint(clips_dir: &Path) -> ClipsDirFingerprint {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+    let Ok(entries) = fs::read_dir(clips_dir) else {
+        return ClipsDirFingerprint {
+            clips_dir: clips_dir.to_path_buf(),
+            count: 0,
+            content_hash: FNV_OFFSET,
+        };
+    };
+
+    let mut records: Vec<(String, String, u64, u128)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if is_hidden(&path) || !path.is_dir() {
+            continue;
+        }
+        let Ok(sub) = fs::read_dir(&path) else {
+            continue;
+        };
+        let dir_key = entry.file_name().to_string_lossy().into_owned();
+        for file in sub.filter_map(Result::ok) {
+            let fpath = file.path();
+            if is_hidden(&fpath) || !is_supported_video(&fpath) {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            records.push((
+                dir_key.clone(),
+                file.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                mtime_nanos,
+            ));
+        }
+    }
+
+    records.sort();
+    let mut hash = FNV_OFFSET;
+    for (dir_key, file_key, len, mtime_nanos) in &records {
+        fnv1a_update(&mut hash, dir_key.as_bytes());
+        fnv1a_update(&mut hash, b"/");
+        fnv1a_update(&mut hash, file_key.as_bytes());
+        fnv1a_update(&mut hash, &[0]);
+        fnv1a_update(&mut hash, &len.to_le_bytes());
+        fnv1a_update(&mut hash, &mtime_nanos.to_le_bytes());
+    }
+
+    ClipsDirFingerprint {
+        clips_dir: clips_dir.to_path_buf(),
+        count: records.len(),
+        content_hash: hash,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +952,11 @@ mod tests {
         clip.tags = vec!["ace".to_string(), "deagle".to_string()];
         update_clip_metadata(&clip, &cfg).unwrap();
 
+        let fs_dir = crate::waveform::filmstrip_cache_dir(&cfg);
+        fs::create_dir_all(&fs_dir).unwrap();
+        let old_sprite = crate::waveform::sprite_path_for(&fs_dir, &clip.id);
+        fs::write(&old_sprite, b"sprite").unwrap();
+
         let renamed = rename_clip(&clip, "CS2 / Ace: 21:00", &cfg).unwrap();
         assert!(renamed.file_path.exists());
         assert!(!clip.file_path.exists());
@@ -829,6 +970,8 @@ mod tests {
         assert!(load_clip_metadata(&cfg, &clip.id).is_none());
         assert!(load_clip_metadata(&cfg, &renamed.id).is_some());
         assert!(renamed.thumbnail_path.as_ref().is_some_and(|p| p.exists()));
+        assert!(!old_sprite.exists());
+        assert!(crate::waveform::sprite_path_for(&fs_dir, &renamed.id).exists());
     }
 
     #[test]
@@ -860,31 +1003,94 @@ mod tests {
             fs::write(thumb_dir.join(format!("{id}.jpg")), b"jpg").unwrap();
             fs::write(wf_dir.join(format!("{id}.json")), b"[]").unwrap();
             fs::write(fs_dir.join(id).join("f_01.jpg"), b"frame").unwrap();
+            fs::write(crate::waveform::sprite_path_for(&fs_dir, id), b"sprite").unwrap();
         }
         // Geçici .tmp dosyası asla yetim temizliğine kurban gitmemeli
         let inflight_tmp = wf_dir.join(".inflight.json.tmp.1");
         fs::write(&inflight_tmp, b"[]").unwrap();
+        let inflight_sprite = fs_dir.join(".0123456789abcdef_sprite.tmp.1.jpg");
+        fs::write(&inflight_sprite, b"tmp").unwrap();
 
         let mut active = HashSet::new();
         active.insert(active_id.to_string());
         let removed = prune_orphaned_caches(&cfg, &active);
-        assert_eq!(removed, 4);
+        assert_eq!(removed, 5);
 
         assert!(!meta_dir.join(format!("{orphan_id}.json")).exists());
         assert!(!thumb_dir.join(format!("{orphan_id}.jpg")).exists());
         assert!(!wf_dir.join(format!("{orphan_id}.json")).exists());
         assert!(!fs_dir.join(orphan_id).exists());
+        assert!(!crate::waveform::sprite_path_for(&fs_dir, orphan_id).exists());
 
         assert!(meta_dir.join(format!("{active_id}.json")).exists());
         assert!(thumb_dir.join(format!("{active_id}.jpg")).exists());
         assert!(wf_dir.join(format!("{active_id}.json")).exists());
         assert!(fs_dir.join(active_id).exists());
+        assert!(crate::waveform::sprite_path_for(&fs_dir, active_id).exists());
         assert!(inflight_tmp.exists());
+        assert!(inflight_sprite.exists());
 
         delete_clip_caches(&cfg, active_id);
         assert!(!meta_dir.join(format!("{active_id}.json")).exists());
         assert!(!thumb_dir.join(format!("{active_id}.jpg")).exists());
         assert!(!wf_dir.join(format!("{active_id}.json")).exists());
         assert!(!fs_dir.join(active_id).exists());
+        assert!(!crate::waveform::sprite_path_for(&fs_dir, active_id).exists());
+    }
+
+    #[test]
+    fn clips_dir_fingerprint_detects_add_rename_move_delete_and_ignores_hidden() {
+        let temp = TempDir::new().unwrap();
+        let clips_dir = temp.path().join("Videos");
+        let cs2_dir = clips_dir.join("CS2");
+        let val_dir = clips_dir.join("Valorant");
+        let hidden_dir = clips_dir.join(".tmp_hidden");
+        fs::create_dir_all(&cs2_dir).unwrap();
+        fs::create_dir_all(&val_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+
+        let fp0 = compute_clips_dir_fingerprint(&clips_dir);
+        assert_eq!(fp0.count, 0);
+
+        fs::write(hidden_dir.join("ignored.mp4"), b"hidden").unwrap();
+        fs::write(cs2_dir.join(".inprogress.mp4"), b"tmp").unwrap();
+        assert_eq!(compute_clips_dir_fingerprint(&clips_dir), fp0);
+
+        let clip_a = cs2_dir.join("CS2-21-12-26-23:04.mp4");
+        fs::write(&clip_a, b"video-data").unwrap();
+        let fp1 = compute_clips_dir_fingerprint(&clips_dir);
+        assert_eq!(fp1.count, 1);
+        assert_ne!(fp1, fp0);
+
+        let clip_renamed = cs2_dir.join("CS2-clutch.mp4");
+        fs::rename(&clip_a, &clip_renamed).unwrap();
+        let fp2 = compute_clips_dir_fingerprint(&clips_dir);
+        assert_eq!(fp2.count, 1);
+        assert_ne!(fp2, fp1);
+
+        let clip_moved = val_dir.join("CS2-clutch.mp4");
+        fs::rename(&clip_renamed, &clip_moved).unwrap();
+        let fp3 = compute_clips_dir_fingerprint(&clips_dir);
+        assert_eq!(fp3.count, 1);
+        assert_ne!(fp3, fp2);
+
+        fs::remove_file(&clip_moved).unwrap();
+        let fp4 = compute_clips_dir_fingerprint(&clips_dir);
+        assert_eq!(fp4.count, 0);
+        assert_eq!(fp4, fp0);
+    }
+
+    #[test]
+    fn move_file_safely_moves_across_directories_and_cleans_source() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src_dir").join("clip.mp4");
+        let dst = temp.path().join("nested").join("dst_dir").join("clip.mp4");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"sample-mp4-bytes").unwrap();
+
+        move_file_safely(&src, &dst).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"sample-mp4-bytes");
     }
 }

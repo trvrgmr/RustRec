@@ -23,6 +23,7 @@ use crate::service::DaemonService;
 
 const HOTKEY_ID_SAVE: i32 = 1;
 const HOTKEY_ID_TOGGLE: i32 = 2;
+const HOTKEY_ID_MUTE_MIC: i32 = 3;
 const WM_RELOAD_HOTKEYS: u32 = WM_USER + 101;
 const WM_QUIT_HOTKEYS: u32 = WM_USER + 102;
 const DEBOUNCE_MS: u64 = 500;
@@ -47,6 +48,7 @@ static HOTKEY_SERVICE: OnceLock<Mutex<Option<Arc<DaemonService>>>> = OnceLock::n
 static BOUND_HOTKEYS: OnceLock<Mutex<Vec<BoundHotkey>>> = OnceLock::new();
 static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_MUTE_MIC_MS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
@@ -75,6 +77,7 @@ fn build_bindings(cfg: &AppConfig) -> Vec<BoundHotkey> {
     for (id, raw) in [
         (HOTKEY_ID_SAVE, cfg.hotkeys.save_clip.as_str()),
         (HOTKEY_ID_TOGGLE, cfg.hotkeys.toggle_replay.as_str()),
+        (HOTKEY_ID_MUTE_MIC, cfg.hotkeys.toggle_mic_mute.as_str()),
     ] {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -112,11 +115,13 @@ fn register_fallback_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     unsafe {
         UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
         UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
+        UnregisterHotKey(hwnd, HOTKEY_ID_MUTE_MIC);
     }
 
     for (id, raw) in [
         (HOTKEY_ID_SAVE, cfg.hotkeys.save_clip.as_str()),
         (HOTKEY_ID_TOGGLE, cfg.hotkeys.toggle_replay.as_str()),
+        (HOTKEY_ID_MUTE_MIC, cfg.hotkeys.toggle_mic_mute.as_str()),
     ] {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -145,6 +150,7 @@ fn trigger_hotkey_action(id: i32) {
     let gate = match id {
         HOTKEY_ID_SAVE => &LAST_SAVE_MS,
         HOTKEY_ID_TOGGLE => &LAST_TOGGLE_MS,
+        HOTKEY_ID_MUTE_MIC => &LAST_MUTE_MIC_MS,
         _ => return,
     };
     if !should_fire(gate) {
@@ -160,6 +166,11 @@ fn trigger_hotkey_action(id: i32) {
                 thread::spawn(move || {
                     if let Err(err) = svc.save_clip(None) {
                         tracing::error!(error = %err, "Kısayolla klip kaydedilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Klip kaydedilemedi: {err}"),
+                            None,
+                        );
                     }
                 });
             }
@@ -167,6 +178,23 @@ fn trigger_hotkey_action(id: i32) {
                 thread::spawn(move || {
                     if let Err(err) = svc.toggle_replay() {
                         tracing::error!(error = %err, "Kısayolla replay değiştirilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Kayıt durumu değiştirilemedi: {err}"),
+                            None,
+                        );
+                    }
+                });
+            }
+            HOTKEY_ID_MUTE_MIC => {
+                thread::spawn(move || {
+                    if let Err(err) = svc.toggle_mic_mute() {
+                        tracing::error!(error = %err, "Kısayolla mikrofon durumu değiştirilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Mikrofon durumu değiştirilemedi: {err}"),
+                            None,
+                        );
                     }
                 });
             }
@@ -226,15 +254,14 @@ unsafe extern "system" fn hotkey_wnd_proc(
             if let Some(svc) = service {
                 let cfg = svc.config_snapshot();
                 update_bound_hotkeys(&cfg);
-                if !HOOK_ACTIVE.load(Ordering::Acquire) {
-                    register_fallback_hotkeys(hwnd, &cfg);
-                }
+                register_fallback_hotkeys(hwnd, &cfg);
             }
             0
         }
         WM_QUIT_HOTKEYS => {
             UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
             UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
+            UnregisterHotKey(hwnd, HOTKEY_ID_MUTE_MIC);
             DestroyWindow(hwnd);
             0
         }
@@ -330,20 +357,23 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
             }
             let _ = tx.send(hwnd as isize);
 
-            // WH_KEYBOARD_LL: oyunlar veya NVIDIA ShadowPlay Alt+F10'u tutsa bile global tuşları yakalar.
+            // WH_KEYBOARD_LL + RegisterHotKey birlikte kullanılır (should_fire ile çift tetikleme önlenir):
+            // WH_KEYBOARD_LL oyunların/ShadowPlay'in tuttuğu tuşları yakalar; RegisterHotKey ise UIPI altındaki
+            // yönetici (elevated) oyunlarda yedek olarak çalışır.
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0);
             if !hook.is_null() {
                 HOOK_ACTIVE.store(true, Ordering::Release);
                 tracing::info!(
                     save = %initial_cfg.hotkeys.save_clip,
                     toggle = %initial_cfg.hotkeys.toggle_replay,
-                    "Windows WH_KEYBOARD_LL global kısayol kancası etkinleştirildi"
+                    mute_mic = %initial_cfg.hotkeys.toggle_mic_mute,
+                    "Windows WH_KEYBOARD_LL ve RegisterHotKey birlikte etkinleştiriliyor"
                 );
             } else {
                 HOOK_ACTIVE.store(false, Ordering::Release);
-                tracing::warn!("WH_KEYBOARD_LL kurulamadı; RegisterHotKey yedeği kullanılıyor");
-                register_fallback_hotkeys(hwnd, &initial_cfg);
+                tracing::warn!("WH_KEYBOARD_LL kurulamadı; yalnızca RegisterHotKey yedeği kullanılıyor");
             }
+            register_fallback_hotkeys(hwnd, &initial_cfg);
 
             let mut msg: MSG = mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

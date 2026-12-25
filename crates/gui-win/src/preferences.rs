@@ -4,7 +4,8 @@ use std::thread;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rustrec_core::updater::RELEASES_PAGE_URL;
 use rustrec_core::{
-    AppConfig, CaptureTarget, ContainerFormat, QualityPreset, Resolution, VideoCodec,
+    AppConfig, CaptureTarget, ContainerFormat, HudPosition, QualityPreset, ReplayStorage,
+    Resolution, VideoCodec,
 };
 use rustrec_daemon::notify;
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo};
@@ -71,6 +72,7 @@ pub struct PreferencesModal {
     audio_devices: Vec<AudioDeviceInfo>,
     capturing_save_key: bool,
     capturing_toggle_key: bool,
+    capturing_mic_mute_key: bool,
     windows_startup: bool,
     error: Option<String>,
 }
@@ -86,6 +88,7 @@ impl PreferencesModal {
             audio_devices,
             capturing_save_key: false,
             capturing_toggle_key: false,
+            capturing_mic_mute_key: false,
             windows_startup: startup::is_windows_startup_enabled(),
             error: None,
         }
@@ -200,6 +203,13 @@ impl PreferencesModal {
                 self.capturing_toggle_key = false;
                 if let Ok(k) = res {
                     self.draft.hotkeys.toggle_replay = k;
+                }
+            }
+        } else if self.capturing_mic_mute_key {
+            if let Some(res) = Self::capture_hotkey(ctx) {
+                self.capturing_mic_mute_key = false;
+                if let Ok(k) = res {
+                    self.draft.hotkeys.toggle_mic_mute = k;
                 }
             }
         } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -330,6 +340,7 @@ impl PreferencesModal {
                                     self.active_tab = tab;
                                     self.capturing_save_key = false;
                                     self.capturing_toggle_key = false;
+                                    self.capturing_mic_mute_key = false;
                                 }
                             }
                         });
@@ -558,10 +569,17 @@ impl PreferencesModal {
                 setting_row(
                     ui,
                     "Geçici Kayıt Alanı",
-                    "Windows sürümü düşük bellek kullanımı için disk üzerinde kısa parçalar halinde kayıt tutar.",
+                    "Bellek (RAM) disk yazma yükünü azaltır; Disk seçeneği ise bellek kullanımını düşük tutar.",
                     false,
                     |ui| {
-                        keycap_badge(ui, "Disk (Otomatik)");
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.recorder.replay_storage,
+                            &[
+                                (ReplayStorage::Ram, "Bellek (RAM)"),
+                                (ReplayStorage::Disk, "Disk"),
+                            ],
+                        );
                     },
                 );
 
@@ -662,6 +680,16 @@ impl PreferencesModal {
                             });
                     },
                 );
+
+                setting_row(
+                    ui,
+                    "Mikrofon Gürültü Azaltma",
+                    "Kayıt sırasında klavye, fan ve arka plan gürültüsünü filtreler.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.audio.mic_noise_suppression);
+                    },
+                );
         });
 
         ui.add_space(14.0);
@@ -743,6 +771,7 @@ impl PreferencesModal {
                         if ui.add(btn).clicked() {
                             self.capturing_save_key = !self.capturing_save_key;
                             self.capturing_toggle_key = false;
+                            self.capturing_mic_mute_key = false;
                         }
                         keycap_badge(ui, &self.draft.hotkeys.save_clip);
                     },
@@ -778,8 +807,51 @@ impl PreferencesModal {
                         if ui.add(btn).clicked() {
                             self.capturing_toggle_key = !self.capturing_toggle_key;
                             self.capturing_save_key = false;
+                            self.capturing_mic_mute_key = false;
                         }
                         keycap_badge(ui, &self.draft.hotkeys.toggle_replay);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Mikrofonu Sustur / Aç",
+                    "Kayıt sırasında mikrofonu anlık olarak susturur veya açar.",
+                    false,
+                    |ui| {
+                        let lbl = if self.capturing_mic_mute_key {
+                            "Tuşlara basın… (Esc)"
+                        } else {
+                            "Tuşu Değiştir"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(12.0).color(if self.capturing_mic_mute_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.capturing_mic_mute_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                BORDER_STRONG
+                            },
+                        ));
+                        if ui.add(btn).clicked() {
+                            self.capturing_mic_mute_key = !self.capturing_mic_mute_key;
+                            self.capturing_save_key = false;
+                            self.capturing_toggle_key = false;
+                        }
+                        if !self.draft.hotkeys.toggle_mic_mute.trim().is_empty()
+                            && ui.button("Temizle").clicked()
+                        {
+                            self.draft.hotkeys.toggle_mic_mute.clear();
+                            self.capturing_mic_mute_key = false;
+                        }
+                        keycap_badge(ui, &self.draft.hotkeys.toggle_mic_mute);
                     },
                 );
 
@@ -794,6 +866,7 @@ impl PreferencesModal {
                             self.draft.hotkeys = def.hotkeys;
                             self.capturing_save_key = false;
                             self.capturing_toggle_key = false;
+                            self.capturing_mic_mute_key = false;
                         }
                     },
                 );
@@ -817,6 +890,35 @@ impl PreferencesModal {
                     true,
                     |ui| {
                         toggle_switch(ui, &mut self.draft.general.notifications_enabled);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Oyun İçi Kısa Uyarı (HUD)",
+                    "Klip kaydedildiğinde veya mikrofon susturulduğunda kısa süreli köşe uyarısı gösterir.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.general.hud_overlay_enabled);
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Uyarı Konumu",
+                    "Oyun içi kısa uyarının görüneceği ekran köşesi.",
+                    false,
+                    |ui| {
+                        segmented_pill_row(
+                            ui,
+                            &mut self.draft.general.hud_position,
+                            &[
+                                (HudPosition::TopLeft, "Sol Üst"),
+                                (HudPosition::TopRight, "Sağ Üst"),
+                                (HudPosition::BottomLeft, "Sol Alt"),
+                                (HudPosition::BottomRight, "Sağ Alt"),
+                            ],
+                        );
                     },
                 );
 

@@ -1,17 +1,19 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, Utc};
 use rustrec_core::{
     configure_background_command, resolve_bundled_binary, AppConfig, CaptureTarget, QualityPreset,
-    RecorderState, VideoCodec,
+    RecorderState, ReplayStorage, Resolution, VideoCodec,
 };
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -27,6 +29,12 @@ use crate::windows_audio::{
 const MAX_STDERR_LINES: usize = 40;
 const SEGMENT_SECS: u32 = 2;
 const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(4500);
+const RAM_RING_EXTRA_SECS: u64 = 4;
+const RAM_RING_MAX_BYTES: usize = 1_288_490_188; // 1.2 GiB
+const RAM_READ_CHUNK_BYTES: usize = 188 * 348; // 65,424 B — MPEG-TS paket hizalı okuma
+const MPEG_TS_PACKET_SIZE: usize = 188;
+const ENCODER_CACHE_FILE: &str = "win-encoder-cache.json";
+const MIC_NOISE_FILTER: &str = "highpass=f=80,afftdn=nf=-25";
 
 struct MonitorEnumEntry {
     info: MonitorInfo,
@@ -231,6 +239,217 @@ enum CaptureMode {
     Gdigrab,
 }
 
+impl CaptureMode {
+    fn as_cache_str(self) -> &'static str {
+        match self {
+            Self::DdagrabD3d11 => "ddagrab_d3d11",
+            Self::DdagrabCpu => "ddagrab_cpu",
+            Self::Gdigrab => "gdigrab",
+        }
+    }
+
+    fn from_cache_str(raw: &str) -> Option<Self> {
+        match raw {
+            "ddagrab_d3d11" => Some(Self::DdagrabD3d11),
+            "ddagrab_cpu" => Some(Self::DdagrabCpu),
+            "gdigrab" => Some(Self::Gdigrab),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedEncoderEntry {
+    mode: String,
+    encoder: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EncoderCache {
+    entries: BTreeMap<String, CachedEncoderEntry>,
+}
+
+fn encoder_cache_path(config: &AppConfig) -> PathBuf {
+    config
+        .general
+        .thumbnail_cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&config.general.thumbnail_cache_dir)
+        .join(ENCODER_CACHE_FILE)
+}
+
+fn encoder_cache_key(codec: VideoCodec, target: &CaptureTarget, res: Resolution) -> String {
+    format!(
+        "{}|{}|{}x{}",
+        codec.as_gsr_arg(),
+        target.as_gsr_arg(),
+        res.width,
+        res.height
+    )
+}
+
+fn load_encoder_cache(path: &Path) -> EncoderCache {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_encoder_cache(path: &Path, cache: &EncoderCache) {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(cache) else {
+        return;
+    };
+    let tmp = parent.join(format!(".{ENCODER_CACHE_FILE}.tmp.{}", std::process::id()));
+    let write_ok = File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if write_ok {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+struct RamRingBuffer {
+    chunks: VecDeque<(Instant, Vec<u8>)>,
+    total_bytes: usize,
+    max_age: Duration,
+    max_bytes: usize,
+}
+
+impl RamRingBuffer {
+    fn new(replay_seconds: u32) -> Self {
+        Self::with_limits(
+            Duration::from_secs(u64::from(replay_seconds) + RAM_RING_EXTRA_SECS),
+            RAM_RING_MAX_BYTES,
+        )
+    }
+
+    fn with_limits(max_age: Duration, max_bytes: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+            max_age,
+            max_bytes,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    fn push(&mut self, now: Instant, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.chunks.push_back((now, data));
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(self.max_age);
+        while self.chunks.len() > 1 {
+            let too_old = cutoff
+                .zip(self.chunks.front())
+                .is_some_and(|(limit, (ts, _))| *ts < limit);
+            let too_large = self.total_bytes > self.max_bytes;
+            if !too_old && !too_large {
+                break;
+            }
+            if let Some((_, removed)) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn snapshot_for_seconds(&self, target_secs: u32) -> Vec<Vec<u8>> {
+        let Some((newest_at, _)) = self.chunks.back() else {
+            return Vec::new();
+        };
+        let window = Duration::from_secs(u64::from(target_secs) + 2);
+        let cutoff = newest_at.checked_sub(window);
+        let mut out = Vec::new();
+        for (ts, bytes) in &self.chunks {
+            if cutoff.is_none_or(|c| *ts >= c) {
+                out.push(bytes.clone());
+            }
+        }
+        if out.is_empty() {
+            out.extend(self.chunks.iter().map(|(_, b)| b.clone()));
+        }
+        out
+    }
+}
+
+fn find_ts_sync_offset(bytes: &[u8]) -> usize {
+    const SYNC: u8 = 0x47;
+    if bytes.is_empty() {
+        return 0;
+    }
+    let search_limit = bytes.len().min(MPEG_TS_PACKET_SIZE * 2);
+    for i in 0..search_limit {
+        if bytes[i] != SYNC {
+            continue;
+        }
+        let next1 = i + MPEG_TS_PACKET_SIZE;
+        let next2 = i + MPEG_TS_PACKET_SIZE * 2;
+        if next1 >= bytes.len() {
+            return i;
+        }
+        if bytes[next1] == SYNC && (next2 >= bytes.len() || bytes[next2] == SYNC) {
+            return i;
+        }
+    }
+    0
+}
+
+fn apply_audio_track_metadata(cmd: &mut Command, labels: &[String]) {
+    for (i, label) in labels.iter().enumerate() {
+        cmd.args([&format!("-metadata:s:a:{i}"), &format!("title={label}")]);
+    }
+    if labels.len() >= 3 {
+        cmd.args([
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+            "-disposition:a:2",
+            "0",
+        ]);
+    }
+}
+
+fn build_audio_filter_graph(
+    has_desktop: bool,
+    has_mic: bool,
+    mic_noise_suppression: bool,
+) -> Option<String> {
+    match (has_desktop, has_mic, mic_noise_suppression) {
+        (true, true, true) => Some(format!(
+            "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]{MIC_NOISE_FILTER},asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixed]"
+        )),
+        (true, true, false) => Some(
+            "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixed]"
+                .to_string(),
+        ),
+        (false, true, true) => Some(format!("[1:a:0]{MIC_NOISE_FILTER}[m_clean]")),
+        _ => None,
+    }
+}
+
 fn supports_d3d11_input(encoder: &str) -> bool {
     encoder.ends_with("_nvenc") || encoder.ends_with("_amf")
 }
@@ -278,6 +497,10 @@ pub struct ReplayRecorder {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     audio_handles: Vec<AudioCaptureHandle>,
+    audio_track_labels: Vec<String>,
+    mic_muted: Arc<AtomicBool>,
+    ram_ring: Option<Arc<Mutex<RamRingBuffer>>>,
+    ram_reader_join: Option<JoinHandle<()>>,
     started_at: Option<DateTime<Utc>>,
     output_dir: Option<PathBuf>,
     ring_dir: Option<PathBuf>,
@@ -299,6 +522,10 @@ impl ReplayRecorder {
             child: None,
             stdin: None,
             audio_handles: Vec::new(),
+            audio_track_labels: Vec::new(),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            ram_ring: None,
+            ram_reader_join: None,
             started_at: None,
             output_dir: None,
             ring_dir: None,
@@ -306,6 +533,14 @@ impl ReplayRecorder {
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
             last_error: None,
         }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Acquire)
     }
 
     pub fn stderr_logs(&self) -> Vec<String> {
@@ -356,6 +591,11 @@ impl ReplayRecorder {
             self.child = None;
             self.stdin = None;
             self.audio_handles.clear();
+            self.audio_track_labels.clear();
+            self.ram_ring = None;
+            if let Some(join) = self.ram_reader_join.take() {
+                let _ = join.join();
+            }
             self.started_at = None;
             if !status.success() {
                 self.last_error = Some(format!(
@@ -375,19 +615,43 @@ impl ReplayRecorder {
         if let Ok(mut buf) = self.stderr_tail.lock() {
             buf.clear();
         }
-        let _ = fs::remove_dir_all(ring_dir);
-        fs::create_dir_all(ring_dir)?;
+        let use_ram = config.recorder.replay_storage == ReplayStorage::Ram;
+        if !use_ram {
+            let _ = fs::remove_dir_all(ring_dir);
+            fs::create_dir_all(ring_dir)?;
+        }
 
         let mut audio_handles = Vec::new();
+        let mut raw_audio_labels: Vec<String> = Vec::new();
+        let mut has_desktop = false;
+        let mut has_mic = false;
         if config.audio.desktop.enabled {
-            match spawn_audio_pipe("desktop", config.audio.desktop.source.clone(), false) {
-                Ok(h) => audio_handles.push(h),
+            match spawn_audio_pipe(
+                "desktop",
+                config.audio.desktop.source.clone(),
+                false,
+                Arc::new(AtomicBool::new(false)),
+            ) {
+                Ok(h) => {
+                    audio_handles.push(h);
+                    raw_audio_labels.push("Oyun / Masaüstü".to_string());
+                    has_desktop = true;
+                }
                 Err(e) => tracing::warn!(error = %e, "Masaüstü WASAPI sesi başlatılamadı"),
             }
         }
         if config.audio.microphone.enabled {
-            match spawn_audio_pipe("mic", config.audio.microphone.source.clone(), true) {
-                Ok(h) => audio_handles.push(h),
+            match spawn_audio_pipe(
+                "mic",
+                config.audio.microphone.source.clone(),
+                true,
+                Arc::clone(&self.mic_muted),
+            ) {
+                Ok(h) => {
+                    audio_handles.push(h);
+                    raw_audio_labels.push("Mikrofon".to_string());
+                    has_mic = true;
+                }
                 Err(e) => tracing::warn!(error = %e, "Mikrofon WASAPI sesi başlatılamadı"),
             }
         }
@@ -408,14 +672,24 @@ impl ReplayRecorder {
         match mode {
             CaptureMode::DdagrabD3d11 => {
                 // Zero-copy GPU hattı: 4K 60fps'de BGRA -> RAM kopyalamasını ve yüksek GPU/RAM kullanımını önler.
-                // Doğrudan ddagrab D3D11 dokusu verilir; scale_d3d11 sadece çözünürlük değiştiğinde ve format=nv12 olmadan eklenir
-                // (format=nv12 bazı Windows sürücülerinde 0x80070057 E_INVALIDARG texture hatası verir).
+                // Hedef çözünürlük monitörün yerel çözünürlüğünden farklıysa scale_d3d11 açık format=nv12 ile eklenir;
+                // aksi halde scale_d3d11 atlanır. Herhangi bir sürücü scale_d3d11'i reddederse DdagrabCpu yedeğine düşülür.
                 cmd.args(["-filter_threads", "1", "-f", "lavfi", "-i"]);
                 let res = config.recorder.resolution;
+                let native_res = list_windows_monitor_entries()
+                    .get(out_idx)
+                    .map(|m| (m.info.width, m.info.height));
                 let scale_d3d11 = if res.width > 0 && res.height > 0 {
                     let w = (res.width / 2 * 2).max(2);
                     let h = (res.height / 2 * 2).max(2);
-                    format!(",scale_d3d11=width={w}:height={h}")
+                    let matches_native = native_res.is_some_and(|(nw, nh)| {
+                        (nw / 2 * 2).max(2) == w && (nh / 2 * 2).max(2) == h
+                    });
+                    if matches_native {
+                        String::new()
+                    } else {
+                        format!(",scale_d3d11=width={w}:height={h}:format=nv12")
+                    }
                 } else {
                     String::new()
                 };
@@ -481,10 +755,46 @@ impl ReplayRecorder {
             ]);
         }
 
-        cmd.args(["-map", "0:v:0"]);
-        for i in 0..audio_handles.len() {
-            cmd.args(["-map", &format!("{}:a:0", i + 1)]);
-        }
+        // İki ses kaynağı da açıksa İz 0'a Birleşik (Oyun + Mikrofon) yazılır; harici oynatıcılar
+        // (Windows Medya Oynatıcı, VLC, tarayıcı, Discord) varsayılan olarak İz 0'ı oynatır.
+        let mic_noise_suppression = config.audio.mic_noise_suppression;
+        let audio_filter = build_audio_filter_graph(has_desktop, has_mic, mic_noise_suppression);
+        let planned_track_labels = if has_desktop && has_mic {
+            if let Some(filter) = audio_filter {
+                cmd.args(["-filter_complex", &filter]);
+            }
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "[mixed]",
+                "-map",
+                "[d_iso]",
+                "-map",
+                "[m_iso]",
+            ]);
+            vec![
+                "Birleşik (Oyun + Mikrofon)".to_string(),
+                raw_audio_labels[0].clone(),
+                raw_audio_labels[1].clone(),
+            ]
+        } else if let Some(filter) = audio_filter {
+            cmd.args([
+                "-filter_complex",
+                &filter,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[m_clean]",
+            ]);
+            raw_audio_labels
+        } else {
+            cmd.args(["-map", "0:v:0"]);
+            for i in 0..audio_handles.len() {
+                cmd.args(["-map", &format!("{}:a:0", i + 1)]);
+            }
+            raw_audio_labels
+        };
 
         if mode == CaptureMode::Gdigrab {
             let res = config.recorder.resolution;
@@ -493,9 +803,9 @@ impl ReplayRecorder {
             }
         }
 
-        // Gerçek zamana kilitli 2 saniyelik ana kare (keyframe) aralığı: FPS düşse bile segmentler 2 sn kalır.
-        let kf_expr = format!("expr:gte(t,n_forced*{SEGMENT_SECS})");
-        let gop = (fps * SEGMENT_SECS).max(30).to_string();
+        // 1 saniyelik ana kare (keyframe) aralığı: 2 sn segment sınırlarıyla uyumlu ve seek/scrub daha hızlı.
+        let kf_expr = "expr:gte(t,n_forced*1)".to_string();
+        let gop = fps.max(15).to_string();
         cmd.args([
             "-fps_mode",
             "cfr",
@@ -515,6 +825,8 @@ impl ReplayRecorder {
                 "p5",
                 "-tune",
                 "hq",
+                "-bf",
+                "0",
                 "-rc",
                 "vbr",
                 "-cq",
@@ -564,6 +876,8 @@ impl ReplayRecorder {
             cmd.args([
                 "-preset",
                 "veryfast",
+                "-bf",
+                "0",
                 "-crf",
                 &cq.to_string(),
                 "-sc_threshold",
@@ -590,22 +904,36 @@ impl ReplayRecorder {
             cmd.args(["-c:a", "aac", "-b:a", &bitrate]);
         }
 
-        let seg_pattern = ring_dir.join("seg_%04d.ts");
-        cmd.args([
-            "-f",
-            "segment",
-            "-segment_time",
-            &SEGMENT_SECS.to_string(),
-            "-segment_wrap",
-            &wrap.to_string(),
-            "-reset_timestamps",
-            "1",
-        ]);
-        cmd.arg(&seg_pattern);
+        if use_ram {
+            cmd.args([
+                "-f",
+                "mpegts",
+                "-mpegts_flags",
+                "+resend_headers",
+                "pipe:1",
+            ]);
+        } else {
+            let seg_pattern = ring_dir.join("seg_%04d.ts");
+            cmd.args([
+                "-f",
+                "segment",
+                "-segment_time",
+                &SEGMENT_SECS.to_string(),
+                "-segment_wrap",
+                &wrap.to_string(),
+                "-reset_timestamps",
+                "1",
+            ]);
+            cmd.arg(&seg_pattern);
+        }
 
         let mut child = cmd
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if use_ram {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
@@ -632,13 +960,58 @@ impl ReplayRecorder {
             })
         });
 
-        // Erken çıkış ve ilk segment yazım kontrolü (yavaş veya kilitlenen GPU encoder'ları yakalar)
+        let (ram_ring, ram_reader_join) = if use_ram {
+            let ring = Arc::new(Mutex::new(RamRingBuffer::new(config.recorder.replay_seconds)));
+            let ring_clone = Arc::clone(&ring);
+            let join = child.stdout.take().map(|mut stdout| {
+                thread::Builder::new()
+                    .name("win-ram-ring".to_string())
+                    .spawn(move || {
+                        let mut buf = vec![0u8; RAM_READ_CHUNK_BYTES];
+                        let mut carry: Vec<u8> = Vec::with_capacity(MPEG_TS_PACKET_SIZE);
+                        loop {
+                            match stdout.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    let now = Instant::now();
+                                    let mut data = Vec::with_capacity(carry.len() + n);
+                                    data.extend_from_slice(&carry);
+                                    data.extend_from_slice(&buf[..n]);
+                                    carry.clear();
+                                    let aligned_len =
+                                        (data.len() / MPEG_TS_PACKET_SIZE) * MPEG_TS_PACKET_SIZE;
+                                    if aligned_len < data.len() {
+                                        carry.extend_from_slice(&data[aligned_len..]);
+                                        data.truncate(aligned_len);
+                                    }
+                                    if !data.is_empty() {
+                                        if let Ok(mut guard) = ring_clone.lock() {
+                                            guard.push(now, data);
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .ok()
+            });
+            (Some(ring), join.flatten())
+        } else {
+            (None, None)
+        };
+
+        // Erken çıkış ve ilk veri/segment yazım kontrolü (yavaş veya kilitlenen GPU encoder'ları yakalar)
         let first_seg = ring_dir.join("seg_0000.ts");
-        let mut first_seg_ready = false;
+        let mut first_data_ready = false;
         let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 drop(audio_handles);
+                if let Some(join) = ram_reader_join {
+                    let _ = join.join();
+                }
                 if let Some(join) = stderr_join {
                     let _ = join.join();
                 }
@@ -647,19 +1020,27 @@ impl ReplayRecorder {
                     stderr: self.stderr_summary(),
                 });
             }
-            if first_seg.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                first_seg_ready = true;
+            let ready = if let Some(ref ring) = ram_ring {
+                ring.lock().map(|r| !r.is_empty()).unwrap_or(false)
+            } else {
+                first_seg.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            };
+            if ready {
+                first_data_ready = true;
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
 
-        if !first_seg_ready {
-            // FFmpeg kapanmadı ama hiç segment de yazamadı (ör. QSV/ddagrab kilitlenmesi):
-            // süreci sonlandır ve bir sonraki yakalama/encoder yedeğine geç.
+        if !first_data_ready {
+            // FFmpeg kapanmadı ama hiç veri de üretmedi (ör. QSV/ddagrab kilitlenmesi):
+            // süreci sonlandır ve bir sonraki ekran/encoder yedeğine geç.
             let _ = child.kill();
             let _ = child.wait();
             drop(audio_handles);
+            if let Some(join) = ram_reader_join {
+                let _ = join.join();
+            }
             if let Some(join) = stderr_join {
                 let _ = join.join();
             }
@@ -673,6 +1054,9 @@ impl ReplayRecorder {
         self.child = Some(child);
         self.stdin = stdin;
         self.audio_handles = audio_handles;
+        self.audio_track_labels = planned_track_labels;
+        self.ram_ring = ram_ring;
+        self.ram_reader_join = ram_reader_join;
         self.started_at = Some(Utc::now());
         self.last_error = None;
         Ok(pid)
@@ -690,10 +1074,58 @@ impl ReplayRecorder {
         let candidates = candidate_encoders(config.recorder.codec, &encoders);
 
         self.output_dir = Some(opts.output_dir.clone());
-        self.ring_dir = Some(ring_dir.clone());
+        self.ring_dir = if config.recorder.replay_storage == ReplayStorage::Ram {
+            None
+        } else {
+            Some(ring_dir.clone())
+        };
         self.replay_seconds = config.recorder.replay_seconds;
 
+        let cache_path = encoder_cache_path(config);
+        let cache_key = encoder_cache_key(
+            config.recorder.codec,
+            &config.recorder.capture_target,
+            config.recorder.resolution,
+        );
+        let mut cache = load_encoder_cache(&cache_path);
+        let cached_pair: Option<(CaptureMode, &'static str)> =
+            cache.entries.get(&cache_key).and_then(|entry| {
+                let mode = CaptureMode::from_cache_str(&entry.mode)?;
+                let enc = candidates
+                    .iter()
+                    .copied()
+                    .find(|c| *c == entry.encoder.as_str())?;
+                if mode == CaptureMode::DdagrabD3d11 && !supports_d3d11_input(enc) {
+                    return None;
+                }
+                Some((mode, enc))
+            });
+
         let mut last_err: Option<RecorderError> = None;
+        if let Some((cached_mode, cached_encoder)) = cached_pair {
+            match self.launch_ffmpeg(config, &ring_dir, cached_mode, cached_encoder) {
+                Ok(pid) => {
+                    tracing::info!(
+                        ?cached_mode,
+                        encoder = cached_encoder,
+                        pid,
+                        storage = ?config.recorder.replay_storage,
+                        "Windows kayıt motoru önbellekten başlatıldı"
+                    );
+                    return Ok(pid);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?cached_mode,
+                        encoder = cached_encoder,
+                        error = %err,
+                        "Önbellekteki encoder başlatılamadı; yeniden deneniyor"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
         for mode in [
             CaptureMode::DdagrabD3d11,
             CaptureMode::DdagrabCpu,
@@ -703,12 +1135,34 @@ impl ReplayRecorder {
                 if mode == CaptureMode::DdagrabD3d11 && !supports_d3d11_input(encoder) {
                     continue;
                 }
+                if cached_pair == Some((mode, encoder)) {
+                    continue;
+                }
                 match self.launch_ffmpeg(config, &ring_dir, mode, encoder) {
                     Ok(pid) => {
-                        tracing::info!(?mode, encoder, pid, "Windows kayıt motoru başlatıldı");
+                        let new_entry = CachedEncoderEntry {
+                            mode: mode.as_cache_str().to_string(),
+                            encoder: encoder.to_string(),
+                        };
+                        if cache.entries.get(&cache_key) != Some(&new_entry) {
+                            cache.entries.insert(cache_key, new_entry);
+                            save_encoder_cache(&cache_path, &cache);
+                        }
+                        tracing::info!(
+                            ?mode,
+                            encoder,
+                            pid,
+                            storage = ?config.recorder.replay_storage,
+                            "Windows kayıt motoru başlatıldı"
+                        );
                         return Ok(pid);
                     }
                     Err(err) => {
+                        let scale_d3d11_failed = mode == CaptureMode::DdagrabD3d11
+                            && err
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("scale_d3d11");
                         let ddag_failed = matches!(
                             mode,
                             CaptureMode::DdagrabD3d11 | CaptureMode::DdagrabCpu
@@ -720,7 +1174,7 @@ impl ReplayRecorder {
                             "FFmpeg başlatılamadı; sonraki seçenek deneniyor"
                         );
                         last_err = Some(err);
-                        if ddag_failed {
+                        if ddag_failed || scale_d3d11_failed {
                             break;
                         }
                     }
@@ -729,7 +1183,9 @@ impl ReplayRecorder {
         }
 
         let err = last_err.unwrap_or_else(|| {
-            RecorderError::IpcError("Hiçbir video yakalama/encoder kombinasyonu başlatılamadı".to_string())
+            RecorderError::IpcError(
+                "Hiçbir video/encoder kombinasyonu başlatılamadı".to_string(),
+            )
         });
         self.last_error = Some(err.to_string());
         Err(err)
@@ -743,109 +1199,217 @@ impl ReplayRecorder {
         if self.pid().is_none() {
             return Err(RecorderError::NotRunning);
         }
-        let ring_dir = self.ring_dir.as_deref().ok_or(RecorderError::NotRunning)?;
-        let out_dir = self.output_dir.as_deref().ok_or(RecorderError::NotRunning)?;
+        let out_dir = self.output_dir.as_deref().ok_or(RecorderError::NotRunning)?.to_path_buf();
         let target_secs = seconds.unwrap_or(self.replay_seconds).max(2);
-        let max_segments = ((target_secs / SEGMENT_SECS) + 1) as usize;
-
-        let mut segments: Vec<(SystemTime, PathBuf)> = fs::read_dir(ring_dir)?
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("ts") {
-                    return None;
-                }
-                let meta = e.metadata().ok()?;
-                if meta.len() == 0 {
-                    return None;
-                }
-                let mtime = meta.modified().ok()?;
-                Some((mtime, p))
-            })
-            .collect();
-
-        segments.sort_by_key(|(t, _)| *t);
-        if segments.len() > 1 {
-            // Yazılmakta olan en son segmenti atla (yarım MPEG-TS paketi önlenir)
-            segments.pop();
-        }
-        if segments.is_empty() {
-            let detail = self.stderr_summary();
-            let msg = if detail == "çıktı yok" {
-                "Henüz yeterli kayıt segmenti birikmedi (birkaç saniye bekleyin)".to_string()
-            } else {
-                format!("Henüz kayıt segmenti oluşmadı: {detail}")
-            };
-            return Err(RecorderError::IpcError(msg));
-        }
-
-        let newest_mtime = segments.last().map(|(t, _)| *t).unwrap();
-        let cutoff = newest_mtime
-            .checked_sub(Duration::from_secs(u64::from(target_secs) + u64::from(SEGMENT_SECS) + 1));
-        let time_filtered: Vec<(SystemTime, PathBuf)> = match cutoff {
-            Some(c) => segments
-                .iter()
-                .filter(|(t, _)| *t >= c)
-                .cloned()
-                .collect(),
-            None => segments.clone(),
-        };
-        let pool = if time_filtered.is_empty() {
-            &segments
-        } else {
-            &time_filtered
-        };
-        let start_idx = pool.len().saturating_sub(max_segments);
-        let chosen: Vec<PathBuf> = pool[start_idx..].iter().map(|(_, p)| p.clone()).collect();
-
         let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
-        let list_path = out_dir.join(format!(".concat_{stamp}.txt"));
         let out_path = out_dir.join(format!("replay_{stamp}.mp4"));
 
-        let mut list_file = File::create(&list_path)?;
-        for seg in &chosen {
-            let escaped = seg
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace('\'', "'\\''");
-            writeln!(list_file, "file '{escaped}'")?;
-        }
-        drop(list_file);
+        if let Some(ring_arc) = self.ram_ring.as_ref().map(Arc::clone) {
+            let chunks = ring_arc
+                .lock()
+                .map(|r| r.snapshot_for_seconds(target_secs))
+                .unwrap_or_default();
+            if chunks.is_empty() {
+                let detail = self.stderr_summary();
+                let msg = if detail == "çıktı yok" {
+                    "Henüz yeterli kayıt verisi birikmedi (birkaç saniye bekleyin)".to_string()
+                } else {
+                    format!("Henüz kayıt verisi oluşmadı: {detail}")
+                };
+                return Err(RecorderError::IpcError(msg));
+            }
 
-        let mut cmd = Command::new(&self.binary);
-        configure_background_command(&mut cmd);
-        let output = cmd
-            .args(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&list_path)
-            .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
-            .arg(&out_path)
-            .output()?;
-        let _ = fs::remove_file(&list_path);
+            let mut cmd = Command::new(&self.binary);
+            configure_background_command(&mut cmd);
+            cmd.args([
+                "-y",
+                "-v",
+                "error",
+                "-fflags",
+                "+genpts+discardcorrupt",
+                "-f",
+                "mpegts",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-movflags",
+                "+faststart+use_metadata_tags",
+            ]);
+            apply_audio_track_metadata(&mut cmd, &self.audio_track_labels);
+            let mut mux_child = cmd
+                .arg(&out_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
 
-        if !output.status.success() {
-            let _ = fs::remove_file(&out_path);
-            return Err(RecorderError::CommandFailed {
-                command: "ffmpeg concat replay".to_string(),
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            let writer_join = mux_child.stdin.take().map(|mut pipe_in| {
+                thread::spawn(move || {
+                    let mut synced = false;
+                    for chunk in chunks {
+                        let slice = if !synced {
+                            synced = true;
+                            let off = find_ts_sync_offset(&chunk);
+                            &chunk[off..]
+                        } else {
+                            &chunk[..]
+                        };
+                        if !slice.is_empty() && pipe_in.write_all(slice).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = pipe_in.flush();
+                })
             });
+
+            let output = mux_child.wait_with_output()?;
+            if let Some(j) = writer_join {
+                let _ = j.join();
+            }
+
+            if !output.status.success() {
+                let _ = fs::remove_file(&out_path);
+                return Err(RecorderError::CommandFailed {
+                    command: "ffmpeg ram replay mux".to_string(),
+                    code: output.status.code(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
+            }
+        } else {
+            let ring_dir = self.ring_dir.as_deref().ok_or(RecorderError::NotRunning)?;
+            let max_segments = ((target_secs / SEGMENT_SECS) + 1) as usize;
+
+            let mut segments: Vec<(SystemTime, PathBuf)> = fs::read_dir(ring_dir)?
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().and_then(|x| x.to_str()) != Some("ts") {
+                        return None;
+                    }
+                    let meta = e.metadata().ok()?;
+                    if meta.len() == 0 {
+                        return None;
+                    }
+                    let mtime = meta.modified().ok()?;
+                    Some((mtime, p))
+                })
+                .collect();
+
+            segments.sort_by_key(|(t, _)| *t);
+            if segments.len() > 1 {
+                // Yazılmakta olan en son segmenti atla (yarım MPEG-TS paketi önlenir)
+                segments.pop();
+            }
+            if segments.is_empty() {
+                let detail = self.stderr_summary();
+                let msg = if detail == "çıktı yok" {
+                    "Henüz yeterli kayıt segmenti birikmedi (birkaç saniye bekleyin)".to_string()
+                } else {
+                    format!("Henüz kayıt segmenti oluşmadı: {detail}")
+                };
+                return Err(RecorderError::IpcError(msg));
+            }
+
+            let newest_mtime = segments.last().map(|(t, _)| *t).unwrap();
+            let cutoff = newest_mtime
+                .checked_sub(Duration::from_secs(u64::from(target_secs) + u64::from(SEGMENT_SECS) + 1));
+            let time_filtered: Vec<(SystemTime, PathBuf)> = match cutoff {
+                Some(c) => segments
+                    .iter()
+                    .filter(|(t, _)| *t >= c)
+                    .cloned()
+                    .collect(),
+                None => segments.clone(),
+            };
+            let pool = if time_filtered.is_empty() {
+                &segments
+            } else {
+                &time_filtered
+            };
+            let start_idx = pool.len().saturating_sub(max_segments);
+            let chosen: Vec<PathBuf> = pool[start_idx..].iter().map(|(_, p)| p.clone()).collect();
+
+            let list_path = out_dir.join(format!(".concat_{stamp}.txt"));
+            let mut list_file = File::create(&list_path)?;
+            for seg in &chosen {
+                let escaped = seg
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('\'', "'\\''");
+                writeln!(list_file, "file '{escaped}'")?;
+            }
+            drop(list_file);
+
+            let mut cmd = Command::new(&self.binary);
+            configure_background_command(&mut cmd);
+            cmd.args([
+                "-y",
+                "-v",
+                "error",
+                "-fflags",
+                "+genpts",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+            ])
+                .arg(&list_path)
+                .args([
+                    "-map",
+                    "0",
+                    "-c",
+                    "copy",
+                    "-avoid_negative_ts",
+                    "make_zero",
+                    "-movflags",
+                    "+faststart+use_metadata_tags",
+                ]);
+            apply_audio_track_metadata(&mut cmd, &self.audio_track_labels);
+            let output = cmd.arg(&out_path).output()?;
+            let _ = fs::remove_file(&list_path);
+
+            if !output.status.success() {
+                let _ = fs::remove_file(&out_path);
+                return Err(RecorderError::CommandFailed {
+                    command: "ffmpeg concat replay".to_string(),
+                    code: output.status.code(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
+            }
         }
 
-        // Emniyet kemeri: FPS düşüşü nedeniyle segmentler uzamışsa klibin son `target_secs` saniyesini kes.
+        // Emniyet kemeri: FPS düşüşü nedeniyle kayıt uzamışsa klibin son `target_secs` saniyesini kes.
         if let Some(actual_secs) = probe_duration_secs(&out_path) {
             if actual_secs > f64::from(target_secs) + 2.5 {
                 let trim_path = out_dir.join(format!(".trim_{stamp}.mp4"));
                 let sseof = format!("-{target_secs}");
                 let mut trim_cmd = Command::new(&self.binary);
                 configure_background_command(&mut trim_cmd);
-                let trim_out = trim_cmd
+                trim_cmd
                     .args(["-y", "-v", "error", "-sseof", &sseof, "-i"])
                     .arg(&out_path)
-                    .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
-                    .arg(&trim_path)
-                    .output();
+                    .args([
+                        "-map",
+                        "0",
+                        "-c",
+                        "copy",
+                        "-avoid_negative_ts",
+                        "make_zero",
+                        "-movflags",
+                        "+faststart+use_metadata_tags",
+                    ]);
+                apply_audio_track_metadata(&mut trim_cmd, &self.audio_track_labels);
+                let trim_out = trim_cmd.arg(&trim_path).output();
                 if let Ok(o) = trim_out {
-                    if o.status.success() && trim_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    if o.status.success()
+                        && trim_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                    {
                         let _ = fs::rename(&trim_path, &out_path);
                     } else {
                         let _ = fs::remove_file(&trim_path);
@@ -878,6 +1442,11 @@ impl ReplayRecorder {
         for handle in self.audio_handles.drain(..) {
             handle.stop();
         }
+        self.audio_track_labels.clear();
+        self.ram_ring = None;
+        if let Some(join) = self.ram_reader_join.take() {
+            let _ = join.join();
+        }
         if let Some(ring_dir) = self.ring_dir.take() {
             let _ = fs::remove_dir_all(ring_dir);
         }
@@ -890,5 +1459,64 @@ impl ReplayRecorder {
 impl Drop for ReplayRecorder {
     fn drop(&mut self) {
         let _ = self.stop(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_ring_prunes_by_bytes_and_age() {
+        let base = Instant::now();
+        let mut ring = RamRingBuffer::with_limits(Duration::from_secs(5), 10);
+        ring.push(base, vec![1; 4]);
+        ring.push(base + Duration::from_secs(2), vec![2; 4]);
+        ring.push(base + Duration::from_secs(4), vec![3; 4]);
+        // Toplam 12 byte > 10 byte -> ilk parça silinmeli.
+        assert_eq!(ring.total_bytes, 8);
+        assert_eq!(ring.chunks.len(), 2);
+
+        // Yaş sınırı: 10. saniyede 4. saniyedeki parça da (yaş 6 > 5) silinmeli.
+        ring.push(base + Duration::from_secs(10), vec![4; 4]);
+        assert_eq!(ring.chunks.len(), 1);
+        assert_eq!(ring.chunks[0].1, vec![4; 4]);
+    }
+
+    #[test]
+    fn ts_sync_offset_finds_0x47_boundary() {
+        let mut buf = vec![0u8; 20 + MPEG_TS_PACKET_SIZE * 3];
+        buf[17] = 0x47;
+        buf[17 + MPEG_TS_PACKET_SIZE] = 0x47;
+        buf[17 + MPEG_TS_PACKET_SIZE * 2] = 0x47;
+        assert_eq!(find_ts_sync_offset(&buf), 17);
+    }
+
+    #[test]
+    fn audio_filter_graph_handles_noise_suppression_and_3_tracks() {
+        let both_ns = build_audio_filter_graph(true, true, true).unwrap();
+        assert!(both_ns.contains(MIC_NOISE_FILTER));
+        assert!(both_ns.contains("[mixed]"));
+        assert!(both_ns.contains("[d_iso]"));
+        assert!(both_ns.contains("[m_iso]"));
+
+        let mic_only_ns = build_audio_filter_graph(false, true, true).unwrap();
+        assert!(mic_only_ns.contains(MIC_NOISE_FILTER));
+        assert!(mic_only_ns.contains("[m_clean]"));
+
+        assert!(build_audio_filter_graph(true, false, true).is_none());
+    }
+
+    #[test]
+    fn encoder_cache_key_is_stable() {
+        let k1 = encoder_cache_key(
+            VideoCodec::H264,
+            &CaptureTarget::Monitor("DISPLAY1".to_string()),
+            Resolution {
+                width: 1920,
+                height: 1080,
+            },
+        );
+        assert_eq!(k1, "h264|DISPLAY1|1920x1080");
     }
 }

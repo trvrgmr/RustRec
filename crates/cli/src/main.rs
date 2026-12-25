@@ -33,15 +33,17 @@ enum Commands {
         #[arg(long)]
         autostart: bool,
     },
-    /// Replay buffer kaydını başlat
+    /// Anlık klip kaydını başlat
     Start,
-    /// Replay buffer kaydını durdur
+    /// Anlık klip kaydını durdur
     Stop,
-    /// Replay buffer kaydını aç/kapat
+    /// Anlık klip kaydını aç/kapat
     Toggle,
-    /// Anlık klip kaydet (son X saniye veya tüm tampon)
+    /// Mikrofonu sessize al / aç
+    MuteMic,
+    /// Anlık klip kaydet (son X saniye veya tüm süre)
     Save {
-        /// Kaydedilecek son saniye sayısı (boş bırakılırsa tüm tampon)
+        /// Kaydedilecek son saniye sayısı (boş bırakılırsa tüm süre)
         #[arg(long)]
         seconds: Option<u32>,
     },
@@ -156,6 +158,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             handle_response(resp, false)
         }
+        Commands::MuteMic => {
+            init_tracing(false);
+            let resp =
+                client::send_request(&socket, &IpcRequest::ToggleMicMute, Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+            handle_response(resp, false)
+        }
         Commands::Save { seconds } => {
             init_tracing(false);
             let resp = client::send_request(
@@ -229,19 +238,29 @@ fn handle_response(resp: IpcResponse, json: bool) -> Result<(), String> {
                 state,
                 replay_seconds,
                 clips_dir,
+                mic_muted,
             } => {
+                let mic_note = if mic_muted { ", mikrofon: sessiz" } else { "" };
                 match state {
                     RecorderState::Recording { pid, .. } => {
                         println!(
-                            "Durum: Kayıt aktif (pid: {pid}, tampon: {replay_seconds} sn, klasör: {})",
+                            "Durum: Kayıt aktif (pid: {pid}, süre: {replay_seconds} sn{mic_note}, klasör: {})",
                             clips_dir.display()
                         );
                     }
-                    RecorderState::Starting => println!("Durum: Başlatılıyor"),
+                    RecorderState::Starting => println!("Durum: Başlatılıyor{mic_note}"),
                     RecorderState::Stopped => {
-                        println!("Durum: Durduruldu (klasör: {})", clips_dir.display());
+                        println!("Durum: Durduruldu{mic_note} (klasör: {})", clips_dir.display());
                     }
                     RecorderState::Error { message } => println!("Durum: Hata — {message}"),
+                }
+                Ok(())
+            }
+            IpcData::MicMuteState { muted } => {
+                if muted {
+                    println!("Mikrofon: Sessize alındı");
+                } else {
+                    println!("Mikrofon: Açık");
                 }
                 Ok(())
             }
@@ -274,6 +293,7 @@ mod tests {
         assert!(Cli::try_parse_from(["rustrec", "start"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "stop"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "toggle"]).is_ok());
+        assert!(Cli::try_parse_from(["rustrec", "mute-mic"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "save", "--seconds", "30"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "reload"]).is_ok());

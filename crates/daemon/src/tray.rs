@@ -73,7 +73,7 @@ impl Tray for RustRecTray {
         let (state, replay_seconds, _) = self.service.status();
         let description = match state {
             RecorderState::Recording { .. } => {
-                format!("Kayıt Aktif — son {replay_seconds} saniye tamponda")
+                format!("Kayıt Aktif — son {replay_seconds} saniye hazır")
             }
             RecorderState::Starting => "Kayıt başlatılıyor…".to_string(),
             RecorderState::Error { message } => format!("Hata: {message}"),

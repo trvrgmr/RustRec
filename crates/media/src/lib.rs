@@ -17,9 +17,9 @@ pub use discord::{
 };
 pub use error::MediaError;
 pub use library::{
-    delete_clip_caches, ingest_raw_clip, load_clip_metadata, metadata_dir_for, move_file_safely,
-    prune_orphaned_caches, rename_clip, sanitize_clip_stem, save_clip_metadata, scan_library,
-    update_clip_metadata,
+    compute_clips_dir_fingerprint, delete_clip_caches, ingest_raw_clip, load_clip_metadata,
+    metadata_dir_for, move_file_safely, prune_orphaned_caches, rename_clip, sanitize_clip_stem,
+    save_clip_metadata, scan_library, update_clip_metadata, ClipsDirFingerprint,
 };
 pub use probe::{parse_ffprobe_json, parse_frame_rate, probe_video, ProbeResult};
 pub use progress::run_ffmpeg_with_progress;
@@ -28,11 +28,13 @@ pub use thumbnail::{
     DEFAULT_THUMB_WIDTH,
 };
 pub use trim::{
-    build_mixed_audio_filter, build_trim_args, suggest_trimmed_output_path, trim_video,
-    validate_trim_range, AudioChannelMix, AudioExportMode, TrimMode, TrimRequest,
+    build_mixed_audio_filter, build_trim_args, editable_audio_indices, is_combined_audio_track,
+    suggest_trimmed_output_path, trim_video, validate_trim_range, AudioChannelMix, AudioExportMode,
+    TrimMode, TrimRequest, COMBINED_AUDIO_TRACK_TITLE,
 };
 pub use waveform::{
-    compute_peaks_from_pcm_s16le, extract_filmstrip_frames, extract_waveform_peaks,
-    filmstrip_cache_dir, waveform_cache_dir, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_HOVER_FRAMES,
-    DEFAULT_WAVEFORM_BUCKETS,
+    compute_peaks_from_pcm_s16le, extract_filmstrip_frames, extract_filmstrip_sprite,
+    extract_waveform_peaks, filmstrip_cache_dir, sprite_path_for, waveform_cache_dir,
+    SpriteSheetInfo, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_HOVER_FRAMES, DEFAULT_SPRITE_FRAME_HEIGHT,
+    DEFAULT_SPRITE_FRAME_WIDTH, DEFAULT_WAVEFORM_BUCKETS,
 };

@@ -90,6 +90,8 @@ pub struct AudioConfig {
     pub microphone: AudioTrackConfig,
     pub audio_codec: String,
     pub audio_bitrate_kbps: u32,
+    #[serde(default)]
+    pub mic_noise_suppression: bool,
 }
 
 impl Default for AudioConfig {
@@ -107,6 +109,7 @@ impl Default for AudioConfig {
             },
             audio_codec: "opus".to_string(),
             audio_bitrate_kbps: 128,
+            mic_noise_suppression: false,
         }
     }
 }
@@ -116,6 +119,8 @@ impl Default for AudioConfig {
 pub struct HotkeyConfig {
     pub save_clip: String,
     pub toggle_replay: String,
+    #[serde(default)]
+    pub toggle_mic_mute: String,
 }
 
 impl Default for HotkeyConfig {
@@ -123,6 +128,7 @@ impl Default for HotkeyConfig {
         Self {
             save_clip: "Alt+F10".to_string(),
             toggle_replay: "Alt+F9".to_string(),
+            toggle_mic_mute: String::new(),
         }
     }
 }
@@ -524,5 +530,37 @@ autostart_replay = false
 
         let reloaded = AppConfig::load_from(&path).unwrap();
         assert!(!reloaded.general.start_menu_shortcut);
+    }
+
+    #[test]
+    fn legacy_toml_without_mic_noise_and_mute_hotkey_defaults_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy.toml");
+        fs::write(
+            &path,
+            r#"
+[audio]
+audio_codec = "opus"
+audio_bitrate_kbps = 128
+
+[hotkeys]
+save_clip = "Alt+F10"
+toggle_replay = "Alt+F9"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert!(!cfg.audio.mic_noise_suppression);
+        assert!(cfg.hotkeys.toggle_mic_mute.is_empty());
+
+        let mut updated = cfg;
+        updated.audio.mic_noise_suppression = true;
+        updated.hotkeys.toggle_mic_mute = "Alt+M".to_string();
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert!(reloaded.audio.mic_noise_suppression);
+        assert_eq!(reloaded.hotkeys.toggle_mic_mute, "Alt+M");
     }
 }

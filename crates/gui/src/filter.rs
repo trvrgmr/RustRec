@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::delete_clip_caches;
+pub use rustrec_media::compute_clips_dir_fingerprint;
 
 const MONTHS_TR: [&str; 12] = [
     "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
@@ -266,105 +265,6 @@ pub fn delete_clip_files(clip: &ClipMetadata, config: &AppConfig) -> io::Result<
     }
     delete_clip_caches(config, &clip.id);
     Ok(())
-}
-
-/// Klip klasörünün içerik parmak izi: ekleme, silme, yeniden adlandırma, klasör taşıma ve
-/// dosya boyutu/değişiklik zamanı güncellemelerinin tamamını algılar.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ClipsDirFingerprint {
-    pub clips_dir: PathBuf,
-    pub count: usize,
-    pub content_hash: u64,
-}
-
-fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
-}
-
-fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|s| s.starts_with('.'))
-}
-
-/// `scan_library` ile birebir uyumlu şekilde `clips_dir/<ProgramAdı>/*.{mp4,mkv}` yapısının
-/// kararlı içerik parmak izini hesaplar (gizli dosya/klasörleri atlar).
-pub fn compute_clips_dir_fingerprint(clips_dir: &Path) -> ClipsDirFingerprint {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-    let Ok(entries) = fs::read_dir(clips_dir) else {
-        return ClipsDirFingerprint {
-            clips_dir: clips_dir.to_path_buf(),
-            count: 0,
-            content_hash: FNV_OFFSET,
-        };
-    };
-
-    let mut records: Vec<(String, String, u64, u128)> = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let dir_name = entry.file_name();
-        if is_hidden_name(&dir_name) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(sub) = fs::read_dir(&path) else {
-            continue;
-        };
-        let dir_key = dir_name.to_string_lossy().into_owned();
-        for file in sub.filter_map(Result::ok) {
-            let file_name = file.file_name();
-            if is_hidden_name(&file_name) {
-                continue;
-            }
-            let fpath = file.path();
-            let is_video = fpath.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
-            });
-            if !is_video {
-                continue;
-            }
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let mtime_nanos = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            records.push((
-                dir_key.clone(),
-                file_name.to_string_lossy().into_owned(),
-                meta.len(),
-                mtime_nanos,
-            ));
-        }
-    }
-
-    records.sort();
-    let mut hash = FNV_OFFSET;
-    for (dir_key, file_key, len, mtime_nanos) in &records {
-        fnv1a_update(&mut hash, dir_key.as_bytes());
-        fnv1a_update(&mut hash, b"/");
-        fnv1a_update(&mut hash, file_key.as_bytes());
-        fnv1a_update(&mut hash, &[0]);
-        fnv1a_update(&mut hash, &len.to_le_bytes());
-        fnv1a_update(&mut hash, &mtime_nanos.to_le_bytes());
-    }
-
-    ClipsDirFingerprint {
-        clips_dir: clips_dir.to_path_buf(),
-        count: records.len(),
-        content_hash: hash,
-    }
 }
 
 #[cfg(test)]

@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Local;
-use rustrec_core::{AppConfig, ClipMetadata, RecorderState};
+use chrono::{DateTime, Local, Utc};
+use rustrec_core::{AppConfig, ClipMetadata, GameInfo, RecorderState};
 use rustrec_recorder::{LaunchOptions, ReplayRecorder};
 use tokio::sync::watch;
 
@@ -26,6 +27,7 @@ pub struct DaemonService {
     tray_notifier: Mutex<Option<TrayNotifier>>,
     send_notifications: bool,
     notification_sink: NotificationSink,
+    mic_muted: AtomicBool,
 }
 
 impl DaemonService {
@@ -58,6 +60,7 @@ impl DaemonService {
             tray_notifier: Mutex::new(None),
             send_notifications,
             notification_sink: Arc::new(notify::send_clip_saved_notification),
+            mic_muted: AtomicBool::new(false),
         }
     }
 
@@ -67,19 +70,79 @@ impl DaemonService {
     }
 
     fn notify_clip_saved(&self, cfg: &AppConfig, clip: &ClipMetadata) {
+        let file_name = clip
+            .file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("klip");
+        let body = format!("{} — {file_name}", clip.game.name);
+
         if self.send_notifications && cfg.general.notifications_enabled {
-            let file_name = clip
-                .file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("klip");
             (self.notification_sink)(
                 "Klip Kaydedildi",
-                &format!("{} — {file_name}", clip.game.name),
+                &body,
                 clip.thumbnail_path.as_deref().and_then(|p| p.to_str()),
                 cfg.general.notification_sound_path.as_deref(),
             );
         }
+
+        #[cfg(windows)]
+        if self.send_notifications && cfg.general.hud_overlay_enabled {
+            crate::hud_windows::show_toast(
+                crate::hud_windows::HudKind::ClipSaved,
+                "Klip Kaydedildi",
+                Some(&body),
+                cfg.general.hud_position,
+            );
+        }
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Ok(rec) = self.recorder.lock() {
+                return rec.is_mic_muted();
+            }
+        }
+        self.mic_muted.load(Ordering::Acquire)
+    }
+
+    pub fn toggle_mic_mute(&self) -> Result<bool, DaemonError> {
+        let muted = {
+            #[cfg(windows)]
+            {
+                let rec = self
+                    .recorder
+                    .lock()
+                    .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?;
+                let next = !rec.is_mic_muted();
+                rec.set_mic_muted(next);
+                self.mic_muted.store(next, Ordering::Release);
+                next
+            }
+            #[cfg(not(windows))]
+            {
+                let next = toggle_linux_default_mic_mute()?;
+                self.mic_muted.store(next, Ordering::Release);
+                next
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            let cfg = self.config_snapshot();
+            if self.send_notifications && cfg.general.hud_overlay_enabled {
+                let (kind, title) = if muted {
+                    (crate::hud_windows::HudKind::MicMuted, "Mikrofon Susturuldu")
+                } else {
+                    (crate::hud_windows::HudKind::MicUnmuted, "Mikrofon Açık")
+                };
+                crate::hud_windows::show_toast(kind, title, None, cfg.general.hud_position);
+            }
+        }
+
+        self.notify_tray();
+        Ok(muted)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -208,11 +271,7 @@ impl DaemonService {
                 })?,
         };
 
-        let clip = rustrec_media::ingest_raw_clip(&raw_path, game, &cfg, timestamp)?;
-        self.notify_tray();
-        self.notify_clip_saved(&cfg, &clip);
-
-        Ok(clip)
+        self.finalize_saved_clip(&raw_path, game, &cfg, timestamp)
     }
 
     pub fn handle_post_save_hook(
@@ -224,11 +283,68 @@ impl DaemonService {
         let timestamp = Local::now();
         let cfg = self.config_snapshot();
 
-        let clip = rustrec_media::ingest_raw_clip(&raw_path, game, &cfg, timestamp)?;
-        self.notify_tray();
-        self.notify_clip_saved(&cfg, &clip);
+        self.finalize_saved_clip(&raw_path, game, &cfg, timestamp)
+    }
 
-        Ok(clip)
+    /// Klibi hedef klasöre hemen taşıyıp bildirimi/sesi/HUD uyarısını anında tetikler;
+    /// `ffprobe`, küçük resim ve metadata JSON yazımını arka planda yürütür.
+    fn finalize_saved_clip(
+        &self,
+        raw_path: &Path,
+        game: GameInfo,
+        cfg: &AppConfig,
+        timestamp: DateTime<Local>,
+    ) -> Result<ClipMetadata, DaemonError> {
+        let ext = raw_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.recorder.container.extension());
+
+        let dst_path = rustrec_core::resolve_unique_clip_path(
+            &cfg.general.clips_dir,
+            &game.folder_name,
+            timestamp,
+            &cfg.naming.date_separator,
+            ext,
+        );
+
+        rustrec_media::move_file_safely(raw_path, &dst_path)?;
+
+        let clip_id = rustrec_media::clip_id_for_path(&dst_path);
+        let file_size_bytes = fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(0);
+        let created_at = timestamp.with_timezone(&Utc);
+
+        let initial_clip = ClipMetadata {
+            id: clip_id,
+            file_path: dst_path,
+            thumbnail_path: None,
+            game,
+            created_at,
+            duration_secs: 0.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            file_size_bytes,
+            video_codec: String::new(),
+            audio_streams: Vec::new(),
+            favorite: false,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+
+        self.notify_tray();
+        self.notify_clip_saved(cfg, &initial_clip);
+
+        let bg_clip = initial_clip.clone();
+        let bg_cfg = cfg.clone();
+        let _ = thread::Builder::new()
+            .name("clip-postprocess".to_string())
+            .spawn(move || {
+                process_saved_clip_metadata(bg_clip, bg_cfg);
+            });
+
+        Ok(initial_clip)
     }
 
     pub fn reload_config(&self) -> Result<(), DaemonError> {
@@ -267,6 +383,96 @@ impl DaemonService {
         }
         let _ = self.shutdown_tx.send(true);
     }
+}
+
+fn process_saved_clip_metadata(mut clip: ClipMetadata, cfg: AppConfig) {
+    match rustrec_media::probe_video(&clip.file_path) {
+        Ok(probe) => {
+            clip.duration_secs = probe.duration_secs;
+            clip.width = probe.width;
+            clip.height = probe.height;
+            clip.fps = probe.fps;
+            clip.file_size_bytes = probe.file_size_bytes;
+            clip.video_codec = probe.video_codec;
+            clip.audio_streams = probe.audio_streams;
+        }
+        Err(err) => {
+            tracing::warn!(
+                clip = %clip.file_path.display(),
+                error = %err,
+                "Arka plan video incelemesi başarısız oldu"
+            );
+        }
+    }
+
+    let thumb_out = rustrec_media::thumbnail_path_for(&cfg.general.thumbnail_cache_dir, &clip.id);
+    clip.thumbnail_path = match rustrec_media::generate_thumbnail(
+        &clip.file_path,
+        &thumb_out,
+        clip.duration_secs,
+        rustrec_media::DEFAULT_THUMB_WIDTH,
+    ) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!(
+                clip = %clip.file_path.display(),
+                error = %err,
+                "Arka plan küçük resim üretimi başarısız oldu"
+            );
+            None
+        }
+    };
+
+    if let Err(err) = rustrec_media::save_clip_metadata(&cfg, &clip) {
+        tracing::warn!(
+            clip_id = %clip.id,
+            error = %err,
+            "Klip metadata önbelleğe yazılamadı"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_linux_default_mic_mute() -> Result<bool, DaemonError> {
+    let wpctl_ok = Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if wpctl_ok {
+        let out = Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .output()
+            .map_err(|e| DaemonError::IpcProtocol(format!("wpctl okunamadı: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        return Ok(text.contains("[MUTED]"));
+    }
+
+    let pactl_ok = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if pactl_ok {
+        let out = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["get-source-mute", "@DEFAULT_SOURCE@"])
+            .output()
+            .map_err(|e| DaemonError::IpcProtocol(format!("pactl okunamadı: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        return Ok(text.contains("yes"));
+    }
+
+    Err(DaemonError::IpcProtocol(
+        "Varsayılan mikrofon susturulamadı (wpctl / pactl bulunamadı)".to_string(),
+    ))
 }
 
 fn wait_for_newest_video(dir: &Path, after: SystemTime, timeout: Duration) -> Option<PathBuf> {

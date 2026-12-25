@@ -43,6 +43,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Normal açılışta da global kısayolların hemen çalışması için daemon'u arayüzü bloklamadan başlat.
+    std::thread::spawn(start_background_daemon_if_offline);
+
     if let Ok(cfg_path) = AppConfig::default_path() {
         let cfg = AppConfig::load_or_create(&cfg_path).unwrap_or_default();
         startup::sync_start_menu_shortcut(cfg.general.start_menu_shortcut);

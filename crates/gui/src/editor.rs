@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -171,11 +173,13 @@ pub fn build_editor_view(
 
     let player_cell: Rc<RefCell<Option<MpvPlayer>>> = Rc::new(RefCell::new(MpvPlayer::new().ok()));
     let audio_count = clip.audio_streams.len();
+    let editable_indices = rustrec_media::editable_audio_indices(&clip.audio_streams);
     let clip_state: Rc<RefCell<ClipMetadata>> = Rc::new(RefCell::new(clip.clone()));
     let mixer_state: Rc<RefCell<Vec<AudioChannelMix>>> = Rc::new(RefCell::new(
-        (0..audio_count)
-            .map(|i| AudioChannelMix {
-                stream_index: i,
+        editable_indices
+            .iter()
+            .map(|&stream_idx| AudioChannelMix {
+                stream_index: stream_idx,
                 volume: 1.0,
                 muted: false,
             })
@@ -600,7 +604,10 @@ pub fn build_editor_view(
             .build();
         mixer_strip.append(&strip_icon);
 
-        for (idx, stream) in clip.audio_streams.iter().enumerate() {
+        for (vec_idx, &stream_idx) in editable_indices.iter().enumerate() {
+            let Some(stream) = clip.audio_streams.get(stream_idx) else {
+                continue;
+            };
             let track_label = stream
                 .title
                 .as_deref()
@@ -608,12 +615,12 @@ pub fn build_editor_view(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if audio_count == 2 && idx == 0 {
+                    if editable_indices.len() == 2 && vec_idx == 0 {
                         "Oyun / Masaüstü".to_string()
-                    } else if audio_count == 2 && idx == 1 {
+                    } else if editable_indices.len() == 2 && vec_idx == 1 {
                         "Mikrofon".to_string()
                     } else {
-                        format!("Kanal {}", idx + 1)
+                        format!("Kanal {}", vec_idx + 1)
                     }
                 });
 
@@ -654,7 +661,7 @@ pub fn build_editor_view(
                 let ch_scale_ref = ch_scale.clone();
                 ch_mute.connect_toggled(move |btn| {
                     let muted = btn.is_active();
-                    if let Some(m) = mixer_state.borrow_mut().get_mut(idx) {
+                    if let Some(m) = mixer_state.borrow_mut().get_mut(vec_idx) {
                         m.muted = muted;
                     }
                     btn.set_icon_name(volume_icon_name(ch_scale_ref.value(), muted));
@@ -671,7 +678,7 @@ pub fn build_editor_view(
                 ch_scale.connect_value_changed(move |scale| {
                     let pct = scale.value();
                     ch_pct_ref.set_label(&format!("{pct:.0}%"));
-                    if let Some(m) = mixer_state.borrow_mut().get_mut(idx) {
+                    if let Some(m) = mixer_state.borrow_mut().get_mut(vec_idx) {
                         m.volume = pct / 100.0;
                     }
                     ch_mute_ref.set_icon_name(volume_icon_name(pct, ch_mute_ref.is_active()));
@@ -820,6 +827,12 @@ pub fn build_editor_view(
     drag_pill.add_controller(drag_source);
     discord_card.append(&drag_pill);
 
+    let discord_copy_btn = gtk4::Button::builder()
+        .label("Panoya Kopyala")
+        .hexpand(true)
+        .tooltip_text("Hazırlanan Discord dosyasını panoya kopyala")
+        .css_classes(["editor-mini-btn"])
+        .build();
     let discord_card_actions = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
         .spacing(6)
@@ -835,6 +848,20 @@ pub fn build_editor_view(
         .tooltip_text("Geçici Discord dosyasını sil ve kapat")
         .css_classes(["editor-mini-btn"])
         .build();
+    {
+        let ready_path_ref = Rc::clone(&discord_ready_path);
+        let on_error = Rc::clone(&on_error);
+        let closed_flag = Rc::clone(&closed_flag);
+        discord_copy_btn.connect_clicked(move |btn| {
+            let Some(path) = ready_path_ref.borrow().clone() else {
+                return;
+            };
+            match copy_file_to_clipboard(&path) {
+                Ok(()) => flash_copied_button(btn, &closed_flag),
+                Err(err) => on_error(format!("Panoya kopyalanamadı: {err}")),
+            }
+        });
+    }
     {
         let ready_path_ref = Rc::clone(&discord_ready_path);
         discord_reveal_btn.connect_clicked(move |_| {
@@ -853,6 +880,7 @@ pub fn build_editor_view(
             card_ref.set_visible(false);
         });
     }
+    discord_card.append(&discord_copy_btn);
     discord_card_actions.append(&discord_reveal_btn);
     discord_card_actions.append(&discord_clear_btn);
     discord_card.append(&discord_card_actions);
@@ -1073,6 +1101,12 @@ pub fn build_editor_view(
         .css_classes(["editor-path-value"])
         .build();
 
+    let copy_clip_btn = gtk4::Button::builder()
+        .label("Panoya Kopyala")
+        .hexpand(true)
+        .tooltip_text("Klip dosyasını Discord veya dosya yöneticisine yapıştırmak için panoya kopyala")
+        .css_classes(["editor-mini-btn"])
+        .build();
     let file_btns_row = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
         .spacing(6)
@@ -1089,6 +1123,18 @@ pub fn build_editor_view(
         .tooltip_text("Klibi harici mpv oynatıcıda aç")
         .css_classes(["editor-mini-btn"])
         .build();
+    {
+        let clip_state = Rc::clone(&clip_state);
+        let on_error = Rc::clone(&on_error);
+        let closed_flag = Rc::clone(&closed_flag);
+        copy_clip_btn.connect_clicked(move |btn| {
+            let path = clip_state.borrow().file_path.clone();
+            match copy_file_to_clipboard(&path) {
+                Ok(()) => flash_copied_button(btn, &closed_flag),
+                Err(err) => on_error(format!("Panoya kopyalanamadı: {err}")),
+            }
+        });
+    }
     {
         let clip_state = Rc::clone(&clip_state);
         open_folder_btn.connect_clicked(move |_| {
@@ -1110,6 +1156,7 @@ pub fn build_editor_view(
 
     loc_box.append(&loc_title);
     loc_box.append(&loc_val);
+    loc_box.append(&copy_clip_btn);
     loc_box.append(&file_btns_row);
     file_details_box.append(&loc_box);
 
@@ -2093,6 +2140,89 @@ fn format_turkish_date_parts(day: u32, month: u32, year: i32, hour: u32, minute:
     format!("{day} {month_tr} {year}, {hour:02}:{minute:02}")
 }
 
+fn build_file_uri_list(path: &Path) -> String {
+    let file = gio::File::for_path(path);
+    format!("{}\r\n", file.uri())
+}
+
+fn try_copy_via_stdin_tool(bin: &str, args: &[&str], payload: &[u8]) -> bool {
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(payload).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// Dosyayı `text/uri-list` olarak sistem panosuna kopyalar (`wl-copy`, `xclip` ve GTK4 pano yedeği).
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("dosya bulunamadı: {}", path.display()));
+    }
+    let uri_list = build_file_uri_list(path);
+    let uri_bytes = uri_list.as_bytes();
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && try_copy_via_stdin_tool("wl-copy", &["--type", "text/uri-list"], uri_bytes)
+    {
+        return Ok(());
+    }
+
+    if std::env::var_os("DISPLAY").is_some()
+        && try_copy_via_stdin_tool(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list"],
+            uri_bytes,
+        )
+    {
+        return Ok(());
+    }
+
+    if let Some(display) = gdk::Display::default() {
+        let clipboard = display.clipboard();
+        let file = gio::File::for_path(path);
+        let file_list = gdk::FileList::from_array(std::slice::from_ref(&file));
+        let p_list = gdk::ContentProvider::for_value(&file_list.to_value());
+        let p_file = gdk::ContentProvider::for_value(&file.to_value());
+        let p_uri = gdk::ContentProvider::for_bytes(
+            "text/uri-list",
+            &glib::Bytes::from_owned(uri_list.into_bytes()),
+        );
+        let union = gdk::ContentProvider::new_union(&[p_list, p_file, p_uri]);
+        clipboard
+            .set_content(Some(&union))
+            .map_err(|e| format!("GTK panosuna yazılamadı: {e}"))?;
+        return Ok(());
+    }
+
+    Err("uygun pano aracı bulunamadı (wl-copy / xclip / GTK)".to_string())
+}
+
+fn flash_copied_button(btn: &gtk4::Button, closed_flag: &Rc<Cell<bool>>) {
+    btn.set_label("Kopyalandı ✓");
+    let btn_weak = btn.downgrade();
+    let closed_ref = Rc::clone(closed_flag);
+    glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+        if closed_ref.get() {
+            return;
+        }
+        if let Some(b) = btn_weak.upgrade() {
+            b.set_label("Panoya Kopyala");
+        }
+    });
+}
+
 fn abbreviate_home_path(path: &Path) -> String {
     if let Ok(home) = std::env::var("HOME") {
         if let Ok(rel) = path.strip_prefix(&home) {
@@ -2125,5 +2255,15 @@ mod tests {
             format_turkish_date_parts(5, 2, 2026, 9, 5),
             "5 Şub 2026, 09:05"
         );
+    }
+
+    #[test]
+    fn clipboard_uri_list_and_missing_file_error() {
+        let uri_list = build_file_uri_list(Path::new("/tmp/My Clips/CS2 clutch.mp4"));
+        assert_eq!(uri_list, "file:///tmp/My%20Clips/CS2%20clutch.mp4\r\n");
+
+        let err = copy_file_to_clipboard(Path::new("/tmp/definitely-missing-rustrec-clip.mp4"))
+            .unwrap_err();
+        assert!(err.contains("bulunamadı"));
     }
 }

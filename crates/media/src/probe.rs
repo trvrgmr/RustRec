@@ -134,6 +134,12 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<ProbeRe
                     .tags
                     .get("title")
                     .or_else(|| stream.tags.get("TITLE"))
+                    .or_else(|| {
+                        stream
+                            .tags
+                            .get("handler_name")
+                            .filter(|h| !h.eq_ignore_ascii_case("SoundHandler"))
+                    })
                     .cloned();
                 audio_streams.push(AudioStreamInfo {
                     index: stream.index,

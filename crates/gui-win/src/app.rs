@@ -16,7 +16,10 @@ use rustrec_core::{
     ClipMetadata, IpcData, IpcRequest, IpcResponse, RecorderState,
 };
 use rustrec_daemon::client;
-use rustrec_media::{delete_clip_caches, scan_library, update_clip_metadata};
+use rustrec_media::{
+    compute_clips_dir_fingerprint, delete_clip_caches, scan_library, update_clip_metadata,
+    ClipsDirFingerprint,
+};
 
 use crate::editor::{EditorOutcome, EditorView};
 use crate::gallery::{show_gallery, GalleryCache, GalleryEvent};
@@ -48,6 +51,114 @@ enum BgMsg {
     UpdateInstallResult(Result<(), String>),
 }
 
+enum PollerCmd {
+    SetPaused(bool),
+    SetConfig(AppConfig),
+    ForceScan,
+    Stop,
+}
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PAUSED_WAIT: Duration = Duration::from_secs(60);
+
+fn spawn_poller(
+    ctx: egui::Context,
+    socket_path: PathBuf,
+    initial_config: AppConfig,
+    bg_tx: mpsc::Sender<BgMsg>,
+) -> mpsc::Sender<PollerCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PollerCmd>();
+    let _ = thread::Builder::new()
+        .name("win-library-poller".to_string())
+        .spawn(move || {
+            let mut config = initial_config;
+            let mut paused = false;
+            let mut force_scan = true;
+            let mut last_status: Option<Option<(RecorderState, u32)>> = None;
+            let mut last_fp: Option<ClipsDirFingerprint> = None;
+
+            loop {
+                if !paused {
+                    let status = match client::send_request(
+                        &socket_path,
+                        &IpcRequest::GetStatus,
+                        Duration::from_millis(600),
+                    ) {
+                        Ok(IpcResponse::Ok {
+                            data:
+                                IpcData::Status {
+                                    state,
+                                    replay_seconds,
+                                    ..
+                                },
+                        }) => Some((state, replay_seconds)),
+                        _ => None,
+                    };
+                    if last_status.as_ref() != Some(&status) {
+                        last_status = Some(status.clone());
+                        if bg_tx.send(BgMsg::Status(status)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+
+                    let fp = compute_clips_dir_fingerprint(&config.general.clips_dir);
+                    if force_scan || last_fp.as_ref() != Some(&fp) {
+                        force_scan = false;
+                        if let Ok(clips) = scan_library(&config) {
+                            last_fp = Some(fp);
+                            if bg_tx.send(BgMsg::Library(clips)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+
+                let wait = if paused { PAUSED_WAIT } else { POLL_INTERVAL };
+                let mut should_stop = false;
+                let mut wake_now = false;
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        let mut apply = |c: PollerCmd| match c {
+                            PollerCmd::SetPaused(p) => {
+                                if paused && !p {
+                                    wake_now = true;
+                                }
+                                paused = p;
+                            }
+                            PollerCmd::SetConfig(cfg) => {
+                                config = cfg;
+                                last_fp = None;
+                                wake_now = true;
+                            }
+                            PollerCmd::ForceScan => {
+                                force_scan = true;
+                                wake_now = true;
+                            }
+                            PollerCmd::Stop => {
+                                should_stop = true;
+                            }
+                        };
+                        apply(cmd);
+                        while let Ok(next) = cmd_rx.try_recv() {
+                            apply(next);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if should_stop {
+                    break;
+                }
+                if wake_now {
+                    continue;
+                }
+            }
+        });
+    cmd_tx
+}
+
 pub struct RustRecWinApp {
     config_path: PathBuf,
     socket_path: PathBuf,
@@ -67,10 +178,18 @@ pub struct RustRecWinApp {
     update_state: UpdateUiState,
     update_banner_dismissed: bool,
     toast: Option<(String, Instant)>,
+    egui_ctx: egui::Context,
     bg_rx: mpsc::Receiver<BgMsg>,
     bg_tx: mpsc::Sender<BgMsg>,
-    last_poll: Instant,
-    last_scan: Instant,
+    poller_tx: mpsc::Sender<PollerCmd>,
+    poller_paused: bool,
+    pending_scan_after_editor: bool,
+}
+
+impl Drop for RustRecWinApp {
+    fn drop(&mut self) {
+        let _ = self.poller_tx.send(PollerCmd::Stop);
+    }
 }
 
 impl RustRecWinApp {
@@ -82,6 +201,12 @@ impl RustRecWinApp {
         let config = AppConfig::load_or_create(&config_path).unwrap_or_default();
         let socket_path = default_socket_path();
         let (bg_tx, bg_rx) = mpsc::channel();
+        let poller_tx = spawn_poller(
+            cc.egui_ctx.clone(),
+            socket_path.clone(),
+            config.clone(),
+            bg_tx.clone(),
+        );
 
         let mut app = Self {
             config_path,
@@ -102,13 +227,13 @@ impl RustRecWinApp {
             update_state: UpdateUiState::default(),
             update_banner_dismissed: false,
             toast: None,
+            egui_ctx: cc.egui_ctx.clone(),
             bg_rx,
             bg_tx,
-            last_poll: Instant::now() - Duration::from_secs(10),
-            last_scan: Instant::now() - Duration::from_secs(30),
+            poller_tx,
+            poller_paused: false,
+            pending_scan_after_editor: false,
         };
-        app.trigger_poll();
-        app.trigger_scan();
         if should_auto_check(&app.config.updates, Utc::now().timestamp()) {
             app.start_update_check(false);
         }
@@ -123,9 +248,11 @@ impl RustRecWinApp {
         self.update_state.error = None;
         self.update_state.up_to_date = false;
         let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = fetch_manifest();
             let _ = tx.send(BgMsg::UpdateCheckDone { result, manual });
+            ctx.request_repaint();
         });
     }
 
@@ -142,6 +269,7 @@ impl RustRecWinApp {
         self.update_state.stage_text = "İndirme başlatılıyor…".to_string();
         let sock = self.socket_path.clone();
         let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             let res = install_update_and_relaunch(&manifest, &sock, |stage| {
                 let (done, total, stage_text) = match stage {
@@ -173,48 +301,31 @@ impl RustRecWinApp {
                     total,
                     stage_text,
                 });
+                ctx.request_repaint();
             });
             let _ = tx.send(BgMsg::UpdateInstallResult(res));
+            ctx.request_repaint();
         });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        self.egui_ctx.request_repaint();
     }
 
-    fn trigger_poll(&mut self) {
-        self.last_poll = Instant::now();
-        let sock = self.socket_path.clone();
-        let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            let status = match client::send_request(
-                &sock,
-                &IpcRequest::GetStatus,
-                Duration::from_millis(600),
-            ) {
-                Ok(IpcResponse::Ok {
-                    data:
-                        IpcData::Status {
-                            state,
-                            replay_seconds,
-                            ..
-                        },
-                }) => Some((state, replay_seconds)),
-                _ => None,
-            };
-            let _ = tx.send(BgMsg::Status(status));
-        });
+    fn sync_poller_paused(&mut self, paused: bool) {
+        if self.poller_paused != paused {
+            self.poller_paused = paused;
+            let _ = self.poller_tx.send(PollerCmd::SetPaused(paused));
+        }
     }
 
-    fn trigger_scan(&mut self) {
-        self.last_scan = Instant::now();
-        let cfg = self.config.clone();
-        let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            if let Ok(clips) = scan_library(&cfg) {
-                let _ = tx.send(BgMsg::Library(clips));
-            }
-        });
+    fn request_scan(&mut self) {
+        if self.editor.is_some() {
+            self.pending_scan_after_editor = true;
+        } else {
+            let _ = self.poller_tx.send(PollerCmd::ForceScan);
+        }
     }
 
     fn refilter(&mut self) {
@@ -238,6 +349,8 @@ impl RustRecWinApp {
     fn send_daemon_action(&self, req: IpcRequest, spawn_if_offline: bool) {
         let sock = self.socket_path.clone();
         let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let poller_tx = self.poller_tx.clone();
         thread::spawn(move || {
             if spawn_if_offline {
                 let alive =
@@ -249,6 +362,7 @@ impl RustRecWinApp {
                     configure_background_command(&mut cmd);
                     if let Err(e) = cmd.arg("daemon").spawn() {
                         let _ = tx.send(BgMsg::Toast(format!("Servis başlatılamadı: {e}")));
+                        ctx.request_repaint();
                         return;
                     }
                     for _ in 0..20 {
@@ -265,15 +379,21 @@ impl RustRecWinApp {
                 Ok(IpcResponse::Ok {
                     data: IpcData::ClipSaved { .. },
                 }) => {
+                    let _ = poller_tx.send(PollerCmd::ForceScan);
                     let _ = tx.send(BgMsg::Toast("Klip kaydedildi".into()));
+                    ctx.request_repaint();
                 }
                 Ok(IpcResponse::Error { message }) => {
                     let _ = tx.send(BgMsg::Toast(format!("Hata: {message}")));
+                    ctx.request_repaint();
                 }
                 Err(e) => {
                     let _ = tx.send(BgMsg::Toast(format!("Servis hatası: {e}")));
+                    ctx.request_repaint();
                 }
-                _ => {}
+                _ => {
+                    let _ = poller_tx.send(PollerCmd::ForceScan);
+                }
             }
         });
     }
@@ -292,8 +412,7 @@ impl RustRecWinApp {
                 }
                 BgMsg::Toast(t) => {
                     self.set_toast(t);
-                    self.trigger_scan();
-                    self.trigger_poll();
+                    self.request_scan();
                 }
                 BgMsg::UpdateCheckDone { result, manual } => {
                     self.update_state.checking = false;
@@ -364,38 +483,34 @@ impl RustRecWinApp {
 impl eframe::App for RustRecWinApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_bg();
+        self.sync_poller_paused(self.editor.is_some());
 
-        if self.last_poll.elapsed() >= Duration::from_secs(2) {
-            self.trigger_poll();
-        }
-        if self.editor.is_none() && self.last_scan.elapsed() >= Duration::from_secs(5) {
-            self.trigger_scan();
-        }
-        if self.update_state.checking || self.update_state.downloading {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-
-        // Düzenleyici aktifse tüm ekranı düzenleyiciye ver
+        // Düzenleyici aktifse tüm ekranı düzenleyiciye ver (sıfır arka plan yoklama)
         if let Some(editor) = self.editor.as_mut() {
             match editor.show(ctx) {
                 EditorOutcome::Close => {
                     self.editor = None;
-                    self.trigger_scan();
+                    let force = std::mem::take(&mut self.pending_scan_after_editor);
+                    self.sync_poller_paused(false);
+                    if force {
+                        let _ = self.poller_tx.send(PollerCmd::ForceScan);
+                    }
                 }
                 EditorOutcome::ClipUpdated => {
                     self.set_toast("Klip bilgileri güncellendi");
-                    self.trigger_scan();
+                    self.pending_scan_after_editor = true;
                 }
                 EditorOutcome::ClipDeleted(id) => {
                     self.gallery_cache.evict_clip(&id);
                     self.selected_ids.remove(&id);
                     self.editor = None;
+                    self.pending_scan_after_editor = false;
+                    self.sync_poller_paused(false);
+                    let _ = self.poller_tx.send(PollerCmd::ForceScan);
                     self.set_toast("Klip silindi");
-                    self.trigger_scan();
                 }
                 EditorOutcome::Toast(msg) => {
                     self.set_toast(msg);
-                    self.trigger_scan();
                 }
                 EditorOutcome::None => {}
             }
@@ -770,7 +885,7 @@ impl eframe::App for RustRecWinApp {
                                 c.favorite = true;
                                 let _ = update_clip_metadata(&c, &self.config);
                             }
-                            self.trigger_scan();
+                            self.request_scan();
                         }
                         if ui
                             .button(RichText::new("Seçilenleri Sil").color(ACCENT_RED).strong())
@@ -815,6 +930,7 @@ impl eframe::App for RustRecWinApp {
                     match ev {
                         GalleryEvent::OpenClip(clip) => {
                             self.editor = Some(EditorView::new(clip, self.config.clone()));
+                            self.sync_poller_paused(true);
                         }
                         GalleryEvent::ToggleFavorite(mut clip) => {
                             clip.favorite = !clip.favorite;
@@ -876,11 +992,12 @@ impl eframe::App for RustRecWinApp {
                         cfg.updates.last_checked_epoch_secs = Some(ts);
                     }
                     let _ = cfg.save_to(&self.config_path);
-                    self.config = cfg;
+                    self.config = cfg.clone();
+                    let _ = self.poller_tx.send(PollerCmd::SetConfig(cfg));
                     self.prefs = None;
                     self.send_daemon_action(IpcRequest::ReloadConfig, false);
                     self.set_toast("Ayarlar kaydedildi");
-                    self.trigger_scan();
+                    self.request_scan();
                 }
                 PrefsOutcome::Cancelled => self.prefs = None,
                 PrefsOutcome::None => {}
@@ -917,21 +1034,21 @@ impl eframe::App for RustRecWinApp {
                             self.selection_mode = false;
                             self.confirm_bulk_delete = None;
                             self.set_toast(format!("{} klip silindi", targets.len()));
-                            self.trigger_scan();
+                            self.request_scan();
                         }
                     });
                 });
         }
 
         self.render_toast(ctx);
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
 impl RustRecWinApp {
     fn render_toast(&mut self, ctx: &egui::Context) {
         if let Some((msg, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(3) {
+            let elapsed = at.elapsed();
+            if elapsed > Duration::from_secs(3) {
                 self.toast = None;
                 return;
             }
@@ -947,7 +1064,8 @@ impl RustRecWinApp {
                             ui.label(RichText::new(msg).color(TEXT_PRIMARY).strong());
                         });
                 });
-            ctx.request_repaint_after(Duration::from_millis(200));
+            let remaining = Duration::from_secs(3).saturating_sub(elapsed);
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(16)));
         }
     }
 }

@@ -15,6 +15,7 @@ use crate::service::DaemonService;
 
 const SHORTCUT_SAVE_CLIP: &str = "save_clip";
 const SHORTCUT_TOGGLE_REPLAY: &str = "toggle_replay";
+const SHORTCUT_TOGGLE_MIC_MUTE: &str = "toggle_mic_mute";
 const PORTAL_APP_ID: &str = "org.local.RustRec";
 const SOCKET2_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const SOCKET2_RECONNECT_MAX: Duration = Duration::from_secs(15);
@@ -88,6 +89,11 @@ fn apply_hyprland_lua_binds(cfg: &AppConfig, exe: &str) -> Result<bool, String> 
             cfg.hotkeys.toggle_replay.as_str(),
             "toggle",
             "RustRec: Replay Başlat/Durdur",
+        ),
+        (
+            cfg.hotkeys.toggle_mic_mute.as_str(),
+            "mute-mic",
+            "RustRec: Mikrofonu Sustur / Aç",
         ),
     ];
 
@@ -181,6 +187,7 @@ fn apply_hyprland_binds(
     let bindings = [
         (cfg.hotkeys.save_clip.as_str(), "save"),
         (cfg.hotkeys.toggle_replay.as_str(), "toggle"),
+        (cfg.hotkeys.toggle_mic_mute.as_str(), "mute-mic"),
     ];
 
     for (raw, subcmd) in bindings {
@@ -496,12 +503,25 @@ async fn run_portal_hotkeys(service: Arc<DaemonService>) {
             }
         };
 
-        let shortcuts = [
+        let mut shortcuts = vec![
             NewShortcut::new(SHORTCUT_SAVE_CLIP, "RustRec: Klip Kaydet")
                 .preferred_trigger(Some(save_trigger.as_str())),
             NewShortcut::new(SHORTCUT_TOGGLE_REPLAY, "RustRec: Replay Başlat/Durdur")
                 .preferred_trigger(Some(toggle_trigger.as_str())),
         ];
+        let mute_trigger = if !cfg.hotkeys.toggle_mic_mute.trim().is_empty() {
+            parse_hotkey(&cfg.hotkeys.toggle_mic_mute)
+                .ok()
+                .map(|h| h.to_xdg_trigger())
+        } else {
+            None
+        };
+        if let Some(ref trig) = mute_trigger {
+            shortcuts.push(
+                NewShortcut::new(SHORTCUT_TOGGLE_MIC_MUTE, "RustRec: Mikrofonu Sustur / Aç")
+                    .preferred_trigger(Some(trig.as_str())),
+            );
+        }
 
         if let Err(err) = portal.bind_shortcuts(&session, &shortcuts, None).await {
             tracing::info!(
@@ -558,6 +578,11 @@ async fn run_portal_hotkeys(service: Arc<DaemonService>) {
                         SHORTCUT_TOGGLE_REPLAY => {
                             if let Err(err) = svc.toggle_replay() {
                                 tracing::error!(error = %err, "Global kısayolla replay değiştirilemedi");
+                            }
+                        }
+                        SHORTCUT_TOGGLE_MIC_MUTE => {
+                            if let Err(err) = svc.toggle_mic_mute() {
+                                tracing::error!(error = %err, "Global kısayolla mikrofon durumu değiştirilemedi");
                             }
                         }
                         _ => {}

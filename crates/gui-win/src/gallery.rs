@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -8,7 +7,9 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustrec_core::{AppConfig, ClipMetadata};
-use rustrec_media::{extract_filmstrip_frames, filmstrip_cache_dir, DEFAULT_HOVER_FRAMES};
+use rustrec_media::{
+    extract_filmstrip_sprite, filmstrip_cache_dir, SpriteSheetInfo, DEFAULT_HOVER_FRAMES,
+};
 
 use crate::theme::{
     clip_display_title, draw_check_icon, draw_pill_badge, draw_play_icon, draw_star_icon,
@@ -18,6 +19,7 @@ use crate::theme::{
 };
 
 const MAX_HOVER_CLIPS: usize = 12;
+const MAX_THUMB_TEXTURES: usize = 64;
 static HOVER_FFMPEG_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct HoverGateGuard;
@@ -25,6 +27,11 @@ impl Drop for HoverGateGuard {
     fn drop(&mut self) {
         HOVER_FFMPEG_BUSY.store(false, Ordering::Release);
     }
+}
+
+struct HoverSprite {
+    texture: egui::TextureHandle,
+    frame_count: usize,
 }
 
 pub enum GalleryEvent {
@@ -37,22 +44,26 @@ pub enum GalleryEvent {
 
 pub struct GalleryCache {
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
-    hover_frames: HashMap<String, Vec<egui::TextureHandle>>,
+    thumb_order: VecDeque<String>,
+    hover_sprites: HashMap<String, HoverSprite>,
     hover_order: VecDeque<String>,
     in_flight: HashSet<String>,
-    hover_rx: Vec<(String, mpsc::Receiver<Vec<PathBuf>>)>,
+    hover_rx: Vec<(String, mpsc::Receiver<Option<SpriteSheetInfo>>)>,
     hovered_clip: Option<(String, Instant)>,
+    last_row_h: Option<f32>,
 }
 
 impl Default for GalleryCache {
     fn default() -> Self {
         Self {
             thumbs: HashMap::new(),
-            hover_frames: HashMap::new(),
+            thumb_order: VecDeque::new(),
+            hover_sprites: HashMap::new(),
             hover_order: VecDeque::new(),
             in_flight: HashSet::new(),
             hover_rx: Vec::new(),
             hovered_clip: None,
+            last_row_h: None,
         }
     }
 }
@@ -60,48 +71,63 @@ impl Default for GalleryCache {
 impl GalleryCache {
     pub fn retain_clips(&mut self, active_ids: &HashSet<String>) {
         self.thumbs.retain(|k, _| active_ids.contains(k));
-        self.hover_frames.retain(|k, _| active_ids.contains(k));
+        self.thumb_order.retain(|k| active_ids.contains(k));
+        self.hover_sprites.retain(|k, _| active_ids.contains(k));
         self.hover_order.retain(|k| active_ids.contains(k));
     }
 
     pub fn evict_clip(&mut self, id: &str) {
         self.thumbs.remove(id);
-        self.hover_frames.remove(id);
+        self.thumb_order.retain(|k| k != id);
+        self.hover_sprites.remove(id);
         self.hover_order.retain(|k| k != id);
+    }
+
+    fn touch_lru(order: &mut VecDeque<String>, id: &str) {
+        if order.back().map(String::as_str) == Some(id) {
+            return;
+        }
+        order.retain(|k| k != id);
+        order.push_back(id.to_owned());
     }
 
     fn poll_hover_results(&mut self, ctx: &egui::Context) {
         let mut remaining = Vec::new();
         for (id, rx) in self.hover_rx.drain(..) {
             match rx.try_recv() {
-                Ok(paths) => {
+                Ok(Some(info)) => {
                     self.in_flight.remove(&id);
-                    let mut textures = Vec::new();
-                    for (i, p) in paths.iter().enumerate() {
-                        if let Ok(img) = image::open(p) {
+                    if info.frame_count > 0 {
+                        if let Ok(img) = image::open(&info.path) {
                             let rgba = img.to_rgba8();
                             let size = [rgba.width() as usize, rgba.height() as usize];
                             let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            textures.push(ctx.load_texture(
-                                format!("hover_{id}_{i}"),
+                            let texture = ctx.load_texture(
+                                format!("hover_sprite_{id}"),
                                 ci,
                                 egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                    if !textures.is_empty() {
-                        if self.hover_order.len() >= MAX_HOVER_CLIPS {
-                            if let Some(old) = self.hover_order.pop_front() {
-                                self.hover_frames.remove(&old);
+                            );
+                            while self.hover_order.len() >= MAX_HOVER_CLIPS {
+                                if let Some(old) = self.hover_order.pop_front() {
+                                    self.hover_sprites.remove(&old);
+                                }
                             }
+                            self.hover_order.push_back(id.clone());
+                            self.hover_sprites.insert(
+                                id,
+                                HoverSprite {
+                                    texture,
+                                    frame_count: info.frame_count,
+                                },
+                            );
                         }
-                        self.hover_order.push_back(id.clone());
-                        self.hover_frames.insert(id, textures);
                     }
+                }
+                Ok(None) => {
+                    self.in_flight.remove(&id);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     remaining.push((id, rx));
-                    ctx.request_repaint_after(Duration::from_millis(80));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.in_flight.remove(&id);
@@ -124,24 +150,45 @@ impl GalleryCache {
                     egui::TextureOptions::LINEAR,
                 ))
             });
+            if loaded.is_some() {
+                while self.thumb_order.len() >= MAX_THUMB_TEXTURES {
+                    if let Some(old) = self.thumb_order.pop_front() {
+                        self.thumbs.remove(&old);
+                    }
+                }
+                self.thumb_order.push_back(clip.id.clone());
+            }
             self.thumbs.insert(clip.id.clone(), loaded);
+        } else if self.thumbs.get(&clip.id).is_some_and(Option::is_some) {
+            Self::touch_lru(&mut self.thumb_order, &clip.id);
         }
         self.thumbs.get(&clip.id).and_then(Option::as_ref)
     }
 
-    fn maybe_start_hover_extract(&mut self, clip: &ClipMetadata, config: &AppConfig) {
-        if self.hover_frames.contains_key(&clip.id) || self.in_flight.contains(&clip.id) {
+    fn maybe_start_hover_extract(
+        &mut self,
+        ctx: &egui::Context,
+        clip: &ClipMetadata,
+        config: &AppConfig,
+    ) {
+        if self.hover_sprites.contains_key(&clip.id) {
+            Self::touch_lru(&mut self.hover_order, &clip.id);
+            return;
+        }
+        if self.in_flight.contains(&clip.id) {
             return;
         }
         let now = Instant::now();
         match &self.hovered_clip {
             Some((id, since)) if id == &clip.id => {
                 if now.duration_since(*since) < Duration::from_millis(220) {
+                    ctx.request_repaint_after(Duration::from_millis(60));
                     return;
                 }
             }
             _ => {
                 self.hovered_clip = Some((clip.id.clone(), now));
+                ctx.request_repaint_after(Duration::from_millis(220));
                 return;
             }
         }
@@ -149,6 +196,7 @@ impl GalleryCache {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
         self.in_flight.insert(clip.id.clone());
@@ -157,12 +205,13 @@ impl GalleryCache {
         let id = clip.id.clone();
         let dur = clip.duration_secs;
         let cache_dir = filmstrip_cache_dir(config);
+        let repaint_ctx = ctx.clone();
         thread::spawn(move || {
             let _guard = HoverGateGuard;
-            let frames =
-                extract_filmstrip_frames(&path, &cache_dir, &id, dur, DEFAULT_HOVER_FRAMES)
-                    .unwrap_or_default();
-            let _ = tx.send(frames);
+            let sprite =
+                extract_filmstrip_sprite(&path, &cache_dir, &id, dur, DEFAULT_HOVER_FRAMES).ok();
+            let _ = tx.send(sprite);
+            repaint_ctx.request_repaint();
         });
         self.hover_rx.push((clip.id.clone(), rx));
     }
@@ -339,8 +388,14 @@ pub fn show_gallery(
         .floor()
         .max(180.0);
     let thumb_h = (card_w * 9.0 / 16.0).round();
+    let est_row_h = cache.last_row_h.unwrap_or(thumb_h + 56.0);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
+        let clip_rect = ui.clip_rect();
+        let cull_margin = est_row_h * 1.5;
+        let visible_min_y = clip_rect.top() - cull_margin;
+        let visible_max_y = clip_rect.bottom() + cull_margin;
+
         for (header, items) in groups {
             if let Some(title) = header {
                 ui.add_space(10.0);
@@ -361,7 +416,14 @@ pub fn show_gallery(
             }
 
             for chunk in items.chunks(cols) {
-                ui.horizontal(|ui| {
+                let row_top = ui.cursor().top();
+                if (row_top + est_row_h) < visible_min_y || row_top > visible_max_y {
+                    ui.allocate_space(Vec2::new(ui.available_width(), est_row_h));
+                    ui.add_space(spacing);
+                    continue;
+                }
+
+                let row_resp = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for &(idx, clip) in chunk {
                         let is_selected = selected_ids.contains(&clip.id);
@@ -417,35 +479,35 @@ pub fn show_gallery(
 
                             let hovered = thumb_resp.hovered() || ui.rect_contains_pointer(thumb_rect);
                             if hovered {
-                                cache.maybe_start_hover_extract(clip, config);
-                                ctx.request_repaint_after(Duration::from_millis(60));
+                                cache.maybe_start_hover_extract(ctx, clip, config);
                             }
 
+                            let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                             let mut scrub_frac = None;
-                            let drawn_tex = if hovered {
-                                if let (Some(pos), Some(frames)) =
-                                    (thumb_resp.hover_pos(), cache.hover_frames.get(&clip.id))
+                            let drawn: Option<(&egui::TextureHandle, Rect)> = if hovered {
+                                if let (Some(pos), Some(sprite)) =
+                                    (thumb_resp.hover_pos(), cache.hover_sprites.get(&clip.id))
                                 {
                                     let ratio = ((pos.x - thumb_rect.left()) / thumb_rect.width())
                                         .clamp(0.0, 0.999);
                                     scrub_frac = Some(ratio);
-                                    let fi = ((ratio * frames.len() as f32) as usize)
-                                        .min(frames.len() - 1);
-                                    Some(&frames[fi])
+                                    let count = sprite.frame_count.max(1);
+                                    let fi = ((ratio * count as f32) as usize).min(count - 1);
+                                    let u0 = fi as f32 / count as f32;
+                                    let u1 = (fi + 1) as f32 / count as f32;
+                                    Some((
+                                        &sprite.texture,
+                                        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u1, 1.0)),
+                                    ))
                                 } else {
-                                    cache.thumb_for(ctx, clip)
+                                    cache.thumb_for(ctx, clip).map(|t| (t, full_uv))
                                 }
                             } else {
-                                cache.thumb_for(ctx, clip)
+                                cache.thumb_for(ctx, clip).map(|t| (t, full_uv))
                             };
 
-                            if let Some(tex) = drawn_tex {
-                                painter.image(
-                                    tex.id(),
-                                    thumb_rect,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
+                            if let Some((tex, uv)) = drawn {
+                                painter.image(tex.id(), thumb_rect, uv, Color32::WHITE);
                             }
 
                             // Hover oynatma simgesi (vektör)
@@ -658,6 +720,10 @@ pub fn show_gallery(
                         ui.ctx().memory_mut(|m| m.data.insert_temp(hover_id, is_hovered));
                     }
                 });
+                let measured_h = row_resp.response.rect.height();
+                if measured_h > thumb_h {
+                    cache.last_row_h = Some(measured_h);
+                }
                 ui.add_space(spacing);
             }
         }

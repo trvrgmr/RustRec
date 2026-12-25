@@ -24,8 +24,8 @@ use crate::filter::{
     SortOrder,
 };
 use crate::gallery::{
-    build_clip_tile, open_with_mpv, reveal_in_file_manager, GalleryCache, TileCallbacks,
-    TileHandle, TileState,
+    build_clip_tile, open_with_mpv, reveal_in_file_manager, update_visible_thumbnails,
+    GalleryCache, TileCallbacks, TileHandle, TileState,
 };
 use crate::hud::HudController;
 use crate::ipc_client::{self, DaemonStatusSnapshot};
@@ -416,6 +416,40 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         .child(&sections_box)
         .build();
 
+    // Kaydırma sırasında görünür bölgeye yakın kartların küçük resimlerini tembel (lazy) yükle
+    let schedule_lazy_thumbs: Rc<dyn Fn()> = {
+        let state = Rc::clone(&state);
+        let sections_box = sections_box.clone();
+        let gallery_scroll = gallery_scroll.clone();
+        let scheduled = Rc::new(Cell::new(false));
+        Rc::new(move || {
+            if scheduled.replace(true) {
+                return;
+            }
+            let state = Rc::clone(&state);
+            let sections_box = sections_box.clone();
+            let gallery_scroll = gallery_scroll.clone();
+            let scheduled = Rc::clone(&scheduled);
+            glib::idle_add_local_once(move || {
+                scheduled.set(false);
+                let handles = state.tile_handles.borrow();
+                update_visible_thumbnails(
+                    &handles,
+                    &sections_box,
+                    &gallery_scroll,
+                    &state.gallery_cache,
+                );
+            });
+        })
+    };
+    {
+        let vadj = gallery_scroll.vadjustment();
+        let sched_val = Rc::clone(&schedule_lazy_thumbs);
+        vadj.connect_value_changed(move |_| sched_val());
+        let sched_page = Rc::clone(&schedule_lazy_thumbs);
+        vadj.connect_page_size_notify(move |_| sched_page());
+    }
+
     let empty_status = adw::StatusPage::builder()
         .icon_name("video-x-generic-symbolic")
         .title("Henüz klip yok")
@@ -723,6 +757,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let gallery_delete_handler = Rc::clone(&gallery_delete_handler);
         let update_bulk_bar = Rc::clone(&update_bulk_bar);
         let render_dropdown_cell_ref = Rc::clone(&render_game_dropdown_cell);
+        let schedule_lazy_thumbs = Rc::clone(&schedule_lazy_thumbs);
         let toast_overlay = toast_overlay.clone();
 
         Rc::new(move || {
@@ -921,6 +956,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 sections_box.append(&flow_box);
             }
             *state.tile_handles.borrow_mut() = handles;
+            schedule_lazy_thumbs();
         })
     };
 

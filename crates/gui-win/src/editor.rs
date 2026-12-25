@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
-    cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir, export_for_discord,
-    extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
+    cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir, editable_audio_indices,
+    export_for_discord, extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
     prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip, trim_video,
     update_clip_metadata, waveform_cache_dir, AudioChannelMix, AudioExportMode,
     DiscordExportRequest, TrimMode, TrimRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
@@ -78,7 +78,8 @@ impl EditorView {
             cleanup_stale_discord_exports(&stale, DEFAULT_DISCORD_TEMP_MAX_AGE);
         });
 
-        let mixes: Vec<AudioChannelMix> = (0..clip.audio_streams.len())
+        let mixes: Vec<AudioChannelMix> = editable_audio_indices(&clip.audio_streams)
+            .into_iter()
             .map(|i| AudioChannelMix {
                 stream_index: i,
                 volume: 1.0,
@@ -133,7 +134,7 @@ impl EditorView {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) -> Option<EditorOutcome> {
-        if !self.media_started && self.opened_at.elapsed() >= Duration::from_millis(200) {
+        if !self.media_started && self.opened_at.elapsed() >= Duration::from_millis(450) {
             self.media_started = true;
             let (tx, rx) = mpsc::channel();
             let path = self.clip.file_path.clone();
@@ -764,6 +765,28 @@ impl EditorView {
                                         ui.end_row();
                                     });
                                 ui.add_space(8.0);
+                                let copy_btn = egui::Button::new(
+                                    RichText::new("Panoya Kopyala")
+                                        .color(TEXT_PRIMARY)
+                                        .strong(),
+                                )
+                                .fill(BG_CARD_HOVER)
+                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                .min_size(egui::vec2(ui.available_width(), 30.0));
+                                if ui.add(copy_btn).clicked() {
+                                    match copy_file_to_clipboard(&self.clip.file_path) {
+                                        Ok(()) => {
+                                            outcome = EditorOutcome::Toast(
+                                                "Klip panoya kopyalandı — Ctrl+V ile yapıştırabilirsiniz."
+                                                    .into(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            outcome = EditorOutcome::Toast(format!("Hata: {e}"));
+                                        }
+                                    }
+                                }
+                                ui.add_space(4.0);
                                 ui.columns(2, |cols| {
                                     let rev = egui::Button::new("Klasörde Göster")
                                         .min_size(egui::vec2(cols[0].available_width(), 30.0));
@@ -926,51 +949,56 @@ impl EditorView {
                     self.player.seek(t, exact);
                 }
 
-                // Kanal bazlı ses mikseri
-                if !self.clip.audio_streams.is_empty() {
+                // Kanal bazlı ses mikseri (3-kanallı kliplerde yalnızca bağımsız Oyun/Mikrofon izleri gösterilir)
+                if !self.mixes.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let mut changed = false;
-                        for (idx, stream) in self.clip.audio_streams.iter().enumerate() {
-                            if let Some(mix) = self.mixes.get_mut(idx) {
-                                let label = stream
-                                    .title
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(ToOwned::to_owned)
-                                    .unwrap_or_else(|| format!("Kanal {}", idx + 1));
-                                let m_lbl = if mix.muted { "Kapalı" } else { "Açık" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(m_lbl).size(11.5).color(if mix.muted {
-                                                TEXT_MUTED
-                                            } else {
-                                                TEXT_PRIMARY
-                                            }),
-                                        )
-                                        .fill(if mix.muted {
-                                            BG_CARD
+                        for (pos, mix) in self.mixes.iter_mut().enumerate() {
+                            let stream_title = self
+                                .clip
+                                .audio_streams
+                                .get(mix.stream_index)
+                                .and_then(|s| s.title.as_deref())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToOwned::to_owned);
+                            let label = stream_title
+                                .unwrap_or_else(|| format!("Kanal {}", pos + 1));
+                            let m_lbl = if mix.muted { "Kapalı" } else { "Açık" };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(m_lbl).size(11.5).color(if mix.muted {
+                                            TEXT_MUTED
                                         } else {
-                                            BG_CARD_HOVER
+                                            TEXT_PRIMARY
                                         }),
                                     )
-                                    .clicked()
-                                {
-                                    mix.muted = !mix.muted;
-                                    changed = true;
-                                }
-                                ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
-                                let mut pct = (mix.volume * 100.0).round() as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut pct, 0..=200).suffix("%"))
-                                    .changed()
-                                {
-                                    mix.volume = pct as f64 / 100.0;
-                                    changed = true;
-                                }
-                                ui.add_space(12.0);
+                                    .fill(if mix.muted {
+                                        BG_CARD
+                                    } else {
+                                        BG_CARD_HOVER
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                mix.muted = !mix.muted;
+                                changed = true;
                             }
+                            ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
+                            let mut pct = (mix.volume * 100.0).round() as i32;
+                            let slider_resp =
+                                ui.add(egui::Slider::new(&mut pct, 0..=200).suffix("%"));
+                            if slider_resp.changed() {
+                                mix.volume = pct as f64 / 100.0;
+                                if !slider_resp.dragged() {
+                                    changed = true;
+                                }
+                            }
+                            if slider_resp.drag_stopped() {
+                                changed = true;
+                            }
+                            ui.add_space(12.0);
                         }
                         if changed {
                             self.player.set_audio_mixer(self.mixes.clone());
@@ -993,6 +1021,12 @@ impl EditorView {
             .show(ctx, |ui| {
                 self.timeline.position = self.player.position();
                 let avail = ui.available_size();
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let hint_w = (avail.x * ppp).max(0.0).round() as u32;
+                let hint_h = (avail.y * ppp).max(0.0).round() as u32;
+                if hint_w > 0 && hint_h > 0 {
+                    self.player.set_viewport_hint(hint_w, hint_h);
+                }
                 let mut toggle_click = false;
                 if let Some(tex) = self.player.tick(ctx) {
                     let tex_size = tex.size_vec2();

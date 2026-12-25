@@ -13,7 +13,24 @@ const FFMPEG_BIN: &str = "ffmpeg";
 pub const DEFAULT_WAVEFORM_BUCKETS: usize = 160;
 pub const DEFAULT_FILMSTRIP_FRAMES: usize = 10;
 pub const DEFAULT_HOVER_FRAMES: usize = DEFAULT_FILMSTRIP_FRAMES;
+pub const DEFAULT_SPRITE_FRAME_WIDTH: u32 = 240;
+pub const DEFAULT_SPRITE_FRAME_HEIGHT: u32 = 135;
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Yatay birleştirilmiş filmstrip sprite görselinin dosya ve ızgara bilgisi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpriteSheetInfo {
+    pub path: PathBuf,
+    pub frame_count: usize,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+/// Klip kimliğine göre tek dosyalık sprite görselinin önbellek yolunu döndürür
+/// (`<cache_dir>/<clip_id>_sprite.jpg`).
+pub fn sprite_path_for(cache_dir: &Path, clip_id: &str) -> PathBuf {
+    cache_dir.join(format!("{clip_id}_sprite.jpg"))
+}
 
 /// Ses dalga formu JSON önbellek dizinini döndürür (`~/.cache/rustrec/waveforms`).
 pub fn waveform_cache_dir(config: &AppConfig) -> PathBuf {
@@ -326,6 +343,225 @@ pub fn extract_filmstrip_frames(
     Ok(list_cached_frames(&target_dir))
 }
 
+fn read_jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+            return None;
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn load_cached_sprite(
+    sprite_path: &Path,
+    expected_frames: usize,
+    duration_secs: f64,
+) -> Option<SpriteSheetInfo> {
+    let meta = fs::metadata(sprite_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let (width, height) = read_jpeg_dimensions(sprite_path)?;
+    let height_ok = height > 0
+        && height <= DEFAULT_SPRITE_FRAME_HEIGHT
+        && DEFAULT_SPRITE_FRAME_HEIGHT - height <= 2;
+    if !height_ok || width < DEFAULT_SPRITE_FRAME_WIDTH {
+        return None;
+    }
+    let actual_frames = (width / DEFAULT_SPRITE_FRAME_WIDTH) as usize;
+    if actual_frames >= expected_frames || (actual_frames > 0 && duration_secs <= 1.0) {
+        Some(SpriteSheetInfo {
+            path: sprite_path.to_path_buf(),
+            frame_count: actual_frames,
+            frame_width: DEFAULT_SPRITE_FRAME_WIDTH,
+            frame_height: height,
+        })
+    } else {
+        None
+    }
+}
+
+fn run_sprite_ffmpeg(
+    video_path: &Path,
+    output_path: &Path,
+    vf: &str,
+    nokey_only: bool,
+) -> Result<SpriteSheetInfo, MediaError> {
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
+    cmd.args(["-y", "-v", "error", "-threads", "1"]);
+    if nokey_only {
+        cmd.args(["-skip_frame", "nokey"]);
+    }
+    let output = cmd
+        .arg("-i")
+        .arg(ffmpeg_path_arg(video_path))
+        .args(["-vf", vf, "-frames:v", "1", "-q:v", "6"])
+        .arg(ffmpeg_path_arg(output_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::BinaryNotFound(FFMPEG_BIN.to_string())
+            } else {
+                MediaError::Io(e)
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(MediaError::CommandFailed {
+            command: format!("{FFMPEG_BIN} sprite {}", video_path.display()),
+            code: output.status.code(),
+            stderr: if stderr.is_empty() {
+                "filmstrip sprite görseli üretilemedi".to_string()
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let (width, height) = read_jpeg_dimensions(output_path).ok_or_else(|| MediaError::CommandFailed {
+        command: format!("{FFMPEG_BIN} sprite {}", video_path.display()),
+        code: Some(0),
+        stderr: "boş veya geçersiz sprite görseli üretildi".to_string(),
+    })?;
+    let frame_count = (width / DEFAULT_SPRITE_FRAME_WIDTH).max(1) as usize;
+    Ok(SpriteSheetInfo {
+        path: output_path.to_path_buf(),
+        frame_count,
+        frame_width: DEFAULT_SPRITE_FRAME_WIDTH,
+        frame_height: height,
+    })
+}
+
+/// Video dosyasından tek `ffmpeg` geçişiyle yatay birleştirilmiş sprite görseli
+/// (`tile={N}x1`, kare başına 240×135) üretir ve `<cache_dir>/<clip_id>_sprite.jpg`
+/// olarak atomik biçimde önbellekler.
+pub fn extract_filmstrip_sprite(
+    video_path: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    duration_secs: f64,
+    frame_count: usize,
+) -> Result<SpriteSheetInfo, MediaError> {
+    let count = frame_count.clamp(1, 32);
+    let target_path = sprite_path_for(cache_dir, clip_id);
+
+    if let Some(cached) = load_cached_sprite(&target_path, count, duration_secs) {
+        return Ok(cached);
+    }
+
+    if !video_path.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("video dosyası bulunamadı: {}", video_path.display()),
+        )));
+    }
+
+    fs::create_dir_all(cache_dir)?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        cache_dir.join(format!(".{clip_id}_sprite.tmp.{}.{seq}.jpg", std::process::id()));
+
+    let safe_dur = if duration_secs.is_finite() && duration_secs > 0.2 {
+        duration_secs
+    } else {
+        1.0
+    };
+    let fps = (count as f64 / safe_dur).clamp(0.05, 30.0);
+    let w = DEFAULT_SPRITE_FRAME_WIDTH;
+    let h = DEFAULT_SPRITE_FRAME_HEIGHT;
+    let vf = format!(
+        "fps={fps:.4},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},tile={count}x1"
+    );
+
+    let produced = if safe_dur >= 6.0 {
+        match run_sprite_ffmpeg(video_path, &tmp_path, &vf, true) {
+            Ok(info) => info,
+            Err(MediaError::BinaryNotFound(bin)) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(MediaError::BinaryNotFound(bin));
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                match run_sprite_ffmpeg(video_path, &tmp_path, &vf, false) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    } else {
+        match run_sprite_ffmpeg(video_path, &tmp_path, &vf, false) {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    };
+
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        if let Some(concurrent) = load_cached_sprite(&target_path, count, duration_secs) {
+            return Ok(concurrent);
+        }
+        return Err(MediaError::Io(err));
+    }
+
+    Ok(SpriteSheetInfo {
+        path: target_path,
+        frame_count: produced.frame_count,
+        frame_width: DEFAULT_SPRITE_FRAME_WIDTH,
+        frame_height: produced.frame_height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +638,25 @@ mod tests {
             assert!(frame.exists());
             assert!(fs::metadata(frame).unwrap().len() > 0);
         }
+
+        let sprite = extract_filmstrip_sprite(&video, &fs_dir, "clipabc", 3.0, 6).unwrap();
+        assert_eq!(sprite.path, sprite_path_for(&fs_dir, "clipabc"));
+        assert!(sprite.path.exists());
+        assert_eq!(sprite.frame_width, DEFAULT_SPRITE_FRAME_WIDTH);
+        assert!(
+            sprite.frame_height == DEFAULT_SPRITE_FRAME_HEIGHT
+                || sprite.frame_height + 1 == DEFAULT_SPRITE_FRAME_HEIGHT,
+            "beklenen yükseklik 134..=135, gelen: {}",
+            sprite.frame_height
+        );
+        assert_eq!(sprite.frame_count, 6);
+        let (w, h) = read_jpeg_dimensions(&sprite.path).unwrap();
+        assert_eq!(w, DEFAULT_SPRITE_FRAME_WIDTH * 6);
+        assert_eq!(h, sprite.frame_height);
+
+        // Önbellekten tekrar okuma
+        let cached_sprite = extract_filmstrip_sprite(&video, &fs_dir, "clipabc", 3.0, 6).unwrap();
+        assert_eq!(cached_sprite, sprite);
     }
 
     #[test]
@@ -414,6 +669,8 @@ mod tests {
         assert!(extract_waveform_peaks(&missing, &wf_dir, "missing1", 32).is_err());
         assert!(!wf_dir.join("missing1.json").exists());
         assert!(extract_filmstrip_frames(&missing, &fs_dir, "missing1", 3.0, 4).is_err());
+        assert!(extract_filmstrip_sprite(&missing, &fs_dir, "missing1", 3.0, 4).is_err());
+        assert!(!sprite_path_for(&fs_dir, "missing1").exists());
 
         let video = temp.path().join("concurrent.mp4");
         create_sine_mp4(&video, 2);
@@ -428,6 +685,19 @@ mod tests {
         for h in handles {
             let frames = h.join().unwrap().unwrap();
             assert!(!frames.is_empty());
+        }
+
+        let sprite_handles: Vec<_> = (0..3)
+            .map(|_| {
+                let v = video.clone();
+                let d = fs_dir.clone();
+                std::thread::spawn(move || extract_filmstrip_sprite(&v, &d, "sameid", 2.0, 4))
+            })
+            .collect();
+        for h in sprite_handles {
+            let sprite = h.join().unwrap().unwrap();
+            assert_eq!(sprite.frame_count, 4);
+            assert!(sprite.path.exists());
         }
     }
 }
