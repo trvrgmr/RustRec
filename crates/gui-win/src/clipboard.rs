@@ -18,10 +18,18 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     const CF_HDROP: u32 = 15;
 
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // Strip Windows verbatim prefix `\\?\` if present so Explorer/Discord accept the path.
+    // Strip Windows verbatim prefix (`\\?\UNC\server\share` -> `\\server\share`, `\\?\C:\...` -> `C:\...`)
+    // so Explorer/Discord accept the path.
     let raw_str = abs.to_string_lossy();
-    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
-    let mut wide: Vec<u16> = clean_str.encode_utf16().collect();
+    let clean_owned = if let Some(rest) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        raw_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_str)
+            .to_string()
+    };
+    let mut wide: Vec<u16> = clean_owned.encode_utf16().collect();
     // Double null terminator for DROPFILES list.
     wide.push(0);
     wide.push(0);

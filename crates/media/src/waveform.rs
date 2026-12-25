@@ -477,6 +477,17 @@ fn run_sprite_ffmpeg(
     })
 }
 
+fn effective_sprite_count(requested: usize, duration_secs: f64) -> usize {
+    let count = requested.clamp(1, 32);
+    let safe_dur = if duration_secs.is_finite() && duration_secs > 0.2 {
+        duration_secs
+    } else {
+        1.0
+    };
+    let max_frames_for_dur = (safe_dur * 15.0).ceil().max(1.0) as usize;
+    count.min(max_frames_for_dur).max(1)
+}
+
 /// Video dosyasından tek `ffmpeg` geçişiyle yatay birleştirilmiş sprite görseli
 /// (`tile={N}x1`, kare başına 240×135) üretir ve `<cache_dir>/<clip_id>_sprite.jpg`
 /// olarak atomik biçimde önbellekler.
@@ -487,7 +498,12 @@ pub fn extract_filmstrip_sprite(
     duration_secs: f64,
     frame_count: usize,
 ) -> Result<SpriteSheetInfo, MediaError> {
-    let count = frame_count.clamp(1, 32);
+    let safe_dur = if duration_secs.is_finite() && duration_secs > 0.2 {
+        duration_secs
+    } else {
+        1.0
+    };
+    let count = effective_sprite_count(frame_count, safe_dur);
     let target_path = sprite_path_for(cache_dir, clip_id);
 
     if let Some(cached) = load_cached_sprite(&target_path, count, duration_secs) {
@@ -506,11 +522,6 @@ pub fn extract_filmstrip_sprite(
     let tmp_path =
         cache_dir.join(format!(".{clip_id}_sprite.tmp.{}.{seq}.jpg", std::process::id()));
 
-    let safe_dur = if duration_secs.is_finite() && duration_secs > 0.2 {
-        duration_secs
-    } else {
-        1.0
-    };
     let fps = (count as f64 / safe_dur).clamp(0.05, 30.0);
     let w = DEFAULT_SPRITE_FRAME_WIDTH;
     let h = DEFAULT_SPRITE_FRAME_HEIGHT;
@@ -699,5 +710,50 @@ mod tests {
             assert_eq!(sprite.frame_count, 4);
             assert!(sprite.path.exists());
         }
+    }
+
+    #[test]
+    fn sprite_handles_short_long_and_corrupt_videos() {
+        let temp = TempDir::new().unwrap();
+        let fs_dir = temp.path().join("fs");
+
+        // 0.4 sn kısa klip: effective_count = 6 (12 yerine) olmalı ve siyah boş kare olmamalı.
+        let short_video = temp.path().join("short.mp4");
+        let status_short = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=orange:s=320x180:d=0.4:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(ffmpeg_path_arg(&short_video))
+            .status()
+            .expect("ffmpeg çalıştırılabilmeli");
+        assert!(status_short.success());
+        let short_sprite = extract_filmstrip_sprite(&short_video, &fs_dir, "shortid", 0.4, 12).unwrap();
+        assert_eq!(short_sprite.frame_count, 6);
+        assert!(short_sprite.path.exists());
+
+        // 7 sn uzun klip: -skip_frame nokey yolunu da çalıştırır.
+        let long_video = temp.path().join("long.mp4");
+        create_sine_mp4(&long_video, 7);
+        let long_sprite = extract_filmstrip_sprite(&long_video, &fs_dir, "longid", 7.0, 8).unwrap();
+        assert_eq!(long_sprite.frame_count, 8);
+        assert!(long_sprite.path.exists());
+
+        // 0 byte bozuk dosya: hata dönmeli, önbellek bırakmamalı.
+        let corrupt = temp.path().join("corrupt.mp4");
+        fs::write(&corrupt, b"").unwrap();
+        assert!(extract_filmstrip_sprite(&corrupt, &fs_dir, "badid", 5.0, 6).is_err());
+        assert!(!sprite_path_for(&fs_dir, "badid").exists());
     }
 }

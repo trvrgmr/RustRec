@@ -175,14 +175,27 @@ fn refresh_desktop_caches(data_home: &Path) {
         .status();
 }
 
-pub fn install_desktop_entry_in(data_home: &Path, gui_exec: &str) -> Result<PathBuf, String> {
+fn write_atomic_if_changed(target: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(existing) = fs::read(target) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    write_atomic(target, bytes)?;
+    Ok(true)
+}
+
+fn install_desktop_entry_in_tracked(
+    data_home: &Path,
+    gui_exec: &str,
+) -> Result<(PathBuf, bool), String> {
     let icon = icon_path_in(data_home);
-    write_atomic(&icon, RUSTREC_ICON_PNG)?;
+    let icon_changed = write_atomic_if_changed(&icon, RUSTREC_ICON_PNG)?;
 
     let desktop = desktop_entry_path_in(data_home);
     let content = render_desktop_entry(gui_exec);
-    write_atomic(&desktop, content.as_bytes())?;
-    Ok(desktop)
+    let desktop_changed = write_atomic_if_changed(&desktop, content.as_bytes())?;
+    Ok((desktop, icon_changed || desktop_changed))
 }
 
 pub fn remove_desktop_entry_in(data_home: &Path) -> Result<(), String> {
@@ -204,15 +217,17 @@ pub fn remove_autostart_entry_in(config_home: &Path) -> Result<(), String> {
 
 pub fn install_desktop_entry() -> Result<PathBuf, String> {
     let data = data_home().ok_or_else(|| "XDG veri dizini bulunamadı".to_string())?;
-    let path = install_desktop_entry_in(&data, &resolve_gui_exec())?;
-    refresh_desktop_caches(&data);
+    let (path, changed) = install_desktop_entry_in_tracked(&data, &resolve_gui_exec())?;
+    if changed {
+        std::thread::spawn(move || refresh_desktop_caches(&data));
+    }
     Ok(path)
 }
 
 pub fn remove_desktop_entry() -> Result<(), String> {
     let data = data_home().ok_or_else(|| "XDG veri dizini bulunamadı".to_string())?;
     remove_desktop_entry_in(&data)?;
-    refresh_desktop_caches(&data);
+    std::thread::spawn(move || refresh_desktop_caches(&data));
     Ok(())
 }
 
@@ -253,7 +268,12 @@ mod tests {
         let data = tmp.path().join("share");
         let config = tmp.path().join("config");
 
-        let desktop = install_desktop_entry_in(&data, "/opt/my apps/rustrec-gui").unwrap();
+        let (desktop, changed_first) =
+            install_desktop_entry_in_tracked(&data, "/opt/my apps/rustrec-gui").unwrap();
+        assert!(changed_first);
+        let (_, changed_second) =
+            install_desktop_entry_in_tracked(&data, "/opt/my apps/rustrec-gui").unwrap();
+        assert!(!changed_second);
         let icon = icon_path_in(&data);
         assert!(desktop.is_file());
         assert!(icon.is_file());

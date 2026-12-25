@@ -9,7 +9,7 @@ use crate::error::MediaError;
 use crate::probe::probe_video;
 use crate::progress::{ffmpeg_path_arg, run_ffmpeg_with_progress};
 use crate::trim::{
-    build_amix_filter, build_mixed_audio_filter, suggest_suffixed_path, validate_trim_range,
+    build_mixed_audio_filter, editable_audio_indices, suggest_suffixed_path, validate_trim_range,
     AudioChannelMix,
 };
 
@@ -281,17 +281,28 @@ pub fn export_for_discord(
         (None, None) => (None, probe.duration_secs),
     };
 
+    let editable = editable_audio_indices(&probe.audio_streams);
     let mixed_filter = if !req.audio_mixes.is_empty() {
         build_mixed_audio_filter(audio_count, &req.audio_mixes)
-    } else if audio_count >= 2 {
-        Some(build_amix_filter(audio_count))
+    } else if editable.len() >= 2 {
+        let default_mixes: Vec<AudioChannelMix> = editable
+            .iter()
+            .map(|&idx| AudioChannelMix {
+                stream_index: idx,
+                volume: 1.0,
+                muted: false,
+            })
+            .collect();
+        build_mixed_audio_filter(audio_count, &default_mixes)
+    } else if editable.len() == 1 && audio_count >= 2 {
+        Some(format!("[0:a:{}]volume=1.00[aout]", editable[0]))
     } else {
         None
     };
     let has_output_audio = if !req.audio_mixes.is_empty() {
         mixed_filter.is_some()
     } else {
-        audio_count > 0
+        !editable.is_empty()
     };
 
     let plan = calculate_discord_plan(duration, req.target_mb, req.audio_kbps, has_output_audio)?;
@@ -716,5 +727,86 @@ mod tests {
         assert!(!stray_old_file.exists(), "eski başıboş dosya silinmeli");
         assert!(fresh_out.exists(), "taze dosya korunmalı");
         assert!(fresh_dir.exists(), "taze alt klasör korunmalı");
+    }
+
+    #[test]
+    fn export_for_discord_three_track_clip_avoids_double_mixing() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("three_track.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=640x360:d=3:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=3",
+                "-filter_complex",
+                "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:normalize=0[mixed]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[mixed]",
+                "-map",
+                "[d_iso]",
+                "-map",
+                "[m_iso]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart+use_metadata_tags",
+                "-metadata:s:a:0",
+                "title=Birleşik (Oyun + Mikrofon)",
+                "-metadata:s:a:1",
+                "title=Oyun / Masaüstü",
+                "-metadata:s:a:2",
+                "title=Mikrofon",
+                "-disposition:a:0",
+                "default",
+                "-disposition:a:1",
+                "0",
+                "-disposition:a:2",
+                "0",
+            ])
+            .arg(ffmpeg_path_arg(&src))
+            .status()
+            .expect("ffmpeg çalışmalı");
+        assert!(status.success());
+
+        let probe = probe_video(&src).unwrap();
+        assert_eq!(probe.audio_streams.len(), 3);
+        assert_eq!(editable_audio_indices(&probe.audio_streams), vec![1, 2]);
+
+        let out = temp.path().join("discord_3track.mp4");
+        let cancel = AtomicBool::new(false);
+        let req = DiscordExportRequest {
+            input_path: src,
+            output_path: out.clone(),
+            start_secs: None,
+            end_secs: None,
+            target_mb: 2.0,
+            audio_kbps: 96,
+            audio_mixes: Vec::new(),
+        };
+        export_for_discord(&req, &cancel, |_| {}).unwrap();
+        let out_probe = probe_video(&out).unwrap();
+        assert_eq!(out_probe.audio_streams.len(), 1);
+        assert_eq!(out_probe.audio_streams[0].channels, 2);
+        assert_eq!(out_probe.audio_streams[0].codec, "aac");
     }
 }

@@ -134,6 +134,8 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<ProbeRe
                     .tags
                     .get("title")
                     .or_else(|| stream.tags.get("TITLE"))
+                    .or_else(|| stream.tags.get("name"))
+                    .or_else(|| stream.tags.get("NAME"))
                     .or_else(|| {
                         stream
                             .tags

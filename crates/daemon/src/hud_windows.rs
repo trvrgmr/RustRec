@@ -52,8 +52,6 @@ struct ToastRequest {
 }
 
 struct HudState {
-    width: i32,
-    height: i32,
     screen_x: i32,
     screen_y: i32,
     shown_at: Instant,
@@ -304,7 +302,7 @@ unsafe fn render_text_mask(
         let b = src[i * 4];
         let g = src[i * 4 + 1];
         let r = src[i * 4 + 2];
-        mask[i] = r.max(g).max(b);
+        mask[i] = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
     }
 
     DeleteObject(hbm as _);
@@ -476,8 +474,6 @@ unsafe fn render_and_show_toast(hwnd: HWND, req: &ToastRequest) {
     let state_slot = HUD_STATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = state_slot.lock() {
         *guard = Some(HudState {
-            width,
-            height,
             screen_x,
             screen_y,
             shown_at: Instant::now(),
@@ -520,10 +516,6 @@ unsafe fn tick_hud(hwnd: HWND) {
             x: state.screen_x,
             y: state.screen_y,
         };
-        let size = SIZE {
-            cx: state.width,
-            cy: state.height,
-        };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -531,11 +523,12 @@ unsafe fn tick_hud(hwnd: HWND) {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         drop(guard);
+        // hdcSrc null iken psize de null olmalı (aksi halde ERROR_INVALID_PARAMETER döner).
         UpdateLayeredWindow(
             hwnd,
             ptr::null_mut(),
             &mut pt_dst,
-            &size,
+            ptr::null(),
             ptr::null_mut(),
             ptr::null(),
             0,

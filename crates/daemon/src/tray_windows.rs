@@ -52,7 +52,11 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 fn copy_wide_trunc(dst: &mut [u16], text: &str) {
     let encoded: Vec<u16> = text.encode_utf16().collect();
     let max_chars = dst.len().saturating_sub(1);
-    let len = encoded.len().min(max_chars);
+    let mut len = encoded.len().min(max_chars);
+    // UTF-16 vekil çiftini (high surrogate) ortadan bölme.
+    if len > 0 && (0xD800..=0xDBFF).contains(&encoded[len - 1]) {
+        len -= 1;
+    }
     dst[..len].copy_from_slice(&encoded[..len]);
     dst[len] = 0;
 }
@@ -184,12 +188,26 @@ unsafe fn show_context_menu(hwnd: HWND, svc: &DaemonService) {
         match cmd as usize {
             MENU_SAVE_CLIP => {
                 thread::spawn(move || {
-                    let _ = svc.save_clip(None);
+                    if let Err(err) = svc.save_clip(None) {
+                        tracing::error!(error = %err, "Tepsi menüsünden klip kaydedilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Klip kaydedilemedi: {err}"),
+                            None,
+                        );
+                    }
                 });
             }
             MENU_TOGGLE_REPLAY => {
                 thread::spawn(move || {
-                    let _ = svc.toggle_replay();
+                    if let Err(err) = svc.toggle_replay() {
+                        tracing::error!(error = %err, "Tepsi menüsünden kayıt durumu değiştirilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Kayıt durumu değiştirilemedi: {err}"),
+                            None,
+                        );
+                    }
                 });
             }
             MENU_OPEN_GUI => svc.open_gui(),

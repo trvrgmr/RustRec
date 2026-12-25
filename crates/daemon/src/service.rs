@@ -423,6 +423,13 @@ fn process_saved_clip_metadata(mut clip: ClipMetadata, cfg: AppConfig) {
         }
     };
 
+    // Asenkron inceleme sırasında kullanıcı favori/açıklama/etiket değiştirdiyse bu alanları koru.
+    if let Some(existing) = rustrec_media::load_clip_metadata(&cfg, &clip.id) {
+        clip.favorite = existing.favorite;
+        clip.description = existing.description;
+        clip.tags = existing.tags;
+    }
+
     if let Err(err) = rustrec_media::save_clip_metadata(&cfg, &clip) {
         tracing::warn!(
             clip_id = %clip.id,
@@ -721,5 +728,59 @@ mod tests {
             wait_for_newest_video(temp.path(), before, Duration::from_millis(250)),
             Some(ready)
         );
+    }
+
+    #[test]
+    fn process_saved_clip_metadata_preserves_user_edits() {
+        let temp = TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.general.clips_dir = temp.path().join("Clips");
+        cfg.general.thumbnail_cache_dir = temp.path().join("cache").join("thumbs");
+        fs::create_dir_all(&cfg.general.clips_dir).unwrap();
+
+        let video_path = cfg.general.clips_dir.join("test.mp4");
+        create_test_mp4(&video_path);
+        let clip_id = rustrec_media::clip_id_for_path(&video_path);
+
+        let initial = ClipMetadata {
+            id: clip_id.clone(),
+            file_path: video_path.clone(),
+            thumbnail_path: None,
+            game: GameInfo {
+                name: "Desktop".to_string(),
+                folder_name: "Desktop".to_string(),
+                steam_app_id: None,
+                window_class: None,
+                window_title: None,
+                pid: None,
+            },
+            created_at: Utc::now(),
+            duration_secs: 0.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            file_size_bytes: 0,
+            video_codec: String::new(),
+            audio_streams: Vec::new(),
+            favorite: false,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+
+        // Kullanıcı post-process bitmeden favori/açıklama/etiket güncellemiş olsun
+        let mut edited = initial.clone();
+        edited.favorite = true;
+        edited.description = "güzel vuruş".to_string();
+        edited.tags = vec!["ace".to_string()];
+        rustrec_media::save_clip_metadata(&cfg, &edited).unwrap();
+
+        process_saved_clip_metadata(initial, cfg.clone());
+
+        let loaded = rustrec_media::load_clip_metadata(&cfg, &clip_id).unwrap();
+        assert!(loaded.favorite);
+        assert_eq!(loaded.description, "güzel vuruş");
+        assert_eq!(loaded.tags, vec!["ace".to_string()]);
+        assert!(loaded.duration_secs > 0.0);
+        assert!(loaded.thumbnail_path.is_some());
     }
 }

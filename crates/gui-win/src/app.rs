@@ -991,13 +991,19 @@ impl eframe::App for RustRecWinApp {
                     if let Some(ts) = self.config.updates.last_checked_epoch_secs {
                         cfg.updates.last_checked_epoch_secs = Some(ts);
                     }
-                    let _ = cfg.save_to(&self.config_path);
-                    self.config = cfg.clone();
-                    let _ = self.poller_tx.send(PollerCmd::SetConfig(cfg));
-                    self.prefs = None;
-                    self.send_daemon_action(IpcRequest::ReloadConfig, false);
-                    self.set_toast("Ayarlar kaydedildi");
-                    self.request_scan();
+                    match cfg.save_to(&self.config_path) {
+                        Ok(()) => {
+                            self.config = cfg.clone();
+                            let _ = self.poller_tx.send(PollerCmd::SetConfig(cfg));
+                            self.prefs = None;
+                            self.send_daemon_action(IpcRequest::ReloadConfig, false);
+                            self.set_toast("Ayarlar kaydedildi");
+                            self.request_scan();
+                        }
+                        Err(err) => {
+                            self.set_toast(format!("Ayarlar kaydedilemedi: {err}"));
+                        }
+                    }
                 }
                 PrefsOutcome::Cancelled => self.prefs = None,
                 PrefsOutcome::None => {}
@@ -1025,15 +1031,33 @@ impl eframe::App for RustRecWinApp {
                         )
                         .fill(ACCENT_RED);
                         if ui.add(del_btn).clicked() {
+                            let mut deleted = 0usize;
+                            let mut failed = 0usize;
                             for c in &targets {
-                                let _ = fs::remove_file(&c.file_path);
-                                delete_clip_caches(&self.config, &c.id);
-                                self.gallery_cache.evict_clip(&c.id);
+                                let removed = match fs::remove_file(&c.file_path) {
+                                    Ok(()) => true,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                                    Err(_) => false,
+                                };
+                                if removed {
+                                    delete_clip_caches(&self.config, &c.id);
+                                    self.gallery_cache.evict_clip(&c.id);
+                                    self.pinned_unfavorited_ids.remove(&c.id);
+                                    deleted += 1;
+                                } else {
+                                    failed += 1;
+                                }
                             }
                             self.selected_ids.clear();
                             self.selection_mode = false;
                             self.confirm_bulk_delete = None;
-                            self.set_toast(format!("{} klip silindi", targets.len()));
+                            if failed == 0 {
+                                self.set_toast(format!("{deleted} klip silindi"));
+                            } else {
+                                self.set_toast(format!(
+                                    "{deleted} klip silindi, {failed} klip silinemedi (dosya kullanımda olabilir)"
+                                ));
+                            }
                             self.request_scan();
                         }
                     });

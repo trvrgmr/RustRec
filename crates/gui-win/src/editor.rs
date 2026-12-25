@@ -643,16 +643,20 @@ impl EditorView {
                                         if !stem.is_empty()
                                             && stem != clip_display_title(&self.clip)
                                         {
+                                            // Windows'ta ffmpeg.exe açık dosya kilidini tutabileceği için önce durdur.
+                                            self.player.stop_for_file_op();
                                             match rename_clip(&self.clip, &stem, &self.config) {
                                                 Ok(updated) => {
                                                     self.player
                                                         .set_path(updated.file_path.clone());
+                                                    self.player.reload_current();
                                                     self.title_input =
                                                         clip_display_title(&updated);
                                                     self.clip = updated;
                                                     outcome = EditorOutcome::ClipUpdated;
                                                 }
                                                 Err(e) => {
+                                                    self.player.reload_current();
                                                     outcome = EditorOutcome::Toast(format!(
                                                         "Yeniden adlandırılamadı: {e}"
                                                     ));
@@ -1083,10 +1087,27 @@ impl EditorView {
                         if ui.add(del_btn).clicked() {
                             self.confirm_delete = false;
                             let id = self.clip.id.clone();
-                            let _ = fs::remove_file(&self.clip.file_path);
-                            delete_clip_caches(&self.config, &id);
-                            self.teardown();
-                            outcome = EditorOutcome::ClipDeleted(id);
+                            // Windows'ta açık dosya tanıtıcısını serbest bırakmadan remove_file os error 32 verir.
+                            self.player.stop_for_file_op();
+                            let remove_res = fs::remove_file(&self.clip.file_path);
+                            match remove_res {
+                                Ok(()) => {
+                                    delete_clip_caches(&self.config, &id);
+                                    self.teardown();
+                                    outcome = EditorOutcome::ClipDeleted(id);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    delete_clip_caches(&self.config, &id);
+                                    self.teardown();
+                                    outcome = EditorOutcome::ClipDeleted(id);
+                                }
+                                Err(e) => {
+                                    self.player.reload_current();
+                                    outcome = EditorOutcome::Toast(format!(
+                                        "Klip silinemedi: {e}"
+                                    ));
+                                }
+                            }
                         }
                     });
                 });

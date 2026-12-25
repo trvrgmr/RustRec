@@ -416,6 +416,30 @@ fn find_ts_sync_offset(bytes: &[u8]) -> usize {
     0
 }
 
+/// MPEG-TS PAT paketi (sync=0x47, PUSI=1, PID=0) konumunu bulur; bulunamazsa
+/// `find_ts_sync_offset` yedeğine döner. Yüksek bit hızlı 4K RAM kayıtlarında
+/// ilk PAT öncesi gereksiz baytları atlar.
+fn find_ts_pat_or_sync_offset(bytes: &[u8]) -> usize {
+    const SYNC: u8 = 0x47;
+    if bytes.len() >= MPEG_TS_PACKET_SIZE {
+        let mut i = 0usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] == SYNC {
+                let pusi = (bytes[i + 1] & 0x40) != 0;
+                let pid_hi = bytes[i + 1] & 0x1F;
+                let pid_lo = bytes[i + 2];
+                let next_ok = i + MPEG_TS_PACKET_SIZE >= bytes.len()
+                    || bytes[i + MPEG_TS_PACKET_SIZE] == SYNC;
+                if pusi && pid_hi == 0 && pid_lo == 0 && next_ok {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+    }
+    find_ts_sync_offset(bytes)
+}
+
 fn apply_audio_track_metadata(cmd: &mut Command, labels: &[String]) {
     for (i, label) in labels.iter().enumerate() {
         cmd.args([&format!("-metadata:s:a:{i}"), &format!("title={label}")]);
@@ -1227,6 +1251,10 @@ impl ReplayRecorder {
                 "error",
                 "-fflags",
                 "+genpts+discardcorrupt",
+                "-probesize",
+                "32M",
+                "-analyzeduration",
+                "10M",
                 "-f",
                 "mpegts",
                 "-i",
@@ -1250,12 +1278,25 @@ impl ReplayRecorder {
 
             let writer_join = mux_child.stdin.take().map(|mut pipe_in| {
                 thread::spawn(move || {
-                    let mut synced = false;
-                    for chunk in chunks {
-                        let slice = if !synced {
-                            synced = true;
-                            let off = find_ts_sync_offset(&chunk);
-                            &chunk[off..]
+                    let pat_start: Option<(usize, usize)> = chunks.iter().enumerate().find_map(|(idx, chunk)| {
+                        let off = find_ts_pat_or_sync_offset(chunk);
+                        let is_pat = off + 3 < chunk.len()
+                            && chunk[off] == 0x47
+                            && (chunk[off + 1] & 0x40) != 0
+                            && (chunk[off + 1] & 0x1F) == 0
+                            && chunk[off + 2] == 0;
+                        is_pat.then_some((idx, off))
+                    });
+                    let (start_idx, start_off) = match pat_start {
+                        Some(pos) => pos,
+                        None => (
+                            0,
+                            chunks.first().map(|c| find_ts_sync_offset(c)).unwrap_or(0),
+                        ),
+                    };
+                    for (idx, chunk) in chunks.iter().enumerate().skip(start_idx) {
+                        let slice = if idx == start_idx {
+                            &chunk[start_off..]
                         } else {
                             &chunk[..]
                         };
@@ -1315,7 +1356,11 @@ impl ReplayRecorder {
                 return Err(RecorderError::IpcError(msg));
             }
 
-            let newest_mtime = segments.last().map(|(t, _)| *t).unwrap();
+            let Some(newest_mtime) = segments.last().map(|(t, _)| *t) else {
+                return Err(RecorderError::IpcError(
+                    "Henüz yeterli kayıt segmenti birikmedi (birkaç saniye bekleyin)".to_string(),
+                ));
+            };
             let cutoff = newest_mtime
                 .checked_sub(Duration::from_secs(u64::from(target_secs) + u64::from(SEGMENT_SECS) + 1));
             let time_filtered: Vec<(SystemTime, PathBuf)> = match cutoff {
@@ -1490,6 +1535,26 @@ mod tests {
         buf[17 + MPEG_TS_PACKET_SIZE] = 0x47;
         buf[17 + MPEG_TS_PACKET_SIZE * 2] = 0x47;
         assert_eq!(find_ts_sync_offset(&buf), 17);
+    }
+
+    #[test]
+    fn ts_pat_offset_prefers_pid0_pusi_and_falls_back_to_sync() {
+        // İlk paket video (PID 0x100), ikinci paket PAT (PID 0x00, PUSI=1)
+        let mut buf = vec![0u8; MPEG_TS_PACKET_SIZE * 3];
+        buf[0] = 0x47;
+        buf[1] = 0x41;
+        buf[2] = 0x00;
+        buf[MPEG_TS_PACKET_SIZE] = 0x47;
+        buf[MPEG_TS_PACKET_SIZE + 1] = 0x40; // PUSI=1, PID hi=0
+        buf[MPEG_TS_PACKET_SIZE + 2] = 0x00; // PID lo=0
+        buf[MPEG_TS_PACKET_SIZE * 2] = 0x47;
+        assert_eq!(find_ts_pat_or_sync_offset(&buf), MPEG_TS_PACKET_SIZE);
+
+        // PAT yoksa find_ts_sync_offset yedeğine düşmeli
+        let mut no_pat = vec![0u8; 20 + MPEG_TS_PACKET_SIZE * 2];
+        no_pat[11] = 0x47;
+        no_pat[11 + MPEG_TS_PACKET_SIZE] = 0x47;
+        assert_eq!(find_ts_pat_or_sync_offset(&no_pat), 11);
     }
 
     #[test]

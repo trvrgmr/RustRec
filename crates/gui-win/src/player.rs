@@ -63,6 +63,26 @@ impl SessionHandles {
             }
         }
     }
+
+    /// Silme/yeniden adlandırma öncesi Windows dosya kilidinin bırakılması için
+    /// aktif FFmpeg süreçlerini sonlandırıp kısa süreliğine çıkmalarını bekler.
+    fn stop_and_wait(&mut self, max_wait: Duration) {
+        self.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + max_wait;
+        for slot in [&self.video_child, &self.audio_child] {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                    while Instant::now() < deadline {
+                        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Saf Rust + `ffmpeg.exe` + Windows `waveOut` gömülü video oynatıcı.
@@ -335,6 +355,19 @@ impl EmbeddedPlayer {
         if let Some(mut s) = self.session.take() {
             s.stop_nonblocking();
         }
+    }
+
+    /// Dosya silme veya yeniden adlandırma öncesi oynatıcının dosya tanıtıcısını serbest bırakır.
+    pub fn stop_for_file_op(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut s) = self.session.take() {
+            s.stop_and_wait(Duration::from_millis(600));
+        }
+    }
+
+    pub fn reload_current(&mut self) {
+        let continuous = !self.paused;
+        self.restart_stream(self.position, continuous, continuous);
     }
 
     fn restart_stream(&mut self, start_secs: f64, play_continuous: bool, with_audio: bool) {

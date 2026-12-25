@@ -253,26 +253,64 @@ pub fn prune_orphaned_caches(config: &AppConfig, active_ids: &HashSet<String>) -
     removed
 }
 
-/// Klip dosya adı gövdesini güvenli hale getirir; saat ayracı `:` korunur.
+/// Klip dosya adı gövdesini güvenli hale getirir.
+/// Linux/macOS'ta saat ayracı `:` korunur; Windows'ta `:` ve ayrılmış aygıt adları (`CON`, `NUL` vb.) korunmaz.
 pub fn sanitize_clip_stem(raw: &str) -> String {
+    sanitize_clip_stem_for_platform(raw, cfg!(windows))
+}
+
+fn sanitize_clip_stem_for_platform(raw: &str, windows_rules: bool) -> String {
     const FORBIDDEN: &[char] = &['/', '\\', '*', '?', '"', '<', '>', '|'];
     let filtered: String = raw
         .chars()
         .map(|c| {
-            if c.is_control() || FORBIDDEN.contains(&c) {
+            if c.is_control() || FORBIDDEN.contains(&c) || (windows_rules && c == ':') {
                 ' '
             } else {
                 c
             }
         })
         .collect();
-    filtered
+    let mut stem = filtered
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .trim_start_matches('.')
-        .trim()
-        .to_string()
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if windows_rules && is_windows_reserved_stem(&stem) {
+        stem.push('_');
+    }
+    stem
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Klip metadata alanlarını (`favorite`, `description`, `tags` vb.) atomik kaydeder.
@@ -1092,5 +1130,20 @@ mod tests {
 
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"sample-mp4-bytes");
+    }
+
+    #[test]
+    fn sanitize_clip_stem_handles_windows_rules_and_trailing_dots() {
+        assert_eq!(
+            sanitize_clip_stem_for_platform("CS2-21-12-26-23:04", false),
+            "CS2-21-12-26-23:04"
+        );
+        assert_eq!(
+            sanitize_clip_stem_for_platform("CS2-21-12-26-23:04...", true),
+            "CS2-21-12-26-23 04"
+        );
+        assert_eq!(sanitize_clip_stem_for_platform("CON", true), "CON_");
+        assert_eq!(sanitize_clip_stem_for_platform("nul.mp4", true), "nul.mp4_");
+        assert_eq!(sanitize_clip_stem_for_platform("..test.. ", false), "test");
     }
 }

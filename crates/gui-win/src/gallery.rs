@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -43,14 +44,14 @@ pub enum GalleryEvent {
 }
 
 pub struct GalleryCache {
-    thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    thumbs: HashMap<String, (PathBuf, egui::TextureHandle)>,
     thumb_order: VecDeque<String>,
     hover_sprites: HashMap<String, HoverSprite>,
     hover_order: VecDeque<String>,
     in_flight: HashSet<String>,
     hover_rx: Vec<(String, mpsc::Receiver<Option<SpriteSheetInfo>>)>,
     hovered_clip: Option<(String, Instant)>,
-    last_row_h: Option<f32>,
+    last_row_for_thumb_h: Option<(f32, f32)>,
 }
 
 impl Default for GalleryCache {
@@ -63,7 +64,7 @@ impl Default for GalleryCache {
             in_flight: HashSet::new(),
             hover_rx: Vec::new(),
             hovered_clip: None,
-            last_row_h: None,
+            last_row_for_thumb_h: None,
         }
     }
 }
@@ -138,31 +139,36 @@ impl GalleryCache {
     }
 
     fn thumb_for(&mut self, ctx: &egui::Context, clip: &ClipMetadata) -> Option<&egui::TextureHandle> {
-        if !self.thumbs.contains_key(&clip.id) {
-            let loaded = clip.thumbnail_path.as_deref().and_then(|p| {
-                let img = image::open(p).ok()?;
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                Some(ctx.load_texture(
-                    format!("thumb_{}", clip.id),
-                    ci,
-                    egui::TextureOptions::LINEAR,
-                ))
-            });
-            if loaded.is_some() {
-                while self.thumb_order.len() >= MAX_THUMB_TEXTURES {
-                    if let Some(old) = self.thumb_order.pop_front() {
-                        self.thumbs.remove(&old);
-                    }
-                }
-                self.thumb_order.push_back(clip.id.clone());
-            }
-            self.thumbs.insert(clip.id.clone(), loaded);
-        } else if self.thumbs.get(&clip.id).is_some_and(Option::is_some) {
+        let Some(thumb_path) = clip.thumbnail_path.as_deref() else {
+            return None;
+        };
+        let cache_hit = self
+            .thumbs
+            .get(&clip.id)
+            .is_some_and(|(cached_path, _)| cached_path == thumb_path);
+        if cache_hit {
             Self::touch_lru(&mut self.thumb_order, &clip.id);
+        } else {
+            let img = image::open(thumb_path).ok()?;
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(
+                format!("thumb_{}", clip.id),
+                ci,
+                egui::TextureOptions::LINEAR,
+            );
+            while self.thumb_order.len() >= MAX_THUMB_TEXTURES {
+                if let Some(old) = self.thumb_order.pop_front() {
+                    self.thumbs.remove(&old);
+                }
+            }
+            self.thumb_order.retain(|k| k != &clip.id);
+            self.thumb_order.push_back(clip.id.clone());
+            self.thumbs
+                .insert(clip.id.clone(), (thumb_path.to_path_buf(), tex));
         }
-        self.thumbs.get(&clip.id).and_then(Option::as_ref)
+        self.thumbs.get(&clip.id).map(|(_, tex)| tex)
     }
 
     fn maybe_start_hover_extract(
@@ -388,7 +394,11 @@ pub fn show_gallery(
         .floor()
         .max(180.0);
     let thumb_h = (card_w * 9.0 / 16.0).round();
-    let est_row_h = cache.last_row_h.unwrap_or(thumb_h + 56.0);
+    let est_row_h = cache
+        .last_row_for_thumb_h
+        .filter(|(cached_th, _)| (cached_th - thumb_h).abs() < 1.0)
+        .map(|(_, row_h)| row_h)
+        .unwrap_or(thumb_h + 56.0);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         let clip_rect = ui.clip_rect();
@@ -722,7 +732,7 @@ pub fn show_gallery(
                 });
                 let measured_h = row_resp.response.rect.height();
                 if measured_h > thumb_h {
-                    cache.last_row_h = Some(measured_h);
+                    cache.last_row_for_thumb_h = Some((thumb_h, measured_h));
                 }
                 ui.add_space(spacing);
             }
