@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, Utc};
 use rustrec_core::{
-    configure_background_command, resolve_bundled_binary, AppConfig, CaptureTarget, QualityPreset,
-    RecorderState, ReplayStorage, Resolution, VideoCodec,
+    configure_background_command, resolve_bundled_binary, AppConfig, CaptureTarget,
+    ContainerFormat, QualityPreset, RecorderState, ReplayStorage, Resolution, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
@@ -350,6 +350,11 @@ impl RamRingBuffer {
         self.total_bytes == 0
     }
 
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
     fn push(&mut self, now: Instant, data: Vec<u8>) {
         if data.is_empty() {
             return;
@@ -416,28 +421,42 @@ fn find_ts_sync_offset(bytes: &[u8]) -> usize {
     0
 }
 
-/// MPEG-TS PAT paketi (sync=0x47, PUSI=1, PID=0) konumunu bulur; bulunamazsa
-/// `find_ts_sync_offset` yedeğine döner. Yüksek bit hızlı 4K RAM kayıtlarında
-/// ilk PAT öncesi gereksiz baytları atlar.
-fn find_ts_pat_or_sync_offset(bytes: &[u8]) -> usize {
+fn is_ts_pat_header(bytes: &[u8], off: usize) -> bool {
     const SYNC: u8 = 0x47;
-    if bytes.len() >= MPEG_TS_PACKET_SIZE {
-        let mut i = 0usize;
+    if off + 3 >= bytes.len() || bytes[off] != SYNC {
+        return false;
+    }
+    let tei = (bytes[off + 1] & 0x80) != 0;
+    let pusi = (bytes[off + 1] & 0x40) != 0;
+    let pid_hi = bytes[off + 1] & 0x1F;
+    let pid_lo = bytes[off + 2];
+    let next_ok = off + MPEG_TS_PACKET_SIZE >= bytes.len()
+        || bytes[off + MPEG_TS_PACKET_SIZE] == SYNC;
+    !tei && pusi && pid_hi == 0 && pid_lo == 0 && next_ok
+}
+
+/// MPEG-TS PAT paketi (sync=0x47, TEI=0, PUSI=1, PID=0) konumunu 188 baytlık paket
+/// sınırları boyunca arar; bulunamazsa `find_ts_sync_offset` yedeğine döner.
+/// Paket sınırlarına kilitli arama, video/ses yükündeki rastgele `0x47 0x40 0x00`
+/// bayt dizilerinin yanlış PAT eşleşmesiyle akış hizasını bozmasını önler.
+fn find_ts_pat_or_sync_offset(bytes: &[u8]) -> usize {
+    let sync = find_ts_sync_offset(bytes);
+    if bytes.len() >= sync + MPEG_TS_PACKET_SIZE {
+        let mut i = sync;
         while i + 3 < bytes.len() {
-            if bytes[i] == SYNC {
-                let pusi = (bytes[i + 1] & 0x40) != 0;
-                let pid_hi = bytes[i + 1] & 0x1F;
-                let pid_lo = bytes[i + 2];
-                let next_ok = i + MPEG_TS_PACKET_SIZE >= bytes.len()
-                    || bytes[i + MPEG_TS_PACKET_SIZE] == SYNC;
-                if pusi && pid_hi == 0 && pid_lo == 0 && next_ok {
-                    return i;
-                }
+            if is_ts_pat_header(bytes, i) {
+                return i;
             }
-            i += 1;
+            i += MPEG_TS_PACKET_SIZE;
         }
     }
-    find_ts_sync_offset(bytes)
+    sync
+}
+
+fn apply_container_mux_flags(cmd: &mut Command, container: ContainerFormat) {
+    if container == ContainerFormat::Mp4 {
+        cmd.args(["-movflags", "+faststart+use_metadata_tags"]);
+    }
 }
 
 fn apply_audio_track_metadata(cmd: &mut Command, labels: &[String]) {
@@ -529,6 +548,9 @@ pub struct ReplayRecorder {
     output_dir: Option<PathBuf>,
     ring_dir: Option<PathBuf>,
     replay_seconds: u32,
+    container: ContainerFormat,
+    restart_replay_on_save: bool,
+    ring_reset_after: Option<SystemTime>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     last_error: Option<String>,
 }
@@ -554,6 +576,9 @@ impl ReplayRecorder {
             output_dir: None,
             ring_dir: None,
             replay_seconds: 120,
+            container: ContainerFormat::Mp4,
+            restart_replay_on_save: false,
+            ring_reset_after: None,
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
             last_error: None,
         }
@@ -1104,6 +1129,9 @@ impl ReplayRecorder {
             Some(ring_dir.clone())
         };
         self.replay_seconds = config.recorder.replay_seconds;
+        self.container = config.recorder.container;
+        self.restart_replay_on_save = config.recorder.restart_replay_on_save;
+        self.ring_reset_after = None;
 
         let cache_path = encoder_cache_path(config);
         let cache_key = encoder_cache_key(
@@ -1226,7 +1254,8 @@ impl ReplayRecorder {
         let out_dir = self.output_dir.as_deref().ok_or(RecorderError::NotRunning)?.to_path_buf();
         let target_secs = seconds.unwrap_or(self.replay_seconds).max(2);
         let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
-        let out_path = out_dir.join(format!("replay_{stamp}.mp4"));
+        let ext = self.container.extension();
+        let out_path = out_dir.join(format!("replay_{stamp}.{ext}"));
 
         if let Some(ring_arc) = self.ram_ring.as_ref().map(Arc::clone) {
             let chunks = ring_arc
@@ -1265,9 +1294,8 @@ impl ReplayRecorder {
                 "copy",
                 "-avoid_negative_ts",
                 "make_zero",
-                "-movflags",
-                "+faststart+use_metadata_tags",
             ]);
+            apply_container_mux_flags(&mut cmd, self.container);
             apply_audio_track_metadata(&mut cmd, &self.audio_track_labels);
             let mut mux_child = cmd
                 .arg(&out_path)
@@ -1280,12 +1308,7 @@ impl ReplayRecorder {
                 thread::spawn(move || {
                     let pat_start: Option<(usize, usize)> = chunks.iter().enumerate().find_map(|(idx, chunk)| {
                         let off = find_ts_pat_or_sync_offset(chunk);
-                        let is_pat = off + 3 < chunk.len()
-                            && chunk[off] == 0x47
-                            && (chunk[off + 1] & 0x40) != 0
-                            && (chunk[off + 1] & 0x1F) == 0
-                            && chunk[off + 2] == 0;
-                        is_pat.then_some((idx, off))
+                        is_ts_pat_header(chunk, off).then_some((idx, off))
                     });
                     let (start_idx, start_off) = match pat_start {
                         Some(pos) => pos,
@@ -1325,6 +1348,7 @@ impl ReplayRecorder {
             let ring_dir = self.ring_dir.as_deref().ok_or(RecorderError::NotRunning)?;
             let max_segments = ((target_secs / SEGMENT_SECS) + 1) as usize;
 
+            let reset_after = self.ring_reset_after;
             let mut segments: Vec<(SystemTime, PathBuf)> = fs::read_dir(ring_dir)?
                 .filter_map(Result::ok)
                 .filter_map(|e| {
@@ -1337,6 +1361,9 @@ impl ReplayRecorder {
                         return None;
                     }
                     let mtime = meta.modified().ok()?;
+                    if reset_after.is_some_and(|cutoff| mtime < cutoff) {
+                        return None;
+                    }
                     Some((mtime, p))
                 })
                 .collect();
@@ -1412,9 +1439,8 @@ impl ReplayRecorder {
                     "copy",
                     "-avoid_negative_ts",
                     "make_zero",
-                    "-movflags",
-                    "+faststart+use_metadata_tags",
                 ]);
+            apply_container_mux_flags(&mut cmd, self.container);
             apply_audio_track_metadata(&mut cmd, &self.audio_track_labels);
             let output = cmd.arg(&out_path).output()?;
             let _ = fs::remove_file(&list_path);
@@ -1432,7 +1458,7 @@ impl ReplayRecorder {
         // Emniyet kemeri: FPS düşüşü nedeniyle kayıt uzamışsa klibin son `target_secs` saniyesini kes.
         if let Some(actual_secs) = probe_duration_secs(&out_path) {
             if actual_secs > f64::from(target_secs) + 2.5 {
-                let trim_path = out_dir.join(format!(".trim_{stamp}.mp4"));
+                let trim_path = out_dir.join(format!(".trim_{stamp}.{ext}"));
                 let sseof = format!("-{target_secs}");
                 let mut trim_cmd = Command::new(&self.binary);
                 configure_background_command(&mut trim_cmd);
@@ -1446,20 +1472,31 @@ impl ReplayRecorder {
                         "copy",
                         "-avoid_negative_ts",
                         "make_zero",
-                        "-movflags",
-                        "+faststart+use_metadata_tags",
                     ]);
+                apply_container_mux_flags(&mut trim_cmd, self.container);
                 apply_audio_track_metadata(&mut trim_cmd, &self.audio_track_labels);
                 let trim_out = trim_cmd.arg(&trim_path).output();
                 if let Ok(o) = trim_out {
                     if o.status.success()
                         && trim_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
                     {
-                        let _ = fs::rename(&trim_path, &out_path);
+                        if fs::rename(&trim_path, &out_path).is_err() {
+                            let _ = fs::remove_file(&trim_path);
+                        }
                     } else {
                         let _ = fs::remove_file(&trim_path);
                     }
                 }
+            }
+        }
+
+        if self.restart_replay_on_save {
+            if let Some(ref ring) = self.ram_ring {
+                if let Ok(mut guard) = ring.lock() {
+                    guard.clear();
+                }
+            } else {
+                self.ring_reset_after = Some(SystemTime::now());
             }
         }
 
@@ -1495,6 +1532,7 @@ impl ReplayRecorder {
         if let Some(ring_dir) = self.ring_dir.take() {
             let _ = fs::remove_dir_all(ring_dir);
         }
+        self.ring_reset_after = None;
         self.started_at = None;
         self.last_error = None;
         Ok(())
@@ -1555,6 +1593,28 @@ mod tests {
         no_pat[11] = 0x47;
         no_pat[11 + MPEG_TS_PACKET_SIZE] = 0x47;
         assert_eq!(find_ts_pat_or_sync_offset(&no_pat), 11);
+
+        // Yük (payload) içindeki rastgele 0x47 0x40 0x00 dizisi yanlış PAT olarak eşleşmemeli
+        let mut false_payload = vec![0u8; MPEG_TS_PACKET_SIZE * 3];
+        false_payload[0] = 0x47;
+        false_payload[1] = 0x41; // PID 0x100
+        false_payload[2] = 0x00;
+        // İlk paketin yükünde sahte PAT baytları
+        false_payload[50] = 0x47;
+        false_payload[51] = 0x40;
+        false_payload[52] = 0x00;
+        // İkinci paketin aynı ofsetinde de tesadüfen 0x47 olsun
+        false_payload[MPEG_TS_PACKET_SIZE] = 0x47;
+        false_payload[MPEG_TS_PACKET_SIZE + 1] = 0x41;
+        false_payload[MPEG_TS_PACKET_SIZE + 50] = 0x47;
+        // Son paketin yükünde sahte PAT baytları (son pakette next_ok otomatik true olurdu)
+        false_payload[MPEG_TS_PACKET_SIZE * 2] = 0x47;
+        false_payload[MPEG_TS_PACKET_SIZE * 2 + 1] = 0x41;
+        false_payload[MPEG_TS_PACKET_SIZE * 2 + 70] = 0x47;
+        false_payload[MPEG_TS_PACKET_SIZE * 2 + 71] = 0x40;
+        false_payload[MPEG_TS_PACKET_SIZE * 2 + 72] = 0x00;
+        assert_eq!(find_ts_pat_or_sync_offset(&false_payload), 0);
+        assert!(!is_ts_pat_header(&false_payload, 0));
     }
 
     #[test]

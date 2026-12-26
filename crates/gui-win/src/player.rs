@@ -224,6 +224,12 @@ impl EmbeddedPlayer {
             self.stop_session();
             self.restart_stream(self.position, false, false);
         } else {
+            if self.duration.is_finite()
+                && self.duration > 0.2
+                && self.position >= self.duration - 0.1
+            {
+                self.position = 0.0;
+            }
             self.clock_anchor = Instant::now();
             self.clock_pos = self.position;
             self.restart_stream(self.position, true, true);

@@ -100,6 +100,27 @@ impl TrimTimeline {
         ratio * self.duration.max(0.0)
     }
 
+    fn hit_test_handle(&self, x: f32, sx: f32, ex: f32) -> Option<DragKind> {
+        if self.duration <= 0.0 {
+            return None;
+        }
+        let d_start = (x - sx).abs();
+        let d_end = (x - ex).abs();
+
+        // İki tutamaç çakıştığında sağ taraftan tıklama Bitiş tutamacını açabilsin
+        if (ex - sx).abs() < 1.0 && x > ex && d_end <= HANDLE_HIT_PX {
+            return Some(DragKind::End);
+        }
+
+        if d_start <= HANDLE_HIT_PX && d_start <= d_end {
+            Some(DragKind::Start)
+        } else if d_end <= HANDLE_HIT_PX {
+            Some(DragKind::End)
+        } else {
+            None
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) -> TimelineAction {
         let mut action = TimelineAction {
             seek: None,
@@ -218,15 +239,20 @@ impl TrimTimeline {
         // Drag/Click interaction
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos() {
-                if (pos.x - sx).abs() <= HANDLE_HIT_PX {
-                    self.dragging = Some(DragKind::Start);
-                } else if (pos.x - ex).abs() <= HANDLE_HIT_PX {
-                    self.dragging = Some(DragKind::End);
-                } else {
-                    self.dragging = Some(DragKind::Playhead);
-                    let t = self.x_to_time(rect, pos.x);
-                    self.position = t;
-                    action.seek = Some((t, true));
+                match self.hit_test_handle(pos.x, sx, ex) {
+                    Some(DragKind::Start) => {
+                        self.dragging = Some(DragKind::Start);
+                    }
+                    Some(DragKind::End) => {
+                        self.dragging = Some(DragKind::End);
+                    }
+                    _ => {
+                        self.dragging = Some(DragKind::Playhead);
+                        let t = self.x_to_time(rect, pos.x);
+                        self.position = t;
+                        self.last_drag_seek = Some(Instant::now());
+                        action.seek = Some((t, false));
+                    }
                 }
             }
         } else if response.dragged() {

@@ -46,6 +46,7 @@ pub enum EditorOutcome {
     None,
     Close,
     ClipUpdated,
+    ClipExported(String),
     ClipDeleted(String),
     Toast(String),
 }
@@ -163,14 +164,20 @@ impl EditorView {
         }
 
         if let Some(rx) = &self.media_rx {
-            if let Ok((peaks, frames)) = rx.try_recv() {
-                if !peaks.is_empty() {
-                    self.timeline.set_waveform(peaks);
+            match rx.try_recv() {
+                Ok((peaks, frames)) => {
+                    if !peaks.is_empty() {
+                        self.timeline.set_waveform(peaks);
+                    }
+                    if !frames.is_empty() {
+                        self.timeline.set_filmstrip(ctx, &frames);
+                    }
+                    self.media_rx = None;
                 }
-                if !frames.is_empty() {
-                    self.timeline.set_filmstrip(ctx, &frames);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.media_rx = None;
                 }
-                self.media_rx = None;
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -213,7 +220,7 @@ impl EditorView {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("klip");
-                        return Some(EditorOutcome::Toast(format!("{label} hazır: {name}")));
+                        return Some(EditorOutcome::ClipExported(format!("{label} hazır: {name}")));
                     }
                     ExportKind::OneOffDiscord => {
                         if let Some(prev) = self.discord_ready_path.replace(path) {
@@ -1088,6 +1095,7 @@ impl EditorView {
                             self.confirm_delete = false;
                             let id = self.clip.id.clone();
                             // Windows'ta açık dosya tanıtıcısını serbest bırakmadan remove_file os error 32 verir.
+                            self.media_cancel.store(true, Ordering::Release);
                             self.player.stop_for_file_op();
                             let remove_res = fs::remove_file(&self.clip.file_path);
                             match remove_res {

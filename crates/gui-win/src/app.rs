@@ -189,6 +189,8 @@ pub struct RustRecWinApp {
 impl Drop for RustRecWinApp {
     fn drop(&mut self) {
         let _ = self.poller_tx.send(PollerCmd::Stop);
+        #[cfg(windows)]
+        rustrec_daemon::hud_windows::shutdown();
     }
 }
 
@@ -498,6 +500,10 @@ impl eframe::App for RustRecWinApp {
                 }
                 EditorOutcome::ClipUpdated => {
                     self.set_toast("Klip bilgileri güncellendi");
+                    self.pending_scan_after_editor = true;
+                }
+                EditorOutcome::ClipExported(msg) => {
+                    self.set_toast(msg);
                     self.pending_scan_after_editor = true;
                 }
                 EditorOutcome::ClipDeleted(id) => {

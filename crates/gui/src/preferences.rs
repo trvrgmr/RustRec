@@ -1077,7 +1077,7 @@ pub fn show_preferences_dialog(
     dir_card.append(&r_row);
     st_body.append(&dir_card);
 
-    st_body.append(&make_section_label("Genel ve Yapılandırma"));
+    st_body.append(&make_section_label("Genel ve Ayarlar"));
     let adv_card = make_card();
     let autostart_sw = gtk4::Switch::builder()
         .active(initial.general.autostart_replay)

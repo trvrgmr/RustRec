@@ -77,6 +77,7 @@ impl DaemonService {
             .unwrap_or("klip");
         let body = format!("{} — {file_name}", clip.game.name);
 
+        #[cfg(not(windows))]
         if self.send_notifications && cfg.general.notifications_enabled {
             (self.notification_sink)(
                 "Klip Kaydedildi",
@@ -87,13 +88,34 @@ impl DaemonService {
         }
 
         #[cfg(windows)]
-        if self.send_notifications && cfg.general.hud_overlay_enabled {
-            crate::hud_windows::show_toast(
-                crate::hud_windows::HudKind::ClipSaved,
-                "Klip Kaydedildi",
-                Some(&body),
-                cfg.general.hud_position,
-            );
+        if self.send_notifications {
+            if cfg.general.hud_overlay_enabled {
+                let style = crate::hud_windows::HudStyle::from_config(&cfg.general);
+                let subtitle = style.show_details.then_some(body.as_str());
+                crate::hud_windows::show_toast(
+                    crate::hud_windows::HudKind::ClipSaved,
+                    "Klip Kaydedildi",
+                    subtitle,
+                    style,
+                );
+                if let Some(sound) = cfg.general.notification_sound_path.as_deref() {
+                    if sound.is_file() {
+                        crate::notify::spawn_notification_sound(sound);
+                    } else {
+                        tracing::warn!(
+                            path = %sound.display(),
+                            "Özel bildirim ses dosyası bulunamadı"
+                        );
+                    }
+                }
+            } else if cfg.general.notifications_enabled {
+                (self.notification_sink)(
+                    "Klip Kaydedildi",
+                    &body,
+                    clip.thumbnail_path.as_deref().and_then(|p| p.to_str()),
+                    cfg.general.notification_sound_path.as_deref(),
+                );
+            }
         }
     }
 
@@ -137,7 +159,8 @@ impl DaemonService {
                 } else {
                     (crate::hud_windows::HudKind::MicUnmuted, "Mikrofon Açık")
                 };
-                crate::hud_windows::show_toast(kind, title, None, cfg.general.hud_position);
+                let style = crate::hud_windows::HudStyle::from_config(&cfg.general);
+                crate::hud_windows::show_toast(kind, title, None, style);
             }
         }
 
@@ -349,16 +372,59 @@ impl DaemonService {
 
     pub fn reload_config(&self) -> Result<(), DaemonError> {
         let updated = AppConfig::load_or_create(&self.config_path)?;
-        if let Ok(mut guard) = self.config.lock() {
+        let previous = {
+            let mut guard = self
+                .config
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("config lock zehirlendi".to_string()))?;
+            let prev = guard.clone();
             *guard = updated.clone();
+            prev
+        };
+
+        let needs_recorder_restart = previous.recorder != updated.recorder
+            || previous.audio != updated.audio
+            || previous.general.temp_dir != updated.general.temp_dir;
+
+        let _ = self.config_tx.send(updated.clone());
+
+        if needs_recorder_restart {
+            let opts = self.build_launch_options(&updated);
+            let mut rec = self
+                .recorder
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?;
+            if rec.pid().is_some() {
+                tracing::info!("Kayıt/ses ayarları değişti; aktif kayıt yeni ayarlarla yeniden başlatılıyor");
+                let stop_res = rec.stop(Duration::from_secs(5));
+                if let Err(err) = stop_res {
+                    drop(rec);
+                    self.notify_tray();
+                    return Err(err.into());
+                }
+                if let Err(err) = rec.start(&updated, opts) {
+                    drop(rec);
+                    self.notify_tray();
+                    return Err(err.into());
+                }
+            }
         }
-        let _ = self.config_tx.send(updated);
+
         self.notify_tray();
         Ok(())
     }
 
     pub fn open_gui(&self) {
-        let cmd = rustrec_core::resolve_bundled_binary("rustrec-gui");
+        let primary = rustrec_core::resolve_bundled_binary("rustrec-gui");
+        #[cfg(windows)]
+        let cmd = if !primary.is_file() {
+            let alt = rustrec_core::resolve_bundled_binary("rustrec-gui-win");
+            if alt.is_file() { alt } else { primary }
+        } else {
+            primary
+        };
+        #[cfg(not(windows))]
+        let cmd = primary;
         match Command::new(&cmd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -530,9 +596,11 @@ fn wait_for_newest_video(dir: &Path, after: SystemTime, timeout: Duration) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     #[derive(Debug, Clone, PartialEq)]
     struct RecordedNotification {
         summary: String,
@@ -541,6 +609,7 @@ mod tests {
         sound_path: Option<PathBuf>,
     }
 
+    #[cfg(unix)]
     fn capturing_sink() -> (NotificationSink, Arc<Mutex<Vec<RecordedNotification>>>) {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
@@ -555,6 +624,7 @@ mod tests {
         (sink, captured)
     }
 
+    #[cfg(unix)]
     fn write_mock_gsr(dir: &TempDir, fixture_mp4: Option<&Path>, out_dir: &Path) -> PathBuf {
         let path = dir.path().join("mock_gsr.sh");
         let usr1_action = if let Some(src) = fixture_mp4 {
@@ -608,6 +678,7 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg(unix)]
     #[test]
     fn start_and_stop_replay_never_trigger_notifications() {
         let temp = TempDir::new().unwrap();
@@ -644,6 +715,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn save_clip_and_post_save_hook_notify_only_when_enabled() {
         let temp = TempDir::new().unwrap();
@@ -782,5 +854,64 @@ mod tests {
         assert_eq!(loaded.tags, vec!["ace".to_string()]);
         assert!(loaded.duration_secs > 0.0);
         assert!(loaded.thumbnail_path.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_config_restarts_active_recorder_only_when_recording_settings_change() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.general.clips_dir = temp.path().join("Videos");
+        cfg.general.thumbnail_cache_dir = temp.path().join("cache").join("thumbnails");
+        cfg.general.temp_dir = temp.path().join("tmp");
+        cfg.general.notifications_enabled = true;
+        cfg.save_to(&cfg_path).unwrap();
+
+        let mock_bin = write_mock_gsr(&temp, None, &cfg.general.temp_dir);
+        let (sink, captured) = capturing_sink();
+
+        let service = DaemonService::with_recorder(
+            cfg_path.clone(),
+            cfg.clone(),
+            temp.path().join("gsr.sock"),
+            ReplayRecorder::new(mock_bin),
+            true,
+        )
+        .with_notification_sink(sink);
+
+        // Kayıt kapalıyken kayıt ayarı değişirse yeniden başlatılmamalı (kapalı kalmalı)
+        cfg.recorder.replay_seconds = 90;
+        cfg.save_to(&cfg_path).unwrap();
+        service.reload_config().unwrap();
+        assert!(matches!(service.status().0, RecorderState::Stopped));
+
+        // Kayıt başlat
+        let pid_initial = service.start_replay().unwrap();
+
+        // Bildirim ayarı değiştiğinde kayıt süreci yeniden başlatılmamalı (aynı PID)
+        cfg.general.notifications_enabled = false;
+        cfg.save_to(&cfg_path).unwrap();
+        service.reload_config().unwrap();
+        assert!(matches!(
+            service.status().0,
+            RecorderState::Recording { pid, .. } if pid == pid_initial
+        ));
+
+        // Kayıt/ses ayarı değiştiğinde aktif kayıt yeni ayarlarla yeniden başlatılmalı (yeni PID)
+        cfg.recorder.fps = 30;
+        cfg.save_to(&cfg_path).unwrap();
+        service.reload_config().unwrap();
+        let pid_restarted = match service.status().0 {
+            RecorderState::Recording { pid, .. } => pid,
+            other => panic!("Recording beklendi, gelen: {other:?}"),
+        };
+        assert_ne!(pid_restarted, pid_initial);
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "reload_config sırasında bildirim tetiklenmemeli"
+        );
+
+        service.stop_replay().unwrap();
     }
 }

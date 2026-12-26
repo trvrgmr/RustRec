@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "rustrec-core",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-daemon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ashpd",
  "chrono",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-game-detect"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs",
  "rustrec-core",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "gtk4",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-gui-win"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "eframe",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-media"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "hex",
@@ -2872,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "rustrec-recorder"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "libc",

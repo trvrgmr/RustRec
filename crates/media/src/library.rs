@@ -318,6 +318,19 @@ pub fn update_clip_metadata(clip: &ClipMetadata, config: &AppConfig) -> Result<(
     save_clip_metadata(config, clip).map(|_| ())
 }
 
+fn is_case_only_rename_for_platform(old_path: &Path, new_path: &Path, case_insensitive: bool) -> bool {
+    if !case_insensitive || old_path == new_path || old_path.parent() != new_path.parent() {
+        return false;
+    }
+    let (Some(old_name), Some(new_name)) = (
+        old_path.file_name().and_then(|n| n.to_str()),
+        new_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    old_name != new_name && old_name.to_lowercase() == new_name.to_lowercase()
+}
+
 /// Klibi aynı klasör içinde yeniden adlandırır; thumbnail/waveform/filmstrip/metadata
 /// önbelleğini yeni klip kimliğine taşır.
 pub fn rename_clip(
@@ -348,7 +361,8 @@ pub fn rename_clip(
     if new_path == clip.file_path {
         return Ok(clip.clone());
     }
-    if new_path.exists() {
+    let case_only = is_case_only_rename_for_platform(&clip.file_path, &new_path, cfg!(windows));
+    if !case_only && new_path.exists() {
         return Err(MediaError::InvalidRange(format!(
             "\"{clean_stem}.{ext}\" adında bir klip zaten var"
         )));
@@ -372,30 +386,32 @@ pub fn rename_clip(
         None
     };
 
-    // Waveform ve filmstrip önbelleğini de taşı
-    let wf_dir = crate::waveform::waveform_cache_dir(config);
-    let old_wf = wf_dir.join(format!("{old_id}.json"));
-    if old_wf.exists() {
-        let _ = fs::rename(old_wf, wf_dir.join(format!("{new_id}.json")));
-    }
-    let fs_dir = crate::waveform::filmstrip_cache_dir(config);
-    let old_fs = fs_dir.join(&old_id);
-    if old_fs.is_dir() {
-        let target_fs = fs_dir.join(&new_id);
-        if target_fs.exists() {
-            let _ = fs::remove_dir_all(&target_fs);
+    // Waveform, filmstrip ve metadata önbelleğini yeni klip kimliğine taşı
+    if old_id != new_id {
+        let wf_dir = crate::waveform::waveform_cache_dir(config);
+        let old_wf = wf_dir.join(format!("{old_id}.json"));
+        if old_wf.exists() {
+            let _ = fs::rename(old_wf, wf_dir.join(format!("{new_id}.json")));
         }
-        let _ = fs::rename(old_fs, target_fs);
-    }
-    let old_sprite = crate::waveform::sprite_path_for(&fs_dir, &old_id);
-    if old_sprite.exists() {
-        let target_sprite = crate::waveform::sprite_path_for(&fs_dir, &new_id);
-        let _ = fs::rename(old_sprite, target_sprite);
-    }
+        let fs_dir = crate::waveform::filmstrip_cache_dir(config);
+        let old_fs = fs_dir.join(&old_id);
+        if old_fs.is_dir() {
+            let target_fs = fs_dir.join(&new_id);
+            if target_fs.exists() {
+                let _ = fs::remove_dir_all(&target_fs);
+            }
+            let _ = fs::rename(old_fs, target_fs);
+        }
+        let old_sprite = crate::waveform::sprite_path_for(&fs_dir, &old_id);
+        if old_sprite.exists() {
+            let target_sprite = crate::waveform::sprite_path_for(&fs_dir, &new_id);
+            let _ = fs::rename(old_sprite, target_sprite);
+        }
 
-    let old_meta = metadata_dir_for(config).join(format!("{old_id}.json"));
-    if old_meta.exists() {
-        let _ = fs::remove_file(old_meta);
+        let old_meta = metadata_dir_for(config).join(format!("{old_id}.json"));
+        if old_meta.exists() {
+            let _ = fs::remove_file(old_meta);
+        }
     }
 
     let mut updated = clip.clone();
@@ -1145,5 +1161,19 @@ mod tests {
         assert_eq!(sanitize_clip_stem_for_platform("CON", true), "CON_");
         assert_eq!(sanitize_clip_stem_for_platform("nul.mp4", true), "nul.mp4_");
         assert_eq!(sanitize_clip_stem_for_platform("..test.. ", false), "test");
+    }
+
+    #[test]
+    fn case_only_rename_detection_respects_platform_case_sensitivity() {
+        let a = Path::new("/clips/CS2/ace.mp4");
+        let b = Path::new("/clips/CS2/Ace.mp4");
+        let c = Path::new("/clips/CS2/other.mp4");
+        let d = Path::new("/clips/Valorant/Ace.mp4");
+
+        assert!(is_case_only_rename_for_platform(a, b, true));
+        assert!(!is_case_only_rename_for_platform(a, b, false));
+        assert!(!is_case_only_rename_for_platform(a, a, true));
+        assert!(!is_case_only_rename_for_platform(a, c, true));
+        assert!(!is_case_only_rename_for_platform(a, d, true));
     }
 }

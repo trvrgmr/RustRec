@@ -287,11 +287,14 @@ pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<Strin
         }
     }
 
-    args.extend([
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        ffmpeg_path_arg(tmp_output).to_string_lossy().into_owned(),
-    ]);
+    let is_mkv = tmp_output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    if !is_mkv {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(ffmpeg_path_arg(tmp_output).to_string_lossy().into_owned());
 
     Ok(args)
 }
@@ -327,7 +330,29 @@ pub fn trim_video(
     let seq = TRIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{stem}.tmp.{}.{seq}.{ext}", std::process::id()));
 
-    let args = build_trim_args(req, &tmp_path)?;
+    let mut effective_req = req.clone();
+    if effective_req.mode == TrimMode::AccurateReencode
+        && effective_req.audio_mode == AudioExportMode::MixToStereo
+        && effective_req.audio_mixes.is_empty()
+        && effective_req.audio_stream_count >= 3
+    {
+        if let Ok(probe) = crate::probe::probe_video(&effective_req.input_path) {
+            let editable = editable_audio_indices(&probe.audio_streams);
+            if !editable.is_empty() && editable.len() < probe.audio_streams.len() {
+                effective_req.audio_stream_count = probe.audio_streams.len();
+                effective_req.audio_mixes = editable
+                    .into_iter()
+                    .map(|idx| AudioChannelMix {
+                        stream_index: idx,
+                        volume: 1.0,
+                        muted: false,
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    let args = build_trim_args(&effective_req, &tmp_path)?;
     let res = run_ffmpeg_with_progress(&args, duration, cancel, on_progress);
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp_path);
@@ -476,6 +501,12 @@ mod tests {
         req.audio_stream_count = 0;
         let silent_sep = build_trim_args(&req, Path::new("/tmp.mp4")).unwrap();
         assert!(silent_sep.contains(&"-an".to_string()));
+        assert!(silent_sep.contains(&"+faststart".to_string()));
+
+        // MKV çıktısında -movflags +faststart verilmemeli
+        let mkv_args = build_trim_args(&req, Path::new("/tmp.mkv")).unwrap();
+        assert!(!mkv_args.contains(&"-movflags".to_string()));
+        assert!(!mkv_args.contains(&"+faststart".to_string()));
     }
 
     #[test]
@@ -556,5 +587,77 @@ mod tests {
             make_stream(2, "Mikrofon"),
         ];
         assert_eq!(editable_audio_indices(&legacy_two_track), vec![0, 1]);
+    }
+
+    #[test]
+    fn trim_video_mkv_and_three_track_mix_end_to_end() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("three_track.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=320x180:d=4:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=4",
+                "-filter_complex",
+                "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:normalize=0[mixed]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[mixed]",
+                "-map",
+                "[d_iso]",
+                "-map",
+                "[m_iso]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart+use_metadata_tags",
+                "-metadata:s:a:0",
+                "title=Birleşik (Oyun + Mikrofon)",
+                "-metadata:s:a:1",
+                "title=Oyun / Masaüstü",
+                "-metadata:s:a:2",
+                "title=Mikrofon",
+            ])
+            .arg(ffmpeg_path_arg(&src))
+            .status()
+            .expect("ffmpeg çalışmalı");
+        assert!(status.success());
+
+        let cancel = AtomicBool::new(false);
+        let out_mkv = temp.path().join("trimmed_3track.mkv");
+        let req = TrimRequest {
+            input_path: src,
+            output_path: out_mkv.clone(),
+            start_secs: 0.5,
+            end_secs: 3.0,
+            mode: TrimMode::AccurateReencode,
+            audio_mode: AudioExportMode::MixToStereo,
+            audio_stream_count: 3,
+            audio_mixes: Vec::new(),
+        };
+        trim_video(&req, &cancel, |_| {}).unwrap();
+        let out_probe = probe_video(&out_mkv).unwrap();
+        assert_eq!(out_probe.audio_streams.len(), 1);
+        assert_eq!(out_probe.audio_streams[0].channels, 2);
+        assert!(out_probe.duration_secs >= 2.0 && out_probe.duration_secs <= 3.0);
     }
 }

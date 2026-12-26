@@ -46,7 +46,7 @@ impl AudioCaptureHandle {
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         // If ConnectNamedPipe is still waiting on a client, unblock it cleanly by opening briefly.
-        let _ = open_pipe_dummy(&self.pipe_name);
+        open_pipe_dummy(&self.pipe_name);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -57,7 +57,7 @@ impl Drop for AudioCaptureHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if self.join.is_some() {
-            let _ = open_pipe_dummy(&self.pipe_name);
+            open_pipe_dummy(&self.pipe_name);
             if let Some(handle) = self.join.take() {
                 let _ = handle.join();
             }

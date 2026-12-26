@@ -3,6 +3,7 @@
 pub mod client;
 pub mod error;
 pub mod hotkeys;
+pub mod hud_layout;
 #[cfg(windows)]
 pub mod hud_windows;
 #[cfg(unix)]
@@ -111,6 +112,9 @@ pub async fn run_daemon(
     if let Some(handle) = tray_handle {
         handle.shutdown().await;
     }
+
+    #[cfg(windows)]
+    hud_windows::shutdown();
 
     result
 }

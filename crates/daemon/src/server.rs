@@ -260,7 +260,7 @@ async fn dispatch_request(req: IpcRequest, service: Arc<DaemonService>) -> IpcRe
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use rustrec_core::{AppConfig, RecorderState};

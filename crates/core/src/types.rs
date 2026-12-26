@@ -161,6 +161,15 @@ pub enum HudPosition {
     BottomLeft,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudSize {
+    Compact,
+    #[default]
+    Normal,
+    Large,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipMetadata {
     pub id: String,

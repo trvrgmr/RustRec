@@ -210,8 +210,8 @@ fn dispatch_notification(summary: &str, body: &str, icon: Option<&str>, suppress
 }
 
 #[cfg(windows)]
-fn dispatch_notification(summary: &str, body: &str, _icon: Option<&str>, _suppress_sound: bool) {
-    crate::tray_windows::show_balloon_notification(summary, body);
+fn dispatch_notification(summary: &str, body: &str, _icon: Option<&str>, suppress_sound: bool) {
+    crate::tray_windows::show_balloon_notification(summary, body, suppress_sound);
 }
 
 #[cfg(not(any(unix, windows)))]

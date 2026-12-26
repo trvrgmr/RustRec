@@ -66,7 +66,7 @@ pub fn save_clip(socket_path: &Path, seconds: Option<u32>) -> Result<ClipMetadat
 }
 
 pub fn reload_config(socket_path: &Path) -> Result<(), String> {
-    match client::send_request(socket_path, &IpcRequest::ReloadConfig, Duration::from_secs(5)) {
+    match client::send_request(socket_path, &IpcRequest::ReloadConfig, Duration::from_secs(15)) {
         Ok(IpcResponse::Ok { .. }) => Ok(()),
         Ok(IpcResponse::Error { message }) => Err(message),
         Err(err) => Err(err.to_string()),

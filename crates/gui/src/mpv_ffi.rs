@@ -225,6 +225,13 @@ pub struct MpvPlayer {
     cached_paused: Cell<bool>,
 }
 
+pub(crate) fn should_restart_from_beginning(position: f64, duration: f64) -> bool {
+    duration.is_finite()
+        && position.is_finite()
+        && duration > 0.2
+        && position >= duration - 0.15
+}
+
 impl MpvPlayer {
     pub fn new() -> Result<Self, String> {
         // KRİTİK: Türkçe vb. yerel ayarlarda virgül ondalık ayracı libmpv init'ini bozar.
@@ -486,6 +493,9 @@ impl MpvPlayer {
 
     pub fn toggle_pause(&self) -> bool {
         let next = !self.is_paused();
+        if !next && should_restart_from_beginning(self.cached_time_pos.get(), self.cached_duration.get()) {
+            self.seek_absolute(0.0);
+        }
         self.set_pause(next);
         next
     }
@@ -720,5 +730,15 @@ mod tests {
             dual_gain.lavfi_complex,
             "[aid1]volume=0.50[a0];[aid2]volume=1.50[a1];[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[ao]"
         );
+    }
+
+    #[test]
+    fn should_restart_from_beginning_detects_eof_safely() {
+        assert!(should_restart_from_beginning(10.0, 10.0));
+        assert!(should_restart_from_beginning(9.9, 10.0));
+        assert!(!should_restart_from_beginning(5.0, 10.0));
+        assert!(!should_restart_from_beginning(0.0, 0.0));
+        assert!(!should_restart_from_beginning(f64::NAN, 10.0));
+        assert!(!should_restart_from_beginning(10.0, f64::NAN));
     }
 }

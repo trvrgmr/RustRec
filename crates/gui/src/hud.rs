@@ -38,10 +38,20 @@ pub struct HudController {
     flash_active: Rc<Cell<bool>>,
     flash_gen: Rc<Cell<u64>>,
     position: Rc<RefCell<HudPosition>>,
+    opacity: Rc<Cell<u8>>,
+    duration_ms: Rc<Cell<u32>>,
 }
 
 impl HudController {
-    pub fn new(app: &adw::Application, enabled: bool, position: HudPosition) -> Self {
+    pub fn new(
+        app: &adw::Application,
+        enabled: bool,
+        position: HudPosition,
+        opacity: u8,
+        duration_ms: u32,
+    ) -> Self {
+        let clamped_opacity = opacity.clamp(25, 100);
+        let clamped_duration = duration_ms.clamp(1000, 10_000);
         let supported = unsafe { gtk_layer_is_supported() != 0 };
         if !supported {
             return Self {
@@ -52,6 +62,8 @@ impl HudController {
                 flash_active: Rc::new(Cell::new(false)),
                 flash_gen: Rc::new(Cell::new(0)),
                 position: Rc::new(RefCell::new(position)),
+                opacity: Rc::new(Cell::new(clamped_opacity)),
+                duration_ms: Rc::new(Cell::new(clamped_duration)),
             };
         }
 
@@ -91,6 +103,8 @@ impl HudController {
             apply_anchors(ptr, position);
         }
 
+        win.set_opacity(f64::from(clamped_opacity) / 100.0);
+
         // Tamamen tıklama geçirgen (oyun içi fare girdisini asla engellemez)
         win.connect_map(|w| {
             if let Some(surface) = w.surface() {
@@ -107,14 +121,27 @@ impl HudController {
             flash_active: Rc::new(Cell::new(false)),
             flash_gen: Rc::new(Cell::new(0)),
             position: Rc::new(RefCell::new(position)),
+            opacity: Rc::new(Cell::new(clamped_opacity)),
+            duration_ms: Rc::new(Cell::new(clamped_duration)),
         }
     }
 
-    pub fn update_config(&self, enabled: bool, position: HudPosition) {
+    pub fn update_config(
+        &self,
+        enabled: bool,
+        position: HudPosition,
+        opacity: u8,
+        duration_ms: u32,
+    ) {
+        let clamped_opacity = opacity.clamp(25, 100);
+        let clamped_duration = duration_ms.clamp(1000, 10_000);
         self.enabled.set(enabled);
         *self.position.borrow_mut() = position;
+        self.opacity.set(clamped_opacity);
+        self.duration_ms.set(clamped_duration);
 
         if let Some(ref win) = self.window {
+            win.set_opacity(f64::from(clamped_opacity) / 100.0);
             unsafe {
                 let ptr: *mut gtk4::ffi::GtkWindow =
                     win.upcast_ref::<gtk4::Window>().to_glib_none().0;
@@ -138,7 +165,8 @@ impl HudController {
         self.refresh_visibility();
 
         let this = self.clone();
-        glib::timeout_add_local_once(Duration::from_secs(3), move || {
+        let hold = Duration::from_millis(u64::from(self.duration_ms.get()));
+        glib::timeout_add_local_once(hold, move || {
             if this.flash_gen.get() != next_gen {
                 return;
             }

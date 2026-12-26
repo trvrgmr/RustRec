@@ -222,6 +222,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         app,
         config.general.hud_overlay_enabled,
         config.general.hud_position,
+        config.general.hud_opacity,
+        config.general.hud_duration_ms,
     );
 
     let (bus, rx) = UiBus::new();
@@ -1383,6 +1385,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     hud.update_config(
                         updated_cfg.general.hud_overlay_enabled,
                         updated_cfg.general.hud_position,
+                        updated_cfg.general.hud_opacity,
+                        updated_cfg.general.hud_duration_ms,
                     );
                     state_saved
                         .poller

@@ -184,7 +184,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Reload => {
             init_tracing(false);
             let resp =
-                client::send_request(&socket, &IpcRequest::ReloadConfig, Duration::from_secs(5))
+                client::send_request(&socket, &IpcRequest::ReloadConfig, Duration::from_secs(15))
                     .map_err(|e| e.to_string())?;
             handle_response(resp, false)
         }

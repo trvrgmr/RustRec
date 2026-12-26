@@ -314,6 +314,11 @@ pub fn show_gallery(
     }
 
     // Klavye navigasyonu
+    if let Some(idx) = *focused_index {
+        if idx >= visible.len() {
+            *focused_index = Some(visible.len() - 1);
+        }
+    }
     if !ctx.wants_keyboard_input() {
         let len = visible.len();
         ctx.input(|i| {

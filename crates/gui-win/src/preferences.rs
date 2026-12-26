@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::thread;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rustrec_core::updater::RELEASES_PAGE_URL;
 use rustrec_core::{
-    AppConfig, CaptureTarget, ContainerFormat, HudPosition, QualityPreset, ReplayStorage,
+    AppConfig, CaptureTarget, ContainerFormat, HudPosition, HudSize, QualityPreset, ReplayStorage,
     Resolution, VideoCodec,
 };
 use rustrec_daemon::notify;
@@ -185,7 +185,7 @@ impl PreferencesModal {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        config_path: &PathBuf,
+        config_path: &Path,
         update_state: &UpdateUiState,
     ) -> (PrefsOutcome, PrefsAction) {
         let mut outcome = PrefsOutcome::None;
@@ -877,80 +877,176 @@ impl PreferencesModal {
         settings_tab_banner(
             ui,
             "Bildirimler ve Discord Paylaşımı",
-            "Klip kaydedildiğinde alacağınız sesli/görsel uyarıları ve Discord (< 10 MB) sıkıştırma hedeflerini ayarlayın.",
+            "Klip kaydedildiğinde üstüne tıklansa bile oyunu etkilemeyen şeffaf ekran bildirimini ve Discord (< 10 MB) hedeflerini ayarlayın.",
         );
         ui.add_space(12.0);
-        settings_section_label(ui, "Bildirimler");
+        settings_section_label(ui, "Şeffaf Ekran Bildirimi");
         ui.add_space(4.0);
         settings_card(ui, |ui| {
-                setting_row(
-                    ui,
-                    "Klip Kaydedildi Bildirimi",
-                    "Yalnızca klip kaydedildiğinde sistem bildirimi gösterir.",
-                    true,
-                    |ui| {
-                        toggle_switch(ui, &mut self.draft.general.notifications_enabled);
-                    },
-                );
-
-                setting_row(
-                    ui,
-                    "Oyun İçi Kısa Uyarı (HUD)",
-                    "Klip kaydedildiğinde veya mikrofon susturulduğunda kısa süreli köşe uyarısı gösterir.",
-                    false,
-                    |ui| {
-                        toggle_switch(ui, &mut self.draft.general.hud_overlay_enabled);
-                    },
-                );
-
-                setting_row(
-                    ui,
-                    "Uyarı Konumu",
-                    "Oyun içi kısa uyarının görüneceği ekran köşesi.",
-                    false,
-                    |ui| {
-                        segmented_pill_row(
-                            ui,
-                            &mut self.draft.general.hud_position,
-                            &[
-                                (HudPosition::TopLeft, "Sol Üst"),
-                                (HudPosition::TopRight, "Sağ Üst"),
-                                (HudPosition::BottomLeft, "Sol Alt"),
-                                (HudPosition::BottomRight, "Sağ Alt"),
-                            ],
-                        );
-                    },
-                );
-
-                let cur_sound = self
-                    .draft
-                    .general
-                    .notification_sound_path
-                    .as_deref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Varsayılan sistem sesi")
-                    .to_string();
-                setting_row(ui, "Özel Bildirim Sesi", &cur_sound, false, |ui| {
-                    if let Some(snd) = self.draft.general.notification_sound_path.clone() {
-                        if ui.button("Temizle").clicked() {
-                            self.draft.general.notification_sound_path = None;
-                        }
-                        if ui.button("Test Et").clicked() {
-                            thread::spawn(move || {
-                                let _ = notify::play_notification_sound(&snd);
-                            });
-                        }
-                    }
-                    if ui.button("Seç…").clicked() {
-                        if let Some(f) = rfd::FileDialog::new()
-                            .add_filter("Ses", &["wav", "mp3", "ogg", "m4a"])
-                            .pick_file()
+            setting_row(
+                ui,
+                "Klip Kaydedildi Bildirimi",
+                "Klip kaydedildiğinde veya mikrofon susturulduğunda tıklamaları oyuna geçiren şeffaf bildirim gösterir.",
+                true,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.general.hud_overlay_enabled);
+                    let preview_btn = egui::Button::new(
+                        RichText::new("Önizle").size(12.0).color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG));
+                    if ui.add(preview_btn).clicked() {
+                        #[cfg(windows)]
                         {
-                            self.draft.general.notification_sound_path = Some(f);
+                            let style = rustrec_daemon::hud_windows::HudStyle::from_config(
+                                &self.draft.general,
+                            );
+                            let sample_sub = style
+                                .show_details
+                                .then_some("Oyun Adı — Oyun-26-12-26-14-30.mp4");
+                            rustrec_daemon::hud_windows::show_toast(
+                                rustrec_daemon::hud_windows::HudKind::ClipSaved,
+                                "Klip Kaydedildi",
+                                sample_sub,
+                                style,
+                            );
                         }
                     }
-                });
+                },
+            );
+
+            setting_row(
+                ui,
+                "Bildirim Konumu",
+                "Şeffaf bildirimin ekranda görüneceği köşe (varsayılan: Sağ Üst).",
+                false,
+                |ui| {
+                    segmented_pill_row(
+                        ui,
+                        &mut self.draft.general.hud_position,
+                        &[
+                            (HudPosition::TopLeft, "Sol Üst"),
+                            (HudPosition::TopRight, "Sağ Üst"),
+                            (HudPosition::BottomLeft, "Sol Alt"),
+                            (HudPosition::BottomRight, "Sağ Alt"),
+                        ],
+                    );
+                },
+            );
+
+            setting_row(
+                ui,
+                "Bildirim Opaklığı",
+                "Bildirim arka planının opaklık düzeyi; düşük değer daha şeffaf görünüm verir.",
+                false,
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.draft.general.hud_opacity, 25..=100)
+                            .suffix("%"),
+                    );
+                },
+            );
+
+            setting_row(
+                ui,
+                "Görünme Süresi",
+                "Bildirimin kendiliğinden kaybolmadan önce ekranda kalma süresi.",
+                false,
+                |ui| {
+                    let mut secs = f64::from(self.draft.general.hud_duration_ms) / 1000.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut secs)
+                                .range(1.0..=10.0)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" sn"),
+                        )
+                        .changed()
+                    {
+                        self.draft.general.hud_duration_ms =
+                            (secs * 1000.0).round().clamp(1000.0, 10_000.0) as u32;
+                    }
+                    segmented_pill_row(
+                        ui,
+                        &mut self.draft.general.hud_duration_ms,
+                        &[
+                            (1500, "1.5 sn"),
+                            (2500, "2.5 sn"),
+                            (4000, "4 sn"),
+                            (6000, "6 sn"),
+                        ],
+                    );
+                },
+            );
+
+            setting_row(
+                ui,
+                "Bildirim Boyutu",
+                "Şeffaf bildirim kartının ve yazılarının ekrandaki boyutu.",
+                false,
+                |ui| {
+                    segmented_pill_row(
+                        ui,
+                        &mut self.draft.general.hud_size,
+                        &[
+                            (HudSize::Compact, "Küçük"),
+                            (HudSize::Normal, "Orta"),
+                            (HudSize::Large, "Büyük"),
+                        ],
+                    );
+                },
+            );
+
+            setting_row(
+                ui,
+                "Klip Ayrıntısını Göster",
+                "Oyun adı ve dosya adını bildirimin alt satırında gösterir.",
+                false,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.general.hud_show_details);
+                },
+            );
+
+            let cur_sound = self
+                .draft
+                .general
+                .notification_sound_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Sessiz (özel ses seçilmedi)")
+                .to_string();
+            setting_row(ui, "Özel Bildirim Sesi", &cur_sound, false, |ui| {
+                if let Some(snd) = self.draft.general.notification_sound_path.clone() {
+                    if ui.button("Temizle").clicked() {
+                        self.draft.general.notification_sound_path = None;
+                    }
+                    if ui.button("Test Et").clicked() {
+                        thread::spawn(move || {
+                            let _ = notify::play_notification_sound(&snd);
+                        });
+                    }
+                }
+                if ui.button("Seç…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("Ses", &["wav", "mp3", "ogg", "m4a"])
+                        .pick_file()
+                    {
+                        self.draft.general.notification_sound_path = Some(f);
+                    }
+                }
+            });
+
+            setting_row(
+                ui,
+                "Windows Tepsi Bildirimi (Yedek)",
+                "Şeffaf ekran bildirimi kapalıyken standart Windows sistem tepsisi bildirimini kullanır.",
+                false,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.general.notifications_enabled);
+                },
+            );
         });
 
         ui.add_space(14.0);
@@ -1013,7 +1109,7 @@ impl PreferencesModal {
         });
     }
 
-    fn show_storage_tab(&mut self, ui: &mut egui::Ui, config_path: &PathBuf) {
+    fn show_storage_tab(&mut self, ui: &mut egui::Ui, config_path: &Path) {
         settings_tab_banner(
             ui,
             "Depolama ve Genel",
@@ -1060,7 +1156,7 @@ impl PreferencesModal {
         });
 
         ui.add_space(14.0);
-        settings_section_label(ui, "Genel ve Yapılandırma");
+        settings_section_label(ui, "Genel ve Ayarlar");
         ui.add_space(4.0);
 
         settings_card(ui, |ui| {

@@ -123,7 +123,8 @@ unsafe fn update_tray_icon(hwnd: HWND, svc: &DaemonService, add: bool) {
     }
 }
 
-pub fn show_balloon_notification(title: &str, body: &str) {
+pub fn show_balloon_notification(title: &str, body: &str, suppress_sound: bool) {
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
     let hwnd_raw = TRAY_HWND
         .get()
         .and_then(|m| m.lock().ok().map(|g| *g))
@@ -137,7 +138,11 @@ pub fn show_balloon_notification(title: &str, body: &str) {
         nid.hWnd = hwnd_raw as HWND;
         nid.uID = 1;
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO;
+        nid.dwInfoFlags = if suppress_sound {
+            NIIF_INFO | NIIF_NOSOUND
+        } else {
+            NIIF_INFO
+        };
         copy_wide_trunc(&mut nid.szInfoTitle, title);
         copy_wide_trunc(&mut nid.szInfo, body);
         Shell_NotifyIconW(NIM_MODIFY, &nid);

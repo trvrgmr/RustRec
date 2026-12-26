@@ -9,8 +9,8 @@ static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use crate::error::CoreError;
 use crate::types::{
-    AudioTrackConfig, CaptureTarget, ContainerFormat, HudPosition, QualityPreset, ReplayStorage,
-    Resolution, VideoCodec,
+    AudioTrackConfig, CaptureTarget, ContainerFormat, HudPosition, HudSize, QualityPreset,
+    ReplayStorage, Resolution, VideoCodec,
 };
 use crate::APP_NAME;
 
@@ -26,6 +26,10 @@ pub struct GeneralConfig {
     pub start_menu_shortcut: bool,
     pub hud_overlay_enabled: bool,
     pub hud_position: HudPosition,
+    pub hud_opacity: u8,
+    pub hud_duration_ms: u32,
+    pub hud_size: HudSize,
+    pub hud_show_details: bool,
 }
 
 impl Default for GeneralConfig {
@@ -47,6 +51,10 @@ impl Default for GeneralConfig {
             start_menu_shortcut: true,
             hud_overlay_enabled: true,
             hud_position: HudPosition::TopRight,
+            hud_opacity: 78,
+            hud_duration_ms: 2500,
+            hud_size: HudSize::Normal,
+            hud_show_details: true,
         }
     }
 }
@@ -236,6 +244,20 @@ impl AppConfig {
             )));
         }
 
+        if !(25..=100).contains(&self.general.hud_opacity) {
+            return Err(CoreError::InvalidConfig(format!(
+                "general.hud_opacity 25..=100 aralığında olmalı (verilen: {})",
+                self.general.hud_opacity
+            )));
+        }
+
+        if !(1000..=10_000).contains(&self.general.hud_duration_ms) {
+            return Err(CoreError::InvalidConfig(format!(
+                "general.hud_duration_ms 1000..=10000 aralığında olmalı (verilen: {})",
+                self.general.hud_duration_ms
+            )));
+        }
+
         Ok(())
     }
 
@@ -359,6 +381,10 @@ codec = "hevc"
         assert_eq!(cfg.general.clips_dir, defaults.general.clips_dir);
         assert!(cfg.general.hud_overlay_enabled);
         assert_eq!(cfg.general.hud_position, HudPosition::TopRight);
+        assert_eq!(cfg.general.hud_opacity, 78);
+        assert_eq!(cfg.general.hud_duration_ms, 2500);
+        assert_eq!(cfg.general.hud_size, HudSize::Normal);
+        assert!(cfg.general.hud_show_details);
         assert_eq!(cfg.naming.date_separator, "-");
     }
 
@@ -429,6 +455,22 @@ codec = "hevc"
 
         let mut cfg = AppConfig::default();
         cfg.export.discord_target_mb = 15.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.general.hud_opacity = 10;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.general.hud_opacity = 101;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.general.hud_duration_ms = 500;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.general.hud_duration_ms = 12_000;
         assert!(cfg.validate().is_err());
     }
 
@@ -562,5 +604,41 @@ toggle_replay = "Alt+F9"
         let reloaded = AppConfig::load_from(&path).unwrap();
         assert!(reloaded.audio.mic_noise_suppression);
         assert_eq!(reloaded.hotkeys.toggle_mic_mute, "Alt+M");
+    }
+
+    #[test]
+    fn legacy_toml_without_hud_style_fields_defaults_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy_hud.toml");
+        fs::write(
+            &path,
+            r#"
+[general]
+hud_overlay_enabled = true
+hud_position = "top_right"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.general.hud_opacity, 78);
+        assert_eq!(cfg.general.hud_duration_ms, 2500);
+        assert_eq!(cfg.general.hud_size, HudSize::Normal);
+        assert!(cfg.general.hud_show_details);
+
+        let mut updated = cfg;
+        updated.general.hud_position = HudPosition::BottomLeft;
+        updated.general.hud_opacity = 55;
+        updated.general.hud_duration_ms = 4000;
+        updated.general.hud_size = HudSize::Large;
+        updated.general.hud_show_details = false;
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.general.hud_position, HudPosition::BottomLeft);
+        assert_eq!(reloaded.general.hud_opacity, 55);
+        assert_eq!(reloaded.general.hud_duration_ms, 4000);
+        assert_eq!(reloaded.general.hud_size, HudSize::Large);
+        assert!(!reloaded.general.hud_show_details);
     }
 }
