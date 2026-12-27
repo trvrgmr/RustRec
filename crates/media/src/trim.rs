@@ -48,6 +48,218 @@ pub struct AudioChannelMix {
     pub muted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AspectCrop {
+    #[default]
+    Original,
+    Portrait9x16,
+    Square1x1,
+}
+
+impl AspectCrop {
+    /// Kaynak dikey veya yatay olsa da çift boyutlu güvenli kırpma filtresi üretir.
+    pub fn ffmpeg_filter(self) -> Option<&'static str> {
+        match self {
+            Self::Original => None,
+            Self::Portrait9x16 => Some("crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2"),
+            Self::Square1x1 => Some("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportContainer {
+    #[default]
+    Mp4,
+    Mkv,
+    WebM,
+}
+
+impl ExportContainer {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::WebM => "webm",
+        }
+    }
+
+    pub fn video_codec(self) -> &'static str {
+        match self {
+            Self::Mp4 | Self::Mkv => "libx264",
+            Self::WebM => "libvpx-vp9",
+        }
+    }
+
+    pub fn audio_codec(self) -> &'static str {
+        match self {
+            Self::Mp4 | Self::Mkv => "aac",
+            Self::WebM => "libopus",
+        }
+    }
+
+    pub fn crf(self, quality: ExportQuality) -> u32 {
+        match (self, quality) {
+            (Self::Mp4 | Self::Mkv, ExportQuality::High) => 18,
+            (Self::Mp4 | Self::Mkv, ExportQuality::Balanced) => 22,
+            (Self::Mp4 | Self::Mkv, ExportQuality::Compact) => 26,
+            (Self::WebM, ExportQuality::High) => 28,
+            (Self::WebM, ExportQuality::Balanced) => 32,
+            (Self::WebM, ExportQuality::Compact) => 36,
+        }
+    }
+
+    pub fn supports_faststart(self) -> bool {
+        matches!(self, Self::Mp4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportResolution {
+    #[default]
+    Original,
+    P1080,
+    P720,
+}
+
+impl ExportResolution {
+    pub fn ffmpeg_filter(self) -> Option<&'static str> {
+        match self {
+            Self::Original => None,
+            Self::P1080 => Some("scale=-2:min(ih\\,1080)"),
+            Self::P720 => Some("scale=-2:min(ih\\,720)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFps {
+    #[default]
+    Original,
+    Fps60,
+    Fps30,
+}
+
+impl ExportFps {
+    pub fn ffmpeg_filter(self) -> Option<&'static str> {
+        match self {
+            Self::Original => None,
+            Self::Fps60 => Some("fps=60"),
+            Self::Fps30 => Some("fps=30"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportQuality {
+    #[default]
+    High,
+    Balanced,
+    Compact,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoEditOptions {
+    pub speed: f64,
+    pub fade_in_secs: f64,
+    pub fade_out_secs: f64,
+    pub aspect_crop: AspectCrop,
+    pub normalize_audio: bool,
+    pub container: ExportContainer,
+    pub resolution: ExportResolution,
+    pub fps: ExportFps,
+    pub quality: ExportQuality,
+}
+
+impl Default for VideoEditOptions {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+            aspect_crop: AspectCrop::Original,
+            normalize_audio: false,
+            container: ExportContainer::Mp4,
+            resolution: ExportResolution::Original,
+            fps: ExportFps::Original,
+            quality: ExportQuality::High,
+        }
+    }
+}
+
+pub(crate) fn clamp_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn clamp_fade_pair(fade_in_secs: f64, fade_out_secs: f64, output_duration_secs: f64) -> (f64, f64) {
+    let dur = if output_duration_secs.is_finite() && output_duration_secs > 0.0 {
+        output_duration_secs
+    } else {
+        0.0
+    };
+    let mut fade_in = if fade_in_secs.is_finite() {
+        fade_in_secs.clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
+    let mut fade_out = if fade_out_secs.is_finite() {
+        fade_out_secs.clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
+    if dur <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let total = fade_in + fade_out;
+    if total > dur {
+        let ratio = dur / total;
+        fade_in *= ratio;
+        fade_out *= ratio;
+    }
+    (fade_in, fade_out)
+}
+
+impl VideoEditOptions {
+    pub fn clamped_speed(&self) -> f64 {
+        clamp_speed(self.speed)
+    }
+
+    pub fn output_duration_secs(&self, input_duration_secs: f64) -> f64 {
+        input_duration_secs / self.clamped_speed()
+    }
+
+    pub fn clamped_fades(&self, output_duration_secs: f64) -> (f64, f64) {
+        clamp_fade_pair(self.fade_in_secs, self.fade_out_secs, output_duration_secs)
+    }
+
+    pub fn has_video_filters(&self) -> bool {
+        self.aspect_crop != AspectCrop::Original
+            || self.resolution != ExportResolution::Original
+            || self.fps != ExportFps::Original
+            || (self.clamped_speed() - 1.0).abs() > 0.001
+            || (self.fade_in_secs.is_finite() && self.fade_in_secs > 0.005)
+            || (self.fade_out_secs.is_finite() && self.fade_out_secs > 0.005)
+    }
+
+    pub fn has_audio_filters(&self) -> bool {
+        self.normalize_audio
+            || (self.clamped_speed() - 1.0).abs() > 0.001
+            || (self.fade_in_secs.is_finite() && self.fade_in_secs > 0.005)
+            || (self.fade_out_secs.is_finite() && self.fade_out_secs > 0.005)
+    }
+
+    pub fn requires_reencode(&self) -> bool {
+        self.has_video_filters()
+            || self.has_audio_filters()
+            || self.container == ExportContainer::WebM
+            || self.quality != ExportQuality::High
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrimRequest {
     pub input_path: PathBuf,
@@ -58,6 +270,7 @@ pub struct TrimRequest {
     pub audio_mode: AudioExportMode,
     pub audio_stream_count: usize,
     pub audio_mixes: Vec<AudioChannelMix>,
+    pub edit: VideoEditOptions,
 }
 
 pub fn validate_trim_range(start_secs: f64, end_secs: f64) -> Result<f64, MediaError> {
@@ -160,22 +373,183 @@ pub fn build_mixed_audio_filter(audio_count: usize, mixes: &[AudioChannelMix]) -
     ))
 }
 
+fn resolve_container(configured: ExportContainer, output_path: &Path) -> ExportContainer {
+    if configured != ExportContainer::Mp4 {
+        return configured;
+    }
+    match output_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("mkv") => ExportContainer::Mkv,
+        Some(ext) if ext.eq_ignore_ascii_case("webm") => ExportContainer::WebM,
+        _ => ExportContainer::Mp4,
+    }
+}
+
+pub(crate) fn build_video_filter_chain(
+    edit: &VideoEditOptions,
+    output_duration_secs: f64,
+) -> Option<String> {
+    let mut filters = Vec::new();
+    if let Some(crop) = edit.aspect_crop.ffmpeg_filter() {
+        filters.push(crop.to_string());
+    }
+    if let Some(scale) = edit.resolution.ffmpeg_filter() {
+        filters.push(scale.to_string());
+    }
+    if let Some(fps) = edit.fps.ffmpeg_filter() {
+        filters.push(fps.to_string());
+    }
+    let speed = edit.clamped_speed();
+    if (speed - 1.0).abs() > 0.001 {
+        filters.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    let (fade_in, fade_out) = edit.clamped_fades(output_duration_secs);
+    if fade_in > 0.005 {
+        filters.push(format!("fade=t=in:st=0:d={fade_in:.3}"));
+    }
+    if fade_out > 0.005 {
+        let out_start = (output_duration_secs - fade_out).max(0.0);
+        filters.push(format!("fade=t=out:st={out_start:.3}:d={fade_out:.3}"));
+    }
+    if filters.is_empty() {
+        None
+    } else {
+        Some(filters.join(","))
+    }
+}
+
+pub(crate) fn build_atempo_filters(speed: f64) -> Vec<String> {
+    let mut rem = clamp_speed(speed);
+    if (rem - 1.0).abs() <= 0.001 {
+        return Vec::new();
+    }
+    let mut filters = Vec::new();
+    while rem > 2.0 {
+        filters.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    while rem < 0.5 {
+        filters.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    if (rem - 1.0).abs() > 0.001 {
+        filters.push(format!("atempo={rem:.4}"));
+    }
+    filters
+}
+
+pub(crate) fn build_audio_post_filters(
+    speed: f64,
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    normalize_audio: bool,
+    output_duration_secs: f64,
+) -> Vec<String> {
+    let mut filters = build_atempo_filters(speed);
+    if normalize_audio {
+        filters.push("loudnorm=I=-16:TP=-1.5:LRA=11".to_string());
+        filters.push("aresample=48000".to_string());
+        // Sessiz kaynaklarda loudnorm'un üretebileceği NaN/Inf örneklerini temizler.
+        filters.push("aformat=sample_fmts=s16".to_string());
+    }
+    let (fade_in, fade_out) = clamp_fade_pair(fade_in_secs, fade_out_secs, output_duration_secs);
+    if fade_in > 0.005 {
+        filters.push(format!("afade=t=in:st=0:d={fade_in:.3}"));
+    }
+    if fade_out > 0.005 {
+        let out_start = (output_duration_secs - fade_out).max(0.0);
+        filters.push(format!("afade=t=out:st={out_start:.3}:d={fade_out:.3}"));
+    }
+    filters
+}
+
+pub(crate) fn append_post_filters_to_graph(mix_graph: &str, post_filters: &[String]) -> String {
+    if post_filters.is_empty() {
+        return mix_graph.to_string();
+    }
+    let base = mix_graph.strip_suffix("[aout]").unwrap_or(mix_graph);
+    format!("{base}[amix_raw];[amix_raw]{}[aout]", post_filters.join(","))
+}
+
+fn push_video_encode_args(args: &mut Vec<String>, container: ExportContainer, quality: ExportQuality) {
+    let crf = container.crf(quality).to_string();
+    match container {
+        ExportContainer::Mp4 | ExportContainer::Mkv => {
+            args.extend([
+                "-c:v".to_string(),
+                container.video_codec().to_string(),
+                "-preset".to_string(),
+                "fast".to_string(),
+                "-crf".to_string(),
+                crf,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        ExportContainer::WebM => {
+            args.extend([
+                "-c:v".to_string(),
+                container.video_codec().to_string(),
+                "-crf".to_string(),
+                crf,
+                "-b:v".to_string(),
+                "0".to_string(),
+                "-deadline".to_string(),
+                "good".to_string(),
+                "-cpu-used".to_string(),
+                "4".to_string(),
+                "-row-mt".to_string(),
+                "1".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+    }
+}
+
+fn push_audio_encode_args(args: &mut Vec<String>, container: ExportContainer, stereo: bool) {
+    let bitrate = match container {
+        ExportContainer::Mp4 | ExportContainer::Mkv => "160k",
+        ExportContainer::WebM => "128k",
+    };
+    args.extend([
+        "-c:a".to_string(),
+        container.audio_codec().to_string(),
+    ]);
+    if stereo {
+        args.extend(["-ac".to_string(), "2".to_string()]);
+    }
+    args.extend(["-b:a".to_string(), bitrate.to_string()]);
+}
+
 pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<String>, MediaError> {
-    let duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let input_duration = validate_trim_range(req.start_secs, req.end_secs)?;
     let start_s = format!("{:.3}", req.start_secs);
-    let dur_s = format!("{:.3}", duration);
+    let dur_s = format!("{:.3}", input_duration);
+
+    let effective_mode = if req.mode == TrimMode::FastCopy && !req.edit.requires_reencode() {
+        TrimMode::FastCopy
+    } else {
+        TrimMode::AccurateReencode
+    };
+    let container = resolve_container(req.edit.container, tmp_output);
 
     let mut args = vec![
         "-y".to_string(),
         "-ss".to_string(),
         start_s,
+    ];
+    if effective_mode == TrimMode::AccurateReencode {
+        args.extend(["-t".to_string(), dur_s.clone()]);
+    }
+    args.extend([
         "-i".to_string(),
         ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned(),
-        "-t".to_string(),
-        dur_s,
-    ];
+    ]);
+    if effective_mode == TrimMode::FastCopy {
+        args.extend(["-t".to_string(), dur_s]);
+    }
 
-    match req.mode {
+    match effective_mode {
         TrimMode::FastCopy => {
             args.extend([
                 "-map".to_string(),
@@ -187,29 +561,29 @@ pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<Strin
             ]);
         }
         TrimMode::AccurateReencode => {
+            let output_duration = req.edit.output_duration_secs(input_duration);
+            let video_filter = build_video_filter_chain(&req.edit, output_duration);
+            let audio_post = build_audio_post_filters(
+                req.edit.speed,
+                req.edit.fade_in_secs,
+                req.edit.fade_out_secs,
+                req.edit.normalize_audio,
+                output_duration,
+            );
+
             match req.audio_mode {
                 AudioExportMode::KeepSeparateTracks => {
-                    args.extend([
-                        "-map".to_string(),
-                        "0:v:0".to_string(),
-                        "-c:v".to_string(),
-                        "libx264".to_string(),
-                        "-preset".to_string(),
-                        "fast".to_string(),
-                        "-crf".to_string(),
-                        "18".to_string(),
-                        "-pix_fmt".to_string(),
-                        "yuv420p".to_string(),
-                    ]);
+                    args.extend(["-map".to_string(), "0:v:0".to_string()]);
+                    if let Some(ref vf) = video_filter {
+                        args.extend(["-vf".to_string(), vf.clone()]);
+                    }
+                    push_video_encode_args(&mut args, container, req.edit.quality);
                     if req.audio_stream_count > 0 {
-                        args.extend([
-                            "-map".to_string(),
-                            "0:a?".to_string(),
-                            "-c:a".to_string(),
-                            "aac".to_string(),
-                            "-b:a".to_string(),
-                            "160k".to_string(),
-                        ]);
+                        args.extend(["-map".to_string(), "0:a?".to_string()]);
+                        if !audio_post.is_empty() {
+                            args.extend(["-af".to_string(), audio_post.join(",")]);
+                        }
+                        push_audio_encode_args(&mut args, container, false);
                     } else {
                         args.push("-an".to_string());
                     }
@@ -224,74 +598,60 @@ pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<Strin
                     };
 
                     if let Some(filter) = filter_opt {
-                        args.extend([
-                            "-filter_complex".to_string(),
-                            filter,
-                            "-map".to_string(),
-                            "0:v:0".to_string(),
-                            "-map".to_string(),
-                            "[aout]".to_string(),
-                            "-c:v".to_string(),
-                            "libx264".to_string(),
-                            "-preset".to_string(),
-                            "fast".to_string(),
-                            "-crf".to_string(),
-                            "18".to_string(),
-                            "-pix_fmt".to_string(),
-                            "yuv420p".to_string(),
-                            "-c:a".to_string(),
-                            "aac".to_string(),
-                            "-ac".to_string(),
-                            "2".to_string(),
-                            "-b:a".to_string(),
-                            "160k".to_string(),
-                        ]);
+                        let audio_graph = append_post_filters_to_graph(&filter, &audio_post);
+                        if let Some(ref vf) = video_filter {
+                            args.extend([
+                                "-filter_complex".to_string(),
+                                format!("[0:v:0]{vf}[vout];{audio_graph}"),
+                                "-map".to_string(),
+                                "[vout]".to_string(),
+                                "-map".to_string(),
+                                "[aout]".to_string(),
+                            ]);
+                        } else {
+                            args.extend([
+                                "-filter_complex".to_string(),
+                                audio_graph,
+                                "-map".to_string(),
+                                "0:v:0".to_string(),
+                                "-map".to_string(),
+                                "[aout]".to_string(),
+                            ]);
+                        }
+                        push_video_encode_args(&mut args, container, req.edit.quality);
+                        push_audio_encode_args(&mut args, container, true);
                     } else if req.audio_stream_count == 1 && req.audio_mixes.is_empty() {
                         args.extend([
                             "-map".to_string(),
                             "0:v:0".to_string(),
                             "-map".to_string(),
                             "0:a:0".to_string(),
-                            "-c:v".to_string(),
-                            "libx264".to_string(),
-                            "-preset".to_string(),
-                            "fast".to_string(),
-                            "-crf".to_string(),
-                            "18".to_string(),
-                            "-pix_fmt".to_string(),
-                            "yuv420p".to_string(),
-                            "-c:a".to_string(),
-                            "aac".to_string(),
-                            "-ac".to_string(),
-                            "2".to_string(),
-                            "-b:a".to_string(),
-                            "160k".to_string(),
                         ]);
+                        if let Some(ref vf) = video_filter {
+                            args.extend(["-vf".to_string(), vf.clone()]);
+                        }
+                        if !audio_post.is_empty() {
+                            args.extend(["-af".to_string(), audio_post.join(",")]);
+                        }
+                        push_video_encode_args(&mut args, container, req.edit.quality);
+                        push_audio_encode_args(&mut args, container, true);
                     } else {
                         args.extend([
                             "-map".to_string(),
                             "0:v:0".to_string(),
                             "-an".to_string(),
-                            "-c:v".to_string(),
-                            "libx264".to_string(),
-                            "-preset".to_string(),
-                            "fast".to_string(),
-                            "-crf".to_string(),
-                            "18".to_string(),
-                            "-pix_fmt".to_string(),
-                            "yuv420p".to_string(),
                         ]);
+                        if let Some(ref vf) = video_filter {
+                            args.extend(["-vf".to_string(), vf.clone()]);
+                        }
+                        push_video_encode_args(&mut args, container, req.edit.quality);
                     }
                 }
             }
         }
     }
 
-    let is_mkv = tmp_output
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
-    if !is_mkv {
+    if container.supports_faststart() {
         args.extend(["-movflags".to_string(), "+faststart".to_string()]);
     }
     args.push(ffmpeg_path_arg(tmp_output).to_string_lossy().into_owned());
@@ -331,7 +691,9 @@ pub fn trim_video(
     let tmp_path = parent.join(format!(".{stem}.tmp.{}.{seq}.{ext}", std::process::id()));
 
     let mut effective_req = req.clone();
-    if effective_req.mode == TrimMode::AccurateReencode
+    let will_reencode =
+        effective_req.mode == TrimMode::AccurateReencode || effective_req.edit.requires_reencode();
+    if will_reencode
         && effective_req.audio_mode == AudioExportMode::MixToStereo
         && effective_req.audio_mixes.is_empty()
         && effective_req.audio_stream_count >= 3
@@ -352,8 +714,13 @@ pub fn trim_video(
         }
     }
 
+    let expected_duration = if will_reencode {
+        effective_req.edit.output_duration_secs(duration)
+    } else {
+        duration
+    };
     let args = build_trim_args(&effective_req, &tmp_path)?;
-    let res = run_ffmpeg_with_progress(&args, duration, cancel, on_progress);
+    let res = run_ffmpeg_with_progress(&args, expected_duration, cancel, on_progress);
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -438,6 +805,7 @@ mod tests {
             audio_mode: AudioExportMode::KeepSeparateTracks,
             audio_stream_count: 2,
             audio_mixes: Vec::new(),
+            edit: VideoEditOptions::default(),
         };
         let fast = build_trim_args(&req, Path::new("/tmp.mp4")).unwrap();
         assert!(fast.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
@@ -503,10 +871,186 @@ mod tests {
         assert!(silent_sep.contains(&"-an".to_string()));
         assert!(silent_sep.contains(&"+faststart".to_string()));
 
-        // MKV çıktısında -movflags +faststart verilmemeli
+        // MKV ve WebM çıktılarında -movflags +faststart verilmemeli
         let mkv_args = build_trim_args(&req, Path::new("/tmp.mkv")).unwrap();
         assert!(!mkv_args.contains(&"-movflags".to_string()));
         assert!(!mkv_args.contains(&"+faststart".to_string()));
+
+        req.edit.container = ExportContainer::WebM;
+        let webm_args = build_trim_args(&req, Path::new("/tmp.webm")).unwrap();
+        assert!(webm_args.contains(&"libvpx-vp9".to_string()));
+        assert!(!webm_args.contains(&"-movflags".to_string()));
+        assert!(!webm_args.contains(&"+faststart".to_string()));
+    }
+
+    #[test]
+    fn video_edit_options_filter_order_and_clamping() {
+        let opts = VideoEditOptions {
+            speed: 1.5,
+            fade_in_secs: 0.5,
+            fade_out_secs: 0.5,
+            aspect_crop: AspectCrop::Portrait9x16,
+            normalize_audio: true,
+            container: ExportContainer::Mp4,
+            resolution: ExportResolution::P720,
+            fps: ExportFps::Fps30,
+            quality: ExportQuality::Balanced,
+        };
+        assert!(opts.has_video_filters());
+        assert!(opts.has_audio_filters());
+        assert!(opts.requires_reencode());
+
+        let vf = build_video_filter_chain(&opts, 2.0).unwrap();
+        let crop_pos = vf.find("crop=").unwrap();
+        let scale_pos = vf.find("scale=-2:min(ih\\,720)").unwrap();
+        let fps_pos = vf.find("fps=30").unwrap();
+        let pts_pos = vf.find("setpts=PTS/1.5000").unwrap();
+        let fi_pos = vf.find("fade=t=in:st=0:d=0.500").unwrap();
+        let fo_pos = vf.find("fade=t=out:st=1.500:d=0.500").unwrap();
+        assert!(crop_pos < scale_pos && scale_pos < fps_pos && fps_pos < pts_pos && pts_pos < fi_pos && fi_pos < fo_pos);
+
+        // fade_in + fade_out > çıkış süresi olduğunda negatif st oluşmamalı
+        let short_opts = VideoEditOptions {
+            fade_in_secs: 4.0,
+            fade_out_secs: 4.0,
+            ..VideoEditOptions::default()
+        };
+        let (fi, fo) = short_opts.clamped_fades(1.0);
+        assert!((fi + fo - 1.0).abs() < 1e-6);
+        let short_vf = build_video_filter_chain(&short_opts, 1.0).unwrap();
+        assert!(short_vf.contains("fade=t=out:st=0.500:d=0.500"));
+
+        // Hız sınırlandırması
+        assert_eq!(VideoEditOptions { speed: 0.1, ..Default::default() }.clamped_speed(), 0.5);
+        assert_eq!(VideoEditOptions { speed: 5.0, ..Default::default() }.clamped_speed(), 2.0);
+        assert_eq!(VideoEditOptions { speed: f64::NAN, ..Default::default() }.clamped_speed(), 1.0);
+
+        // FastCopy seçili olsa bile edit varsa yeniden kodlamalı
+        let req = TrimRequest {
+            input_path: PathBuf::from("/in.mp4"),
+            output_path: PathBuf::from("/out.mp4"),
+            start_secs: 0.0,
+            end_secs: 3.0,
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::MixToStereo,
+            audio_stream_count: 2,
+            audio_mixes: Vec::new(),
+            edit: opts,
+        };
+        let args = build_trim_args(&req, Path::new("/tmp.mp4")).unwrap();
+        assert!(args.contains(&"libx264".to_string()));
+        assert!(args.contains(&"-filter_complex".to_string()));
+        assert!(args.iter().any(|a| a.contains("loudnorm=I=-16:TP=-1.5:LRA=11")));
+        assert!(args.iter().any(|a| a.contains("atempo=1.5000")));
+    }
+
+    #[test]
+    fn trim_video_with_edits_and_containers_end_to_end() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("edit_src.mp4");
+        create_two_audio_mp4(&src, 5);
+        let cancel = AtomicBool::new(false);
+
+        let edit = VideoEditOptions {
+            speed: 1.5,
+            fade_in_secs: 0.5,
+            fade_out_secs: 0.5,
+            aspect_crop: AspectCrop::Portrait9x16,
+            normalize_audio: true,
+            container: ExportContainer::Mp4,
+            resolution: ExportResolution::P720,
+            fps: ExportFps::Fps30,
+            quality: ExportQuality::Balanced,
+        };
+
+        let out_mp4 = temp.path().join("edited.mp4");
+        let req_mp4 = TrimRequest {
+            input_path: src.clone(),
+            output_path: out_mp4.clone(),
+            start_secs: 0.5,
+            end_secs: 3.5,
+            mode: TrimMode::AccurateReencode,
+            audio_mode: AudioExportMode::MixToStereo,
+            audio_stream_count: 2,
+            audio_mixes: Vec::new(),
+            edit: edit.clone(),
+        };
+        trim_video(&req_mp4, &cancel, |_| {}).unwrap();
+        let p_mp4 = probe_video(&out_mp4).unwrap();
+        assert!(p_mp4.height > p_mp4.width, "9:16 dikey kırpma bekleniyor: {}x{}", p_mp4.width, p_mp4.height);
+        assert!(p_mp4.height <= 720);
+        assert!(p_mp4.duration_secs >= 1.6 && p_mp4.duration_secs <= 2.4, "beklenen ~2.0s, gelen {}", p_mp4.duration_secs);
+        assert_eq!(p_mp4.audio_streams.len(), 1);
+        assert_eq!(p_mp4.audio_streams[0].codec, "aac");
+
+        let out_mkv = temp.path().join("edited.mkv");
+        let req_mkv = TrimRequest {
+            output_path: out_mkv.clone(),
+            edit: VideoEditOptions {
+                container: ExportContainer::Mkv,
+                ..edit.clone()
+            },
+            ..req_mp4.clone()
+        };
+        trim_video(&req_mkv, &cancel, |_| {}).unwrap();
+        let p_mkv = probe_video(&out_mkv).unwrap();
+        assert!(p_mkv.height > p_mkv.width);
+        assert_eq!(p_mkv.audio_streams.len(), 1);
+        assert_eq!(p_mkv.audio_streams[0].codec, "aac");
+
+        let out_webm = temp.path().join("edited.webm");
+        let req_webm = TrimRequest {
+            output_path: out_webm.clone(),
+            edit: VideoEditOptions {
+                container: ExportContainer::WebM,
+                quality: ExportQuality::Compact,
+                ..edit
+            },
+            ..req_mp4
+        };
+        trim_video(&req_webm, &cancel, |_| {}).unwrap();
+        let p_webm = probe_video(&out_webm).unwrap();
+        assert!(p_webm.height > p_webm.width);
+        assert_eq!(p_webm.audio_streams.len(), 1);
+        assert_eq!(p_webm.audio_streams[0].codec, "opus");
+        assert!(p_webm.duration_secs >= 1.6 && p_webm.duration_secs <= 2.4);
+    }
+
+    #[test]
+    fn portrait_crop_on_tall_source_does_not_fail() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("portrait.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=teal:s=360x640:d=2:r=30",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .expect("ffmpeg çalışmalı");
+        assert!(status.success());
+
+        let out = temp.path().join("portrait_out.mp4");
+        let req = TrimRequest {
+            input_path: src,
+            output_path: out.clone(),
+            start_secs: 0.0,
+            end_secs: 1.5,
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::KeepSeparateTracks,
+            audio_stream_count: 0,
+            audio_mixes: Vec::new(),
+            edit: VideoEditOptions {
+                aspect_crop: AspectCrop::Portrait9x16,
+                ..Default::default()
+            },
+        };
+        let cancel = AtomicBool::new(false);
+        trim_video(&req, &cancel, |_| {}).unwrap();
+        let probe = probe_video(&out).unwrap();
+        assert_eq!(probe.width, 360);
+        assert_eq!(probe.height, 640);
     }
 
     #[test]
@@ -527,6 +1071,7 @@ mod tests {
             audio_mode: AudioExportMode::KeepSeparateTracks,
             audio_stream_count: 2,
             audio_mixes: Vec::new(),
+            edit: VideoEditOptions::default(),
         };
         trim_video(&req_fast, &cancel, |_| {}).unwrap();
         let probe_fast = probe_video(&out_fast).unwrap();
@@ -543,6 +1088,7 @@ mod tests {
             audio_mode: AudioExportMode::MixToStereo,
             audio_stream_count: 2,
             audio_mixes: Vec::new(),
+            edit: VideoEditOptions::default(),
         };
         trim_video(&req_mix, &cancel, |_| {}).unwrap();
         let probe_mix = probe_video(&out_mix).unwrap();
@@ -653,6 +1199,7 @@ mod tests {
             audio_mode: AudioExportMode::MixToStereo,
             audio_stream_count: 3,
             audio_mixes: Vec::new(),
+            edit: VideoEditOptions::default(),
         };
         trim_video(&req, &cancel, |_| {}).unwrap();
         let out_probe = probe_video(&out_mkv).unwrap();

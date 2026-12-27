@@ -15,8 +15,8 @@ use rustrec_media::{
 use crate::theme::{
     clip_display_title, draw_check_icon, draw_pill_badge, draw_play_icon, draw_star_icon,
     format_clip_datetime, format_duration, format_size, group_clips_by_date, section_card_frame,
-    SortOrder, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BG_INPUT, BORDER_STRONG,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
+    SortOrder, ACCENT_PRIMARY, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BG_INPUT,
+    BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
 
 const MAX_HOVER_CLIPS: usize = 12;
@@ -299,9 +299,9 @@ pub fn show_gallery(
                             RichText::new("Kaydı Başlat")
                                 .strong()
                                 .size(14.0)
-                                .color(TEXT_ON_ACCENT),
+                                .color(TEXT_ON_PRIMARY),
                         )
-                        .fill(ACCENT_TEAL)
+                        .fill(ACCENT_PRIMARY)
                         .min_size(Vec2::new(180.0, 38.0));
                         if ui.add(cta).clicked() {
                             event = Some(GalleryEvent::StartReplay);
@@ -474,7 +474,9 @@ pub fn show_gallery(
                             .inner_margin(Margin::same(0));
 
                         let card_resp = frame.show(ui, |ui| {
-                            ui.set_width(card_w);
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
 
                             let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
                                 Vec2::new(card_w, thumb_h),
@@ -684,51 +686,56 @@ pub fn show_gallery(
                                         TEXT_PRIMARY
                                     },
                                 );
-                                if fav_resp.clicked() {
-                                    event = Some(GalleryEvent::ToggleFavorite(clip.clone()));
+                                    if fav_resp.clicked() {
+                                        event = Some(GalleryEvent::ToggleFavorite(clip.clone()));
+                                    }
                                 }
-                            }
 
-                            // Alt başlık alanı
-                            egui::Frame::NONE
-                                .inner_margin(Margin::symmetric(12, 9))
-                                .show(ui, |ui| {
-                                    let title = clip_display_title(clip);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(TEXT_PRIMARY),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_space(1.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                format_clip_datetime(clip.created_at),
-                                                format_size(clip.file_size_bytes)
-                                            ))
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
+                                // Alt başlık alanı
+                                egui::Frame::NONE
+                                    .inner_margin(Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width((card_w - 24.0).max(40.0));
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            let title = clip_display_title(clip);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} · {}",
+                                                        format_clip_datetime(clip.created_at),
+                                                        format_size(clip.file_size_bytes)
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    });
 
-                            if thumb_resp.clicked() && event.is_none() {
-                                let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                                if ctrl || selection_mode {
-                                    event = Some(GalleryEvent::ToggleSelect(clip.id.clone()));
-                                } else {
-                                    *focused_index = Some(idx);
-                                    event = Some(GalleryEvent::OpenClip(clip.clone()));
+                                if thumb_resp.clicked() && event.is_none() {
+                                    let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                                    if ctrl || selection_mode {
+                                        event = Some(GalleryEvent::ToggleSelect(clip.id.clone()));
+                                    } else {
+                                        *focused_index = Some(idx);
+                                        event = Some(GalleryEvent::OpenClip(clip.clone()));
+                                    }
                                 }
-                            }
 
-                            hovered
+                                hovered
+                            })
+                            .inner
                         });
 
                         let is_hovered = card_resp.inner;

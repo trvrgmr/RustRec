@@ -16,6 +16,59 @@ const MIN_RANGE_GAP_SECS: f64 = 0.25;
 const SEEK_THROTTLE_INTERVAL: Duration = Duration::from_millis(35);
 const MAX_FILMSTRIP_FRAMES: usize = 32;
 const MAX_FRAME_DIM: i32 = 512;
+pub const MAX_TRIM_UNDO_STEPS: usize = 16;
+
+#[derive(Debug, Default, Clone)]
+pub struct TrimUndoStack {
+    entries: Vec<(f64, f64)>,
+}
+
+impl TrimUndoStack {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Önceki kırpma aralığını yığına ekler; son kayıtla aynıysa yoksayar.
+    /// Kapasite `MAX_TRIM_UNDO_STEPS` (16) ile sınırlıdır.
+    pub fn push(&mut self, range: (f64, f64)) {
+        let (s, e) = range;
+        if !s.is_finite() || !e.is_finite() {
+            return;
+        }
+        if let Some(&(ls, le)) = self.entries.last() {
+            if (ls - s).abs() < 1e-3 && (le - e).abs() < 1e-3 {
+                return;
+            }
+        }
+        if self.entries.len() >= MAX_TRIM_UNDO_STEPS {
+            self.entries.remove(0);
+        }
+        self.entries.push((s, e));
+    }
+
+    pub fn pop(&mut self) -> Option<(f64, f64)> {
+        self.entries.pop()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+pub fn is_range_trimmed(start: f64, end: f64, duration: f64) -> bool {
+    duration.is_finite()
+        && duration > 0.0
+        && start.is_finite()
+        && end.is_finite()
+        && (start > 0.05 || end < duration - 0.05)
+}
 
 fn sanitize_duration(val: f64) -> f64 {
     if val.is_finite() && val > 0.0 {
@@ -47,6 +100,8 @@ struct TimelineState {
     end: f64,
     dragging: Option<DragTarget>,
     hover: HoverTarget,
+    undo: TrimUndoStack,
+    pending_drag_snapshot: Option<(f64, f64)>,
     waveform: Vec<f32>,
     filmstrip: Vec<cairo::ImageSurface>,
     /// Genişlik (tam piksel `track_w`) bazlı önbelleğe alınmış iz arka planı + filmstrip yüzeyi.
@@ -207,6 +262,8 @@ impl TrimTimeline {
             end: dur,
             dragging: None,
             hover: HoverTarget::None,
+            undo: TrimUndoStack::new(),
+            pending_drag_snapshot: None,
             waveform: Vec::new(),
             filmstrip: Vec::new(),
             backdrop_cache: None,
@@ -444,10 +501,12 @@ impl TrimTimeline {
                     st.dragging = Some(target);
 
                     if target == DragTarget::Playhead {
+                        st.pending_drag_snapshot = None;
                         let t = st.x_to_time(x, w);
                         st.position = t;
                         (target, Some(t), None)
                     } else {
+                        st.pending_drag_snapshot = Some((st.start, st.end));
                         (target, None, Some((st.start, st.end)))
                     }
                 };
@@ -490,6 +549,9 @@ impl TrimTimeline {
                             if (next - st.start).abs() < 1e-4 {
                                 None
                             } else {
+                                if let Some(snap) = st.pending_drag_snapshot.take() {
+                                    st.undo.push(snap);
+                                }
                                 st.start = next;
                                 Some((None, Some((st.start, st.end))))
                             }
@@ -500,6 +562,9 @@ impl TrimTimeline {
                             if (next - st.end).abs() < 1e-4 {
                                 None
                             } else {
+                                if let Some(snap) = st.pending_drag_snapshot.take() {
+                                    st.undo.push(snap);
+                                }
                                 st.end = next;
                                 Some((None, Some((st.start, st.end))))
                             }
@@ -546,7 +611,11 @@ impl TrimTimeline {
             drag.connect_drag_end(move |_, _, _| {
                 let was_playhead = state.borrow().dragging == Some(DragTarget::Playhead);
                 let final_pos = state.borrow().position;
-                state.borrow_mut().dragging = None;
+                {
+                    let mut st = state.borrow_mut();
+                    st.dragging = None;
+                    st.pending_drag_snapshot = None;
+                }
                 let pending = pending_seek.borrow_mut().take();
                 if let Some(t) = pending {
                     on_seek(t, true);
@@ -564,7 +633,10 @@ impl TrimTimeline {
             let area_weak = area.downgrade();
             let pending_seek = Rc::clone(&pending_seek);
             drag.connect_cancel(move |_, _| {
-                state.borrow_mut().dragging = None;
+                let mut st = state.borrow_mut();
+                st.dragging = None;
+                st.pending_drag_snapshot = None;
+                drop(st);
                 *pending_seek.borrow_mut() = None;
                 if let Some(area_clone) = area_weak.upgrade() {
                     area_clone.queue_draw();
@@ -630,7 +702,7 @@ impl TrimTimeline {
         }
     }
 
-    pub fn set_range(&self, start: f64, end: f64) {
+    pub fn set_range_with_undo(&self, start: f64, end: f64) -> bool {
         let changed = {
             let mut st = self.state.borrow_mut();
             let dur = st.duration.max(0.0);
@@ -641,6 +713,8 @@ impl TrimTimeline {
             if (s - st.start).abs() < 1e-4 && (e - st.end).abs() < 1e-4 {
                 false
             } else {
+                let prev = (st.start, st.end);
+                st.undo.push(prev);
                 st.start = s;
                 st.end = e;
                 true
@@ -649,6 +723,31 @@ impl TrimTimeline {
         if changed {
             self.area.queue_draw();
         }
+        changed
+    }
+
+    pub fn undo_range(&self) -> Option<(f64, f64)> {
+        let prev = {
+            let mut st = self.state.borrow_mut();
+            let (raw_s, raw_e) = st.undo.pop()?;
+            let dur = st.duration.max(0.0);
+            let s = raw_s.clamp(0.0, dur);
+            let e = raw_e.clamp((s + MIN_RANGE_GAP_SECS).min(dur), dur);
+            st.start = s;
+            st.end = e;
+            (s, e)
+        };
+        self.area.queue_draw();
+        Some(prev)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.state.borrow().undo.is_empty()
+    }
+
+    pub fn is_trimmed(&self) -> bool {
+        let st = self.state.borrow();
+        is_range_trimmed(st.start, st.end, st.duration)
     }
 
     pub fn range(&self) -> (f64, f64) {
@@ -718,6 +817,8 @@ mod tests {
             end,
             dragging: None,
             hover: HoverTarget::None,
+            undo: TrimUndoStack::new(),
+            pending_drag_snapshot: None,
             waveform: Vec::new(),
             filmstrip: Vec::new(),
             backdrop_cache: None,
@@ -769,5 +870,38 @@ mod tests {
         let sx = st.time_to_x(0.0, 620.0);
         assert_eq!(st.hit_test_handle(sx + 4.0, 620.0), Some(DragTarget::End));
         assert_eq!(st.hit_test_handle(sx - 4.0, 620.0), Some(DragTarget::Start));
+    }
+
+    #[test]
+    fn trim_undo_stack_deduplicates_and_caps_at_16() {
+        let mut stack = TrimUndoStack::new();
+        assert!(stack.is_empty());
+        assert_eq!(stack.pop(), None);
+
+        stack.push((0.0, 60.0));
+        stack.push((0.0, 60.0)); // duplicate ignored
+        stack.push((f64::NAN, 60.0)); // invalid ignored
+        assert_eq!(stack.len(), 1);
+
+        for i in 1..=20 {
+            stack.push((f64::from(i), 60.0));
+        }
+        assert_eq!(stack.len(), MAX_TRIM_UNDO_STEPS);
+        assert_eq!(stack.pop(), Some((20.0, 60.0)));
+        // Oldest entries (0..=4) were evicted; last remaining should be 5.0
+        let mut last = None;
+        while let Some(v) = stack.pop() {
+            last = Some(v);
+        }
+        assert_eq!(last, Some((5.0, 60.0)));
+    }
+
+    #[test]
+    fn is_range_trimmed_detects_active_trim() {
+        assert!(!is_range_trimmed(0.0, 60.0, 60.0));
+        assert!(!is_range_trimmed(0.04, 59.96, 60.0));
+        assert!(is_range_trimmed(0.5, 60.0, 60.0));
+        assert!(is_range_trimmed(0.0, 59.0, 60.0));
+        assert!(!is_range_trimmed(0.0, 0.0, 0.0));
     }
 }

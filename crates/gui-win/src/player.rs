@@ -97,6 +97,7 @@ pub struct EmbeddedPlayer {
     duration: f64,
     audio_stream_count: usize,
     position: f64,
+    play_bounds: Option<(f64, f64)>,
     paused: bool,
     speed: f64,
     muted: bool,
@@ -144,6 +145,7 @@ impl EmbeddedPlayer {
             duration: duration.max(0.0),
             audio_stream_count,
             position: 0.0,
+            play_bounds: Some((0.0, duration.max(0.0))),
             paused: false,
             speed: 1.0,
             muted: false,
@@ -169,6 +171,34 @@ impl EmbeddedPlayer {
 
     pub fn set_path(&mut self, path: PathBuf) {
         self.path = path;
+    }
+
+    pub fn set_play_bounds(&mut self, start: f64, end: f64) {
+        let dur = self.duration.max(0.0);
+        let s = start.clamp(0.0, dur);
+        let e = end.clamp(s, dur);
+        self.play_bounds = Some((s, e));
+    }
+
+    fn effective_bounds(&self) -> (f64, f64) {
+        let dur = self.duration.max(0.0);
+        match self.play_bounds {
+            Some((s, e)) => {
+                let start = s.clamp(0.0, dur);
+                let end = e.clamp(start, dur);
+                (start, end)
+            }
+            None => (0.0, dur),
+        }
+    }
+
+    pub fn pause_at(&mut self, pos: f64) {
+        let clamped = pos.clamp(0.0, self.duration.max(0.0));
+        self.position = clamped;
+        self.clock_pos = clamped;
+        self.clock_anchor = Instant::now();
+        self.paused = true;
+        self.restart_stream(clamped, false, false);
     }
 
     /// Önizleme çözünürlüğünü görünüm alanına göre `640x360..=1280x720` aralığında günceller.
@@ -210,10 +240,6 @@ impl EmbeddedPlayer {
         self.volume
     }
 
-    pub fn speed(&self) -> f64 {
-        self.speed
-    }
-
     fn has_active_audio(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.has_audio)
     }
@@ -224,11 +250,16 @@ impl EmbeddedPlayer {
             self.stop_session();
             self.restart_stream(self.position, false, false);
         } else {
-            if self.duration.is_finite()
+            let (trim_start, trim_end) = self.effective_bounds();
+            if trim_end > trim_start + 0.05
+                && (self.position < trim_start - 0.05 || self.position >= trim_end - 0.05)
+            {
+                self.position = trim_start;
+            } else if self.duration.is_finite()
                 && self.duration > 0.2
                 && self.position >= self.duration - 0.1
             {
-                self.position = 0.0;
+                self.position = trim_start;
             }
             self.clock_anchor = Instant::now();
             self.clock_pos = self.position;
@@ -308,10 +339,17 @@ impl EmbeddedPlayer {
         }
 
         if !self.paused {
+            let (trim_start, trim_end) = self.effective_bounds();
+            let bound_end = if trim_end > trim_start {
+                trim_end
+            } else {
+                self.duration.max(0.0)
+            };
             let elapsed = self.clock_anchor.elapsed().as_secs_f64() * self.speed;
-            let next = (self.clock_pos + elapsed).min(self.duration.max(0.0));
+            let next = (self.clock_pos + elapsed).min(bound_end);
             self.position = next;
-            if self.duration > 0.0 && next >= self.duration {
+            if bound_end > 0.0 && next >= bound_end {
+                self.position = bound_end;
                 self.paused = true;
                 self.stop_session();
             } else {

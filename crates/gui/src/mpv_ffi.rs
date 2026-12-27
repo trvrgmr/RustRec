@@ -225,11 +225,42 @@ pub struct MpvPlayer {
     cached_paused: Cell<bool>,
 }
 
+pub(crate) const TRIM_BOUND_EPSILON: f64 = 0.05;
+
 pub(crate) fn should_restart_from_beginning(position: f64, duration: f64) -> bool {
     duration.is_finite()
         && position.is_finite()
         && duration > 0.2
         && position >= duration - 0.15
+}
+
+/// Duraklatılmışken oynatma başlatıldığında kırpma başlangıcına atlanıp atlanmayacağını döndürür.
+pub(crate) fn play_start_seek_target(
+    position: f64,
+    trim_start: f64,
+    trim_end: f64,
+) -> Option<f64> {
+    if !position.is_finite() || !trim_start.is_finite() || !trim_end.is_finite() {
+        return None;
+    }
+    if trim_end <= trim_start {
+        return None;
+    }
+    if position < trim_start - TRIM_BOUND_EPSILON || position >= trim_end - TRIM_BOUND_EPSILON {
+        Some(trim_start.max(0.0))
+    } else {
+        None
+    }
+}
+
+/// Oynatma sürerken konum kırpma bitişine ulaştıysa (veya geçtiyse) duraklatma gerektiğini belirtir.
+/// Başa sarma yapılmaz (A-B döngü yok).
+pub(crate) fn should_pause_at_trim_end(position: f64, paused: bool, trim_end: f64) -> bool {
+    !paused
+        && position.is_finite()
+        && trim_end.is_finite()
+        && trim_end > 0.0
+        && position >= trim_end
 }
 
 impl MpvPlayer {
@@ -491,10 +522,24 @@ impl MpvPlayer {
         self.cached_paused.get()
     }
 
-    pub fn toggle_pause(&self) -> bool {
+    pub fn toggle_pause_in_range(&self, trim_start: f64, trim_end: f64) -> bool {
         let next = !self.is_paused();
-        if !next && should_restart_from_beginning(self.cached_time_pos.get(), self.cached_duration.get()) {
-            self.seek_absolute(0.0);
+        if !next {
+            if let Some(target) =
+                play_start_seek_target(self.cached_time_pos.get(), trim_start, trim_end)
+            {
+                self.seek_absolute(target);
+            } else if should_restart_from_beginning(
+                self.cached_time_pos.get(),
+                self.cached_duration.get(),
+            ) {
+                let start = if trim_start.is_finite() {
+                    trim_start.max(0.0)
+                } else {
+                    0.0
+                };
+                self.seek_absolute(start);
+            }
         }
         self.set_pause(next);
         next
@@ -740,5 +785,37 @@ mod tests {
         assert!(!should_restart_from_beginning(0.0, 0.0));
         assert!(!should_restart_from_beginning(f64::NAN, 10.0));
         assert!(!should_restart_from_beginning(10.0, f64::NAN));
+    }
+
+    #[test]
+    fn play_start_seek_target_respects_trim_bounds() {
+        // Kırpma aralığının öncesinde -> trim_start'a atla
+        assert_eq!(play_start_seek_target(2.0, 10.0, 25.0), Some(10.0));
+        // Kırpma aralığının bitişine çok yakın veya sonrasında -> trim_start'a atla
+        assert_eq!(play_start_seek_target(24.96, 10.0, 25.0), Some(10.0));
+        assert_eq!(play_start_seek_target(25.0, 10.0, 25.0), Some(10.0));
+        assert_eq!(play_start_seek_target(30.0, 10.0, 25.0), Some(10.0));
+        // Aralık içinde -> mevcut konumdan devam et
+        assert_eq!(play_start_seek_target(10.0, 10.0, 25.0), None);
+        assert_eq!(play_start_seek_target(9.98, 10.0, 25.0), None);
+        assert_eq!(play_start_seek_target(17.5, 10.0, 25.0), None);
+        assert_eq!(play_start_seek_target(24.90, 10.0, 25.0), None);
+        // Geçersiz / boş aralıklar -> güvenli None
+        assert_eq!(play_start_seek_target(f64::NAN, 10.0, 25.0), None);
+        assert_eq!(play_start_seek_target(5.0, 10.0, 10.0), None);
+        assert_eq!(play_start_seek_target(5.0, 20.0, 10.0), None);
+    }
+
+    #[test]
+    fn should_pause_at_trim_end_stops_without_looping() {
+        assert!(should_pause_at_trim_end(25.0, false, 25.0));
+        assert!(should_pause_at_trim_end(25.4, false, 25.0));
+        assert!(!should_pause_at_trim_end(24.99, false, 25.0));
+        // Zaten duraklatılmışsa tekrar tetikleme (kullanıcı elle sonrasına kaydırabilir)
+        assert!(!should_pause_at_trim_end(30.0, true, 25.0));
+        // Geçersiz değerler
+        assert!(!should_pause_at_trim_end(f64::NAN, false, 25.0));
+        assert!(!should_pause_at_trim_end(5.0, false, 0.0));
+        assert!(!should_pause_at_trim_end(5.0, false, f64::INFINITY));
     }
 }

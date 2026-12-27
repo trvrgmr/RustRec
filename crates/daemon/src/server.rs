@@ -146,9 +146,24 @@ where
     let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
     let mut line = String::new();
 
-    let n = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut line))
-        .await
-        .map_err(|_| DaemonError::IpcProtocol("IPC istemci okuma zaman aşımı".to_string()))??;
+    let n = match tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+            let payload = IpcResponse::Error {
+                message: "Geçersiz UTF-8 IPC isteği".to_string(),
+            }
+            .to_json_line()?;
+            let _ =
+                tokio::time::timeout(IPC_IO_TIMEOUT, write_half.write_all(payload.as_bytes())).await;
+            return Ok(());
+        }
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            return Err(DaemonError::IpcProtocol(
+                "IPC istemci okuma zaman aşımı".to_string(),
+            ));
+        }
+    };
     if n == 0 {
         return Ok(());
     }

@@ -2,6 +2,7 @@
 
 pub mod discord;
 pub mod error;
+pub mod export_extra;
 pub mod library;
 pub mod probe;
 pub mod progress;
@@ -16,6 +17,10 @@ pub use discord::{
     DiscordEncodingPlan, DiscordExportRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
 };
 pub use error::MediaError;
+pub use export_extra::{
+    build_audio_only_args, build_gif_args, capture_frame_png, export_audio_only, export_gif,
+    suggest_export_path, AudioOnlyExportRequest, AudioOnlyFormat, GifExportRequest,
+};
 pub use library::{
     compute_clips_dir_fingerprint, delete_clip_caches, ingest_raw_clip, load_clip_metadata,
     metadata_dir_for, move_file_safely, prune_orphaned_caches, rename_clip, sanitize_clip_stem,
@@ -29,8 +34,9 @@ pub use thumbnail::{
 };
 pub use trim::{
     build_mixed_audio_filter, build_trim_args, editable_audio_indices, is_combined_audio_track,
-    suggest_trimmed_output_path, trim_video, validate_trim_range, AudioChannelMix, AudioExportMode,
-    TrimMode, TrimRequest, COMBINED_AUDIO_TRACK_TITLE,
+    suggest_trimmed_output_path, trim_video, validate_trim_range, AspectCrop, AudioChannelMix,
+    AudioExportMode, ExportContainer, ExportFps, ExportQuality, ExportResolution, TrimMode,
+    TrimRequest, VideoEditOptions, COMBINED_AUDIO_TRACK_TITLE,
 };
 pub use waveform::{
     compute_peaks_from_pcm_s16le, extract_filmstrip_frames, extract_filmstrip_sprite,

@@ -10,6 +10,7 @@ const TRACK_H: f32 = 52.0;
 const HANDLE_W: f32 = 7.0;
 const HANDLE_HIT_PX: f32 = 12.0;
 const MIN_GAP_SECS: f64 = 0.25;
+const MAX_UNDO_STEPS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragKind {
@@ -18,9 +19,16 @@ enum DragKind {
     Playhead,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrimHandle {
+    Start,
+    End,
+}
+
 pub struct TimelineAction {
     pub seek: Option<(f64, bool)>,
     pub range_changed: bool,
+    pub trim_drag_finished: Option<TrimHandle>,
 }
 
 pub struct TrimTimeline {
@@ -31,6 +39,8 @@ pub struct TrimTimeline {
     waveform: Vec<f32>,
     filmstrip: Vec<egui::TextureHandle>,
     dragging: Option<DragKind>,
+    drag_start_range: Option<(f64, f64)>,
+    undo_stack: Vec<(f64, f64)>,
     last_drag_seek: Option<Instant>,
 }
 
@@ -45,6 +55,8 @@ impl TrimTimeline {
             waveform: Vec::new(),
             filmstrip: Vec::new(),
             dragging: None,
+            drag_start_range: None,
+            undo_stack: Vec::new(),
             last_drag_seek: None,
         }
     }
@@ -74,14 +86,69 @@ impl TrimTimeline {
         self.filmstrip.clear();
     }
 
-    pub fn set_in_at_playhead(&mut self) {
-        let max_s = (self.end - MIN_GAP_SECS).max(0.0);
-        self.start = self.position.clamp(0.0, max_s);
+    fn push_undo(&mut self, prev: (f64, f64)) {
+        if let Some(&last) = self.undo_stack.last() {
+            if (last.0 - prev.0).abs() <= 0.001 && (last.1 - prev.1).abs() <= 0.001 {
+                return;
+            }
+        }
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(prev);
     }
 
-    pub fn set_out_at_playhead(&mut self) {
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn is_trimmed(&self) -> bool {
+        self.start > 0.05 || (self.duration > 0.0 && self.end < self.duration - 0.05)
+    }
+
+    pub fn undo_trim(&mut self) -> bool {
+        let Some((s, e)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let dur = self.duration.max(0.0);
+        self.start = s.clamp(0.0, dur);
+        self.end = e.clamp(self.start, dur);
+        true
+    }
+
+    pub fn reset_trim(&mut self) -> bool {
+        if !self.is_trimmed() {
+            return false;
+        }
+        let prev = (self.start, self.end);
+        self.push_undo(prev);
+        self.start = 0.0;
+        self.end = self.duration.max(0.0);
+        true
+    }
+
+    pub fn set_in_at_playhead(&mut self) -> bool {
+        let max_s = (self.end - MIN_GAP_SECS).max(0.0);
+        let next = self.position.clamp(0.0, max_s);
+        if (next - self.start).abs() <= 0.001 {
+            return false;
+        }
+        let prev = (self.start, self.end);
+        self.push_undo(prev);
+        self.start = next;
+        true
+    }
+
+    pub fn set_out_at_playhead(&mut self) -> bool {
         let min_e = (self.start + MIN_GAP_SECS).min(self.duration);
-        self.end = self.position.clamp(min_e, self.duration);
+        let next = self.position.clamp(min_e, self.duration);
+        if (next - self.end).abs() <= 0.001 {
+            return false;
+        }
+        let prev = (self.start, self.end);
+        self.push_undo(prev);
+        self.end = next;
+        true
     }
 
     fn time_to_x(&self, rect: Rect, t: f64) -> f32 {
@@ -125,6 +192,7 @@ impl TrimTimeline {
         let mut action = TimelineAction {
             seek: None,
             range_changed: false,
+            trim_drag_finished: None,
         };
 
         let desired = Vec2::new(ui.available_width(), TRACK_H + 12.0);
@@ -242,12 +310,15 @@ impl TrimTimeline {
                 match self.hit_test_handle(pos.x, sx, ex) {
                     Some(DragKind::Start) => {
                         self.dragging = Some(DragKind::Start);
+                        self.drag_start_range = Some((self.start, self.end));
                     }
                     Some(DragKind::End) => {
                         self.dragging = Some(DragKind::End);
+                        self.drag_start_range = Some((self.start, self.end));
                     }
                     _ => {
                         self.dragging = Some(DragKind::Playhead);
+                        self.drag_start_range = None;
                         let t = self.x_to_time(rect, pos.x);
                         self.position = t;
                         self.last_drag_seek = Some(Instant::now());
@@ -284,8 +355,31 @@ impl TrimTimeline {
                 }
             }
         } else if response.drag_stopped() {
-            if self.dragging == Some(DragKind::Playhead) {
-                action.seek = Some((self.position, true));
+            match self.dragging {
+                Some(DragKind::Playhead) => {
+                    action.seek = Some((self.position, true));
+                }
+                Some(DragKind::Start) => {
+                    if let Some(prev) = self.drag_start_range.take() {
+                        if (prev.0 - self.start).abs() > 0.001
+                            || (prev.1 - self.end).abs() > 0.001
+                        {
+                            self.push_undo(prev);
+                            action.trim_drag_finished = Some(TrimHandle::Start);
+                        }
+                    }
+                }
+                Some(DragKind::End) => {
+                    if let Some(prev) = self.drag_start_range.take() {
+                        if (prev.0 - self.start).abs() > 0.001
+                            || (prev.1 - self.end).abs() > 0.001
+                        {
+                            self.push_undo(prev);
+                            action.trim_drag_finished = Some(TrimHandle::End);
+                        }
+                    }
+                }
+                None => {}
             }
             self.dragging = None;
         } else if response.clicked() {

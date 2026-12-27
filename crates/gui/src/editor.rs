@@ -16,19 +16,22 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::*;
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
-    cleanup_stale_discord_exports, discord_temp_dir, export_for_discord, extract_filmstrip_frames,
-    extract_waveform_peaks, filmstrip_cache_dir, prepare_one_off_discord_output,
-    remove_one_off_discord_export, rename_clip, suggest_trimmed_output_path, trim_video,
-    update_clip_metadata, waveform_cache_dir, AudioChannelMix, AudioExportMode,
-    DiscordExportRequest, TrimMode, TrimRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
-    DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
+    capture_frame_png, cleanup_stale_discord_exports, discord_temp_dir, export_audio_only,
+    export_for_discord, export_gif, extract_filmstrip_frames, extract_waveform_peaks,
+    filmstrip_cache_dir, prepare_one_off_discord_output, remove_one_off_discord_export,
+    rename_clip, suggest_export_path, suggest_trimmed_output_path, trim_video,
+    update_clip_metadata, waveform_cache_dir, AspectCrop, AudioChannelMix, AudioExportMode,
+    AudioOnlyExportRequest, AudioOnlyFormat, DiscordExportRequest, ExportContainer, ExportFps,
+    ExportQuality, ExportResolution, GifExportRequest, TrimMode, TrimRequest, VideoEditOptions,
+    DEFAULT_DISCORD_TEMP_MAX_AGE, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
 };
 
 use crate::filter::{clip_display_title, format_size};
 use crate::gallery::{open_with_mpv, reveal_in_file_manager};
-use crate::mpv_ffi::MpvPlayer;
+use crate::mpv_ffi::{should_pause_at_trim_end, MpvPlayer};
 use crate::timeline::TrimTimeline;
 
 pub const EDITOR_CSS: &str = include_str!("editor.css");
@@ -131,6 +134,7 @@ fn is_inside_popover(widget: &gtk4::Widget) -> bool {
 enum ExportKind {
     LibraryTrim,
     OneOffDiscord,
+    ExternalSave,
 }
 
 enum ExportMsg {
@@ -146,6 +150,191 @@ enum ExportMsg {
 
 type ExportJob = Box<dyn FnOnce(Arc<AtomicBool>, mpsc::Sender<ExportMsg>) + Send>;
 type ExportLauncher = Rc<dyn Fn(String, ExportJob)>;
+
+const SPEED_VALUES: [f64; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportPreset {
+    StandardMp4,
+    Shorts9x16,
+    Gif,
+    Audio,
+    WebM,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RectF {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Video çerçevesi içinde (letterbox/pillarbox dikkate alarak) aktif kadraj rehber dikdörtgenini hesaplar.
+fn crop_guide_rect(
+    view_w: f64,
+    view_h: f64,
+    src_w: u32,
+    src_h: u32,
+    crop: AspectCrop,
+) -> Option<(RectF, RectF)> {
+    if crop == AspectCrop::Original
+        || !view_w.is_finite()
+        || !view_h.is_finite()
+        || view_w <= 2.0
+        || view_h <= 2.0
+    {
+        return None;
+    }
+    let src_aspect = if src_w > 0 && src_h > 0 {
+        f64::from(src_w) / f64::from(src_h)
+    } else {
+        16.0 / 9.0
+    };
+    let view_aspect = view_w / view_h;
+    let (vid_w, vid_h) = if view_aspect > src_aspect {
+        (view_h * src_aspect, view_h)
+    } else {
+        (view_w, view_w / src_aspect)
+    };
+    let vid_x = (view_w - vid_w) * 0.5;
+    let vid_y = (view_h - vid_h) * 0.5;
+    let video_rect = RectF {
+        x: vid_x,
+        y: vid_y,
+        w: vid_w,
+        h: vid_h,
+    };
+
+    let target_aspect = match crop {
+        AspectCrop::Original => return None,
+        AspectCrop::Portrait9x16 => 9.0 / 16.0,
+        AspectCrop::Square1x1 => 1.0,
+    };
+    let (crop_w, crop_h) = if vid_w / vid_h > target_aspect {
+        (vid_h * target_aspect, vid_h)
+    } else {
+        (vid_w, vid_w / target_aspect)
+    };
+    let crop_rect = RectF {
+        x: vid_x + (vid_w - crop_w) * 0.5,
+        y: vid_y + (vid_h - crop_h) * 0.5,
+        w: crop_w,
+        h: crop_h,
+    };
+    Some((video_rect, crop_rect))
+}
+
+fn speed_index_for_value(speed: f64) -> usize {
+    SPEED_VALUES
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a - speed).abs()).total_cmp(&((*b - speed).abs())))
+        .map(|(i, _)| i)
+        .unwrap_or(2)
+}
+
+fn format_speed_label(speed: f64) -> String {
+    if (speed - 0.75).abs() < 0.01 {
+        "0.75×".to_string()
+    } else if (speed - 1.5).abs() < 0.01 {
+        "1.5×".to_string()
+    } else if (speed - 0.5).abs() < 0.01 {
+        "0.5×".to_string()
+    } else if (speed - 2.0).abs() < 0.01 {
+        "2×".to_string()
+    } else {
+        "1×".to_string()
+    }
+}
+
+fn format_export_summary(
+    start_secs: f64,
+    end_secs: f64,
+    speed: f64,
+    crop: AspectCrop,
+    fade_secs: f64,
+    normalize_audio: bool,
+    include_crop: bool,
+) -> String {
+    let raw_dur = (end_secs - start_secs).max(0.0);
+    let safe_speed = if speed.is_finite() {
+        speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let out_dur = raw_dur / safe_speed;
+    let mut parts = vec![if (safe_speed - 1.0).abs() > 0.01 {
+        format!(
+            "Aralık: {} – {} ({raw_dur:.1} sn → {out_dur:.1} sn)",
+            format_editor_time(start_secs),
+            format_editor_time(end_secs)
+        )
+    } else {
+        format!(
+            "Aralık: {} – {} ({raw_dur:.1} sn)",
+            format_editor_time(start_secs),
+            format_editor_time(end_secs)
+        )
+    }];
+    if (safe_speed - 1.0).abs() > 0.01 {
+        parts.push(format_speed_label(safe_speed));
+    }
+    if include_crop {
+        match crop {
+            AspectCrop::Original => {}
+            AspectCrop::Portrait9x16 => parts.push("9:16".to_string()),
+            AspectCrop::Square1x1 => parts.push("1:1".to_string()),
+        }
+    }
+    if fade_secs > 0.05 {
+        if (fade_secs - fade_secs.round()).abs() < 0.05 {
+            parts.push(format!("Geçiş {:.0} sn", fade_secs.round()));
+        } else {
+            parts.push(format!("Geçiş {fade_secs:.1} sn"));
+        }
+    }
+    if normalize_audio {
+        parts.push("Ses Dengele".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn make_seg_pills<T: Copy + PartialEq + 'static>(
+    options: &[(T, &str)],
+    initial: T,
+    on_change: Rc<dyn Fn(T)>,
+) -> (gtk4::Box, Vec<(T, gtk4::ToggleButton)>) {
+    let seg_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(2)
+        .css_classes(["editor-seg-box"])
+        .valign(gtk4::Align::Center)
+        .build();
+    let mut group_head: Option<gtk4::ToggleButton> = None;
+    let mut buttons = Vec::with_capacity(options.len());
+    for &(val, label) in options {
+        let btn = gtk4::ToggleButton::builder()
+            .label(label)
+            .css_classes(["editor-seg-btn"])
+            .active(val == initial)
+            .build();
+        if let Some(ref head) = group_head {
+            btn.set_group(Some(head));
+        } else {
+            group_head = Some(btn.clone());
+        }
+        let cb = Rc::clone(&on_change);
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                cb(val);
+            }
+        });
+        seg_box.append(&btn);
+        buttons.push((val, btn));
+    }
+    (seg_box, buttons)
+}
 
 pub fn build_editor_view(
     clip: &ClipMetadata,
@@ -175,6 +364,7 @@ pub fn build_editor_view(
     let audio_count = clip.audio_streams.len();
     let editable_indices = rustrec_media::editable_audio_indices(&clip.audio_streams);
     let clip_state: Rc<RefCell<ClipMetadata>> = Rc::new(RefCell::new(clip.clone()));
+    let edit_state: Rc<RefCell<VideoEditOptions>> = Rc::new(RefCell::new(VideoEditOptions::default()));
     let mixer_state: Rc<RefCell<Vec<AudioChannelMix>>> = Rc::new(RefCell::new(
         editable_indices
             .iter()
@@ -227,7 +417,64 @@ pub fn build_editor_view(
         .css_classes(["editor-ctrl-btn"])
         .build();
 
-    if player_cell.borrow().is_some() {
+    // Kadraj önizleme kılavuzu (9:16 / 1:1 seçiliyken etkileşimsiz overlay)
+    let crop_guide_area = gtk4::DrawingArea::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .visible(false)
+        .build();
+    crop_guide_area.set_can_target(false);
+    crop_guide_area.set_focusable(false);
+    {
+        let edit_state = Rc::clone(&edit_state);
+        let clip_state = Rc::clone(&clip_state);
+        crop_guide_area.set_draw_func(move |_, cr, width, height| {
+            let crop = edit_state.borrow().aspect_crop;
+            let (src_w, src_h) = {
+                let c = clip_state.borrow();
+                (c.width, c.height)
+            };
+            let Some((vid, guide)) =
+                crop_guide_rect(f64::from(width), f64::from(height), src_w, src_h, crop)
+            else {
+                return;
+            };
+
+            // Kırpılacak dış yan/üst-alt bölgeleri hafifçe karart
+            cr.set_source_rgba(0.03, 0.04, 0.06, 0.56);
+            if guide.x > vid.x {
+                cr.rectangle(vid.x, vid.y, guide.x - vid.x, vid.h);
+            }
+            if guide.x + guide.w < vid.x + vid.w {
+                cr.rectangle(
+                    guide.x + guide.w,
+                    vid.y,
+                    (vid.x + vid.w) - (guide.x + guide.w),
+                    vid.h,
+                );
+            }
+            if guide.y > vid.y {
+                cr.rectangle(guide.x, vid.y, guide.w, guide.y - vid.y);
+            }
+            if guide.y + guide.h < vid.y + vid.h {
+                cr.rectangle(
+                    guide.x,
+                    guide.y + guide.h,
+                    guide.w,
+                    (vid.y + vid.h) - (guide.y + guide.h),
+                );
+            }
+            let _ = cr.fill();
+
+            // İnce #2dd4bf seçim çerçevesi
+            cr.set_source_rgba(0.176, 0.831, 0.749, 0.85);
+            cr.set_line_width(1.5);
+            cr.rectangle(guide.x + 0.75, guide.y + 0.75, (guide.w - 1.5).max(1.0), (guide.h - 1.5).max(1.0));
+            let _ = cr.stroke();
+        });
+    }
+
+    let gl_area_opt: Option<gtk4::GLArea> = if player_cell.borrow().is_some() {
         let gl_area = gtk4::GLArea::builder()
             .hexpand(true)
             .vexpand(true)
@@ -298,27 +545,14 @@ pub fn build_editor_view(
             });
         }
 
-        // Video alanına tıklayınca oynat/duraklat
-        {
-            let click = gtk4::GestureClick::new();
-            let player_cell = Rc::clone(&player_cell);
-            let play_btn_ref = play_pause_btn.clone();
-            click.connect_released(move |_, n_press, _, _| {
-                if n_press == 1 {
-                    if let Some(player) = player_cell.borrow().as_ref() {
-                        let paused = player.toggle_pause();
-                        play_btn_ref.set_icon_name(if paused {
-                            "media-playback-start-symbolic"
-                        } else {
-                            "media-playback-pause-symbolic"
-                        });
-                    }
-                }
-            });
-            gl_area.add_controller(click);
-        }
-
-        stage_box.append(&gl_area);
+        let video_overlay = gtk4::Overlay::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&gl_area)
+            .build();
+        video_overlay.add_overlay(&crop_guide_area);
+        stage_box.append(&video_overlay);
+        Some(gl_area)
     } else {
         let fallback = adw::StatusPage::builder()
             .icon_name("video-x-generic-symbolic")
@@ -327,7 +561,8 @@ pub fn build_editor_view(
             .vexpand(true)
             .build();
         stage_box.append(&fallback);
-    }
+        None
+    };
 
     left_col.append(&stage_box);
 
@@ -365,6 +600,50 @@ pub fn build_editor_view(
         .css_classes(["editor-range-pill"])
         .build();
 
+    let undo_btn = gtk4::Button::builder()
+        .label("Geri Al")
+        .tooltip_text("Son kırpma değişikliğini geri al (Ctrl+Z)")
+        .valign(gtk4::Align::Center)
+        .visible(false)
+        .css_classes(["editor-subtle-btn"])
+        .build();
+    let reset_btn = gtk4::Button::builder()
+        .label("Sıfırla")
+        .tooltip_text("Kırpma aralığını tam klibe sıfırla")
+        .valign(gtk4::Align::Center)
+        .visible(false)
+        .css_classes(["editor-subtle-btn"])
+        .build();
+
+    let timeline_cell: Rc<RefCell<Option<TrimTimeline>>> = Rc::new(RefCell::new(None));
+    let sync_range_ui: Rc<dyn Fn(f64, f64)> = {
+        let range_lbl_update = range_pill_lbl.clone();
+        let undo_btn = undo_btn.clone();
+        let reset_btn = reset_btn.clone();
+        let timeline_cell = Rc::clone(&timeline_cell);
+        let player_cell = Rc::clone(&player_cell);
+        let cur_time_lbl = cur_time_lbl.clone();
+        let play_pause_btn = play_pause_btn.clone();
+        Rc::new(move |s: f64, e: f64| {
+            range_lbl_update.set_label(&format_range_summary(s, e));
+            if let Some(tl) = timeline_cell.borrow().as_ref() {
+                undo_btn.set_visible(tl.can_undo());
+                reset_btn.set_visible(tl.is_trimmed());
+            }
+            if let Some(player) = player_cell.borrow().as_ref() {
+                if should_pause_at_trim_end(player.time_pos(), player.is_paused(), e) {
+                    player.set_pause(true);
+                    player.seek_absolute(e);
+                    if let Some(tl) = timeline_cell.borrow().as_ref() {
+                        tl.set_position(e);
+                    }
+                    cur_time_lbl.set_label(&format_editor_time(e));
+                    play_pause_btn.set_icon_name("media-playback-start-symbolic");
+                }
+            }
+        })
+    };
+
     let timeline_seek_player = Rc::clone(&player_cell);
     let cur_time_seek = cur_time_lbl.clone();
     let on_seek: Rc<dyn Fn(f64, bool)> = Rc::new(move |secs: f64, exact: bool| {
@@ -378,12 +657,43 @@ pub fn build_editor_view(
         }
     });
 
-    let range_lbl_update = range_pill_lbl.clone();
-    let on_range_changed: Rc<dyn Fn(f64, f64)> = Rc::new(move |s: f64, e: f64| {
-        range_lbl_update.set_label(&format_range_summary(s, e));
-    });
-
+    let on_range_changed = Rc::clone(&sync_range_ui);
     let timeline = TrimTimeline::new(clip.duration_secs, on_seek, on_range_changed);
+    *timeline_cell.borrow_mut() = Some(timeline.clone());
+
+    // Kırpma sınırlarına uyan ortak oynat/duraklat yardımcısı (A-B döngü yok)
+    let toggle_play: Rc<dyn Fn()> = {
+        let player_cell = Rc::clone(&player_cell);
+        let timeline = timeline.clone();
+        let play_pause_btn = play_pause_btn.clone();
+        let cur_time_lbl = cur_time_lbl.clone();
+        Rc::new(move || {
+            if let Some(player) = player_cell.borrow().as_ref() {
+                let (ts, te) = timeline.range();
+                let paused = player.toggle_pause_in_range(ts, te);
+                let pos = player.time_pos();
+                timeline.set_position(pos);
+                cur_time_lbl.set_label(&format_editor_time(pos));
+                play_pause_btn.set_icon_name(if paused {
+                    "media-playback-start-symbolic"
+                } else {
+                    "media-playback-pause-symbolic"
+                });
+            }
+        })
+    };
+
+    // Video alanına tıklayınca kırpma sınırlarına uyarak oynat/duraklat
+    if let Some(gl_area) = gl_area_opt.as_ref() {
+        let click = gtk4::GestureClick::new();
+        let toggle_play = Rc::clone(&toggle_play);
+        click.connect_released(move |_, n_press, _, _| {
+            if n_press == 1 {
+                toggle_play();
+            }
+        });
+        gl_area.add_controller(click);
+    }
 
     // Arka planda ses dalga formu ve filmstrip karelerini kısa gecikmeyle yükle
     // (libmpv ilk video karesini CPU çekişmesi olmadan anında çizer)
@@ -439,16 +749,9 @@ pub fn build_editor_view(
         .build();
 
     {
-        let player_cell = Rc::clone(&player_cell);
-        play_pause_btn.connect_clicked(move |btn| {
-            if let Some(player) = player_cell.borrow().as_ref() {
-                let paused = player.toggle_pause();
-                btn.set_icon_name(if paused {
-                    "media-playback-start-symbolic"
-                } else {
-                    "media-playback-pause-symbolic"
-                });
-            }
+        let toggle_play = Rc::clone(&toggle_play);
+        play_pause_btn.connect_clicked(move |_| {
+            toggle_play();
         });
     }
     controls_row.append(&play_pause_btn);
@@ -501,31 +804,64 @@ pub fn build_editor_view(
     controls_row.append(&mute_btn);
     controls_row.append(&vol_scale);
 
-    // Oynatma hızı seçici (0.5× / 1× / 1.5× / 2×)
-    const SPEED_VALUES: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
-    let speed_model = gtk4::StringList::new(&["0.5×", "1×", "1.5×", "2×"]);
+    // Oynatma hızı seçici (0.5× / 0.75× / 1× / 1.5× / 2×)
+    let speed_model = gtk4::StringList::new(&["0.5×", "0.75×", "1×", "1.5×", "2×"]);
     let speed_dd = gtk4::DropDown::builder()
         .model(&speed_model)
-        .selected(1)
-        .tooltip_text("Oynatma hızı")
+        .selected(2)
+        .tooltip_text("Oynatma ve dışa aktarma hızı")
         .valign(gtk4::Align::Center)
         .css_classes(["editor-speed-dd"])
         .build();
-    {
+    let speed_syncing = Rc::new(Cell::new(false));
+    let speed_pill_buttons: Rc<RefCell<Vec<(usize, gtk4::ToggleButton)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let apply_speed: Rc<dyn Fn(f64)> = {
         let player_cell = Rc::clone(&player_cell);
+        let edit_state = Rc::clone(&edit_state);
+        let speed_dd = speed_dd.clone();
+        let speed_pill_buttons = Rc::clone(&speed_pill_buttons);
+        let speed_syncing = Rc::clone(&speed_syncing);
+        Rc::new(move |speed: f64| {
+            if speed_syncing.get() {
+                return;
+            }
+            speed_syncing.set(true);
+            let clamped = if speed.is_finite() {
+                speed.clamp(0.5, 2.0)
+            } else {
+                1.0
+            };
+            let idx = speed_index_for_value(clamped);
+            edit_state.borrow_mut().speed = SPEED_VALUES[idx];
+            if let Some(player) = player_cell.borrow().as_ref() {
+                player.set_speed(SPEED_VALUES[idx]);
+            }
+            if speed_dd.selected() as usize != idx {
+                speed_dd.set_selected(idx as u32);
+            }
+            for (btn_idx, btn) in speed_pill_buttons.borrow().iter() {
+                let want = *btn_idx == idx;
+                if btn.is_active() != want {
+                    btn.set_active(want);
+                }
+            }
+            speed_syncing.set(false);
+        })
+    };
+    {
+        let apply_speed = Rc::clone(&apply_speed);
         speed_dd.connect_selected_notify(move |dd| {
             let speed = SPEED_VALUES
                 .get(dd.selected() as usize)
                 .copied()
                 .unwrap_or(1.0);
-            if let Some(player) = player_cell.borrow().as_ref() {
-                player.set_speed(speed);
-            }
+            apply_speed(speed);
         });
     }
     controls_row.append(&speed_dd);
 
-    // Hızlı kırpma işaretçileri `[` ve `]` + aralık rozeti
+    // Hızlı kırpma işaretçileri `[` ve `]` + aralık rozeti + ince Geri Al / Sıfırla
     let set_in_btn = gtk4::Button::builder()
         .label("[")
         .tooltip_text("Başlangıcı bu ana ayarla (I)")
@@ -537,10 +873,20 @@ pub fn build_editor_view(
         .css_classes(["editor-marker-btn"])
         .build();
 
+    let do_undo_trim: Rc<dyn Fn()> = {
+        let timeline_undo = timeline.clone();
+        let sync_range_ui = Rc::clone(&sync_range_ui);
+        Rc::new(move || {
+            if let Some((s, e)) = timeline_undo.undo_range() {
+                sync_range_ui(s, e);
+            }
+        })
+    };
+
     {
         let player_cell = Rc::clone(&player_cell);
         let timeline_in = timeline.clone();
-        let range_lbl_in = range_pill_lbl.clone();
+        let sync_range_ui = Rc::clone(&sync_range_ui);
         set_in_btn.connect_clicked(move |_| {
             let pos = player_cell
                 .borrow()
@@ -548,15 +894,15 @@ pub fn build_editor_view(
                 .map(|p| p.time_pos())
                 .unwrap_or(0.0);
             let (_, e) = timeline_in.range();
-            timeline_in.set_range(pos, e);
+            timeline_in.set_range_with_undo(pos, e);
             let (s, e) = timeline_in.range();
-            range_lbl_in.set_label(&format_range_summary(s, e));
+            sync_range_ui(s, e);
         });
     }
     {
         let player_cell = Rc::clone(&player_cell);
         let timeline_out = timeline.clone();
-        let range_lbl_out = range_pill_lbl.clone();
+        let sync_range_ui = Rc::clone(&sync_range_ui);
         set_out_btn.connect_clicked(move |_| {
             let pos = player_cell
                 .borrow()
@@ -564,15 +910,33 @@ pub fn build_editor_view(
                 .map(|p| p.time_pos())
                 .unwrap_or_else(|| timeline_out.duration());
             let (s, _) = timeline_out.range();
-            timeline_out.set_range(s, pos);
+            timeline_out.set_range_with_undo(s, pos);
             let (s, e) = timeline_out.range();
-            range_lbl_out.set_label(&format_range_summary(s, e));
+            sync_range_ui(s, e);
+        });
+    }
+    {
+        let do_undo_trim = Rc::clone(&do_undo_trim);
+        undo_btn.connect_clicked(move |_| {
+            do_undo_trim();
+        });
+    }
+    {
+        let timeline_reset = timeline.clone();
+        let sync_range_ui = Rc::clone(&sync_range_ui);
+        reset_btn.connect_clicked(move |_| {
+            let dur = timeline_reset.duration();
+            timeline_reset.set_range_with_undo(0.0, dur);
+            let (s, e) = timeline_reset.range();
+            sync_range_ui(s, e);
         });
     }
 
     controls_row.append(&set_in_btn);
     controls_row.append(&set_out_btn);
     controls_row.append(&range_pill_lbl);
+    controls_row.append(&undo_btn);
+    controls_row.append(&reset_btn);
 
     let spacer = gtk4::Box::builder().hexpand(true).build();
     controls_row.append(&spacer);
@@ -699,7 +1063,7 @@ pub fn build_editor_view(
     }
 
     let kbd_hint = gtk4::Label::builder()
-        .label("Space: Oynat  ·  ←/→: ±1 sn (Shift: kare)  ·  I/O: Kırp  ·  M: Sessiz  ·  F: Tam Ekran  ·  Esc: Çık")
+        .label("Space: Oynat  ·  ←/→: ±1 sn (Shift: kare)  ·  I/O: Kırp  ·  Ctrl+Z: Geri Al  ·  M: Sessiz  ·  F: Tam Ekran  ·  Esc: Çık")
         .halign(gtk4::Align::Start)
         .css_classes(["editor-kbd-hint"])
         .build();
@@ -740,14 +1104,15 @@ pub fn build_editor_view(
         .css_classes(["editor-sidebar-body"])
         .build();
 
-    // --- Üst Eylem Düğmeleri ---
+    // --- Üst Eylem Düğmeleri (DIŞA AKTAR) ---
     let actions_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(10)
         .build();
+    actions_box.append(&make_section_title("DIŞA AKTAR"));
 
     let discord_btn = gtk4::Button::builder()
-        .label("Discord (<10 MB)")
+        .label("Discord (< 10 MB)")
         .hexpand(true)
         .tooltip_text("Discord için 10 MB altı tek kullanımlık MP4 hazırla (sürükle & bırak)")
         .css_classes(["editor-discord-btn"])
@@ -886,14 +1251,25 @@ pub fn build_editor_view(
     discord_card.append(&discord_card_actions);
     actions_box.append(&discord_card);
 
-    // İkincil düğme: Dışa Aktar (kırpma popover menüsü)
-    let export_menu_btn = gtk4::MenuButton::builder()
-        .label("Dışa Aktar")
-        .hexpand(true)
-        .tooltip_text("Seçili aralığı kütüphaneye dışa aktar")
-        .css_classes(["editor-export-btn"])
+    // Temiz 2'li satır: Hızlı Kırp (kayıpsız anlık) + Dışa Aktar… (modal)
+    let export_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .homogeneous(true)
         .build();
-    actions_box.append(&export_menu_btn);
+    let fast_trim_btn = gtk4::Button::builder()
+        .label("Hızlı Kırp")
+        .tooltip_text("Kayıpsız anlık kopya (hız, kadraj, geçiş ve ses dengeleme uygulanmaz)")
+        .css_classes(["editor-action-btn"])
+        .build();
+    let export_dialog_btn = gtk4::Button::builder()
+        .label("Dışa Aktar…")
+        .tooltip_text("Gelişmiş dışa aktarma seçenekleri (MP4, Shorts, GIF, Ses, WebM)")
+        .css_classes(["editor-action-primary-btn"])
+        .build();
+    export_row.append(&fast_trim_btn);
+    export_row.append(&export_dialog_btn);
+    actions_box.append(&export_row);
 
     // Satır içi ilerleme çubuğu ve İptal düğmesi (yalnızca dışa aktarırken görünür)
     let export_progress_box = gtk4::Box::builder()
@@ -941,6 +1317,157 @@ pub fn build_editor_view(
     actions_box.append(&export_progress_box);
 
     sidebar_body.append(&actions_box);
+    sidebar_body.append(&make_divider());
+
+    // --- Katlanabilir Düzenleme Bölümü (Varsayılan olarak kapalı) ---
+    let edit_card = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(6)
+        .css_classes(["editor-edit-card"])
+        .build();
+
+    // Hız pill grubu (0.5x, 0.75x, 1x, 1.5x, 2x)
+    {
+        let row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        row.append(
+            &gtk4::Label::builder()
+                .label("Hız")
+                .halign(gtk4::Align::Start)
+                .css_classes(["editor-edit-label"])
+                .build(),
+        );
+        let apply_speed_cb = Rc::clone(&apply_speed);
+        let (speed_seg, btns) = make_seg_pills(
+            &[
+                (0usize, "0.5×"),
+                (1, "0.75×"),
+                (2, "1×"),
+                (3, "1.5×"),
+                (4, "2×"),
+            ],
+            2usize,
+            Rc::new(move |idx| {
+                apply_speed_cb(SPEED_VALUES[idx]);
+            }),
+        );
+        *speed_pill_buttons.borrow_mut() = btns;
+        row.append(&speed_seg);
+        edit_card.append(&row);
+    }
+
+    // Kadraj pill grubu (Orijinal, 9:16, 1:1)
+    {
+        let row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        row.append(
+            &gtk4::Label::builder()
+                .label("Kadraj")
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .css_classes(["editor-edit-label"])
+                .build(),
+        );
+        let edit_state_c = Rc::clone(&edit_state);
+        let guide_area_c = crop_guide_area.clone();
+        let (crop_seg, _) = make_seg_pills(
+            &[
+                (AspectCrop::Original, "Orijinal"),
+                (AspectCrop::Portrait9x16, "9:16"),
+                (AspectCrop::Square1x1, "1:1"),
+            ],
+            AspectCrop::Original,
+            Rc::new(move |crop| {
+                edit_state_c.borrow_mut().aspect_crop = crop;
+                guide_area_c.set_visible(crop != AspectCrop::Original);
+                guide_area_c.queue_draw();
+            }),
+        );
+        row.append(&crop_seg);
+        edit_card.append(&row);
+    }
+
+    // Geçiş (Fade) pill grubu (Yok, 0.5 sn, 1 sn)
+    {
+        let row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        row.append(
+            &gtk4::Label::builder()
+                .label("Geçiş")
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .css_classes(["editor-edit-label"])
+                .build(),
+        );
+        let edit_state_f = Rc::clone(&edit_state);
+        let (fade_seg, _) = make_seg_pills(
+            &[(0u8, "Yok"), (1, "0.5 sn"), (2, "1 sn")],
+            0u8,
+            Rc::new(move |mode| {
+                let secs = match mode {
+                    1 => 0.5,
+                    2 => 1.0,
+                    _ => 0.0,
+                };
+                let mut e = edit_state_f.borrow_mut();
+                e.fade_in_secs = secs;
+                e.fade_out_secs = secs;
+            }),
+        );
+        row.append(&fade_seg);
+        edit_card.append(&row);
+    }
+
+    // Ses Dengele anahtarı
+    {
+        let row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        row.append(
+            &gtk4::Label::builder()
+                .label("Ses Dengele")
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .css_classes(["editor-edit-label"])
+                .build(),
+        );
+        let norm_switch = gtk4::Switch::builder()
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Ses düzeyini dengeler (-16 LUFS)")
+            .build();
+        let edit_state_n = Rc::clone(&edit_state);
+        norm_switch.connect_state_set(move |_, active| {
+            edit_state_n.borrow_mut().normalize_audio = active;
+            glib::Propagation::Proceed
+        });
+        row.append(&norm_switch);
+        edit_card.append(&row);
+    }
+
+    // Kareyi Kaydet (PNG) düğmesi
+    let snapshot_btn = gtk4::Button::builder()
+        .label("Kareyi Kaydet (PNG)")
+        .hexpand(true)
+        .tooltip_text("Mevcut oynatma anını PNG görseli olarak kaydet")
+        .css_classes(["editor-mini-btn"])
+        .build();
+    edit_card.append(&snapshot_btn);
+
+    let edit_expander = gtk4::Expander::builder()
+        .label("Düzenleme")
+        .expanded(false)
+        .child(&edit_card)
+        .css_classes(["editor-expander"])
+        .build();
+    sidebar_body.append(&edit_expander);
     sidebar_body.append(&make_divider());
 
     // --- KLİP DETAYLARI Bölümü (Yeniden adlandırma, Favori, Açıklama, Etiket) ---
@@ -1329,7 +1856,9 @@ pub fn build_editor_view(
         let progress_bar = progress_bar.clone();
         let progress_pct_lbl = progress_pct_lbl.clone();
         let discord_btn = discord_btn.clone();
-        let export_menu_btn = export_menu_btn.clone();
+        let fast_trim_btn = fast_trim_btn.clone();
+        let export_dialog_btn = export_dialog_btn.clone();
+        let snapshot_btn = snapshot_btn.clone();
         let rename_btn = rename_btn.clone();
         let discord_card = discord_card.clone();
         let drag_title_lbl = drag_title_lbl.clone();
@@ -1350,7 +1879,9 @@ pub fn build_editor_view(
             progress_bar.set_fraction(0.0);
             progress_pct_lbl.set_label("0%");
             discord_btn.set_sensitive(false);
-            export_menu_btn.set_sensitive(false);
+            fast_trim_btn.set_sensitive(false);
+            export_dialog_btn.set_sensitive(false);
+            snapshot_btn.set_sensitive(false);
             rename_btn.set_sensitive(false);
 
             let (tx, rx) = mpsc::channel::<ExportMsg>();
@@ -1363,7 +1894,9 @@ pub fn build_editor_view(
             let progress_bar = progress_bar.clone();
             let progress_pct_lbl = progress_pct_lbl.clone();
             let discord_btn = discord_btn.clone();
-            let export_menu_btn = export_menu_btn.clone();
+            let fast_trim_btn = fast_trim_btn.clone();
+            let export_dialog_btn = export_dialog_btn.clone();
+            let snapshot_btn = snapshot_btn.clone();
             let rename_btn = rename_btn.clone();
             let discord_card = discord_card.clone();
             let drag_title_lbl = drag_title_lbl.clone();
@@ -1392,12 +1925,21 @@ pub fn build_editor_view(
                             }
                             export_progress_box.set_visible(false);
                             discord_btn.set_sensitive(true);
-                            export_menu_btn.set_sensitive(true);
+                            fast_trim_btn.set_sensitive(true);
+                            export_dialog_btn.set_sensitive(true);
+                            snapshot_btn.set_sensitive(true);
                             rename_btn.set_sensitive(true);
 
                             match kind {
                                 ExportKind::LibraryTrim => {
                                     on_exported(label, path);
+                                }
+                                ExportKind::ExternalSave => {
+                                    let file_name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("dosya");
+                                    on_error(format!("{label} kaydedildi: {file_name}"));
                                 }
                                 ExportKind::OneOffDiscord => {
                                     // Önceki oturum geçici dosyasını temizle, yenisini sürükle-bırak kartına bağla
@@ -1424,7 +1966,9 @@ pub fn build_editor_view(
                             if !closed_flag.get() {
                                 export_progress_box.set_visible(false);
                                 discord_btn.set_sensitive(true);
-                                export_menu_btn.set_sensitive(true);
+                                fast_trim_btn.set_sensitive(true);
+                                export_dialog_btn.set_sensitive(true);
+                                snapshot_btn.set_sensitive(true);
                                 rename_btn.set_sensitive(true);
                                 on_error("Dışa aktarma iptal edildi".to_string());
                             }
@@ -1436,7 +1980,9 @@ pub fn build_editor_view(
                             if !closed_flag.get() {
                                 export_progress_box.set_visible(false);
                                 discord_btn.set_sensitive(true);
-                                export_menu_btn.set_sensitive(true);
+                                fast_trim_btn.set_sensitive(true);
+                                export_dialog_btn.set_sensitive(true);
+                                snapshot_btn.set_sensitive(true);
                                 rename_btn.set_sensitive(true);
                                 on_error(err);
                             }
@@ -1449,7 +1995,9 @@ pub fn build_editor_view(
                             if !closed_flag.get() {
                                 export_progress_box.set_visible(false);
                                 discord_btn.set_sensitive(true);
-                                export_menu_btn.set_sensitive(true);
+                                fast_trim_btn.set_sensitive(true);
+                                export_dialog_btn.set_sensitive(true);
+                                snapshot_btn.set_sensitive(true);
                                 rename_btn.set_sensitive(true);
                             }
                             return glib::ControlFlow::Break;
@@ -1460,34 +2008,98 @@ pub fn build_editor_view(
         })
     };
 
-    // Dışa Aktar menüsü aksiyonları (kütüphaneye kırpma)
-    let trim_group = gio::SimpleActionGroup::new();
-    for (action_name, mode, audio_mode, label) in [
-        (
-            "fast",
-            TrimMode::FastCopy,
-            AudioExportMode::KeepSeparateTracks,
-            "Hızlı Kırp (Kayıpsız)",
-        ),
-        (
-            "mix",
-            TrimMode::AccurateReencode,
-            AudioExportMode::MixToStereo,
-            "Hassas Kırp (Tek Ses)",
-        ),
-        (
-            "separate",
-            TrimMode::AccurateReencode,
-            AudioExportMode::KeepSeparateTracks,
-            "Hassas Kırp (Ayrı Sesler)",
-        ),
-    ] {
-        let act = gio::SimpleAction::new(action_name, None);
+    // Kareyi Kaydet (PNG) aksiyonu
+    {
+        let view_weak = view.downgrade();
+        let player_cell = Rc::clone(&player_cell);
+        let clip_state = Rc::clone(&clip_state);
+        let edit_state = Rc::clone(&edit_state);
+        let on_error = Rc::clone(&on_error);
+        let closed_flag = Rc::clone(&closed_flag);
+        snapshot_btn.connect_clicked(move |_| {
+            let input_path = clip_state.borrow().file_path.clone();
+            let pos = player_cell
+                .borrow()
+                .as_ref()
+                .map(|p| p.time_pos())
+                .unwrap_or(0.0);
+            let crop = edit_state.borrow().aspect_crop;
+            let suggested = suggest_export_path(&input_path, "kare", "png");
+            let file_filter = gtk4::FileFilter::new();
+            file_filter.set_name(Some("PNG Görseli (*.png)"));
+            file_filter.add_suffix("png");
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&file_filter);
+
+            let dlg = gtk4::FileDialog::builder()
+                .title("Kareyi Kaydet (PNG)")
+                .filters(&filters)
+                .default_filter(&file_filter)
+                .initial_name(
+                    suggested
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("kare.png"),
+                )
+                .build();
+            if let Some(dir) = suggested.parent() {
+                dlg.set_initial_folder(Some(&gio::File::for_path(dir)));
+            }
+            let win = view_weak
+                .upgrade()
+                .and_then(|v| v.root())
+                .and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let on_error = Rc::clone(&on_error);
+            let closed_flag = Rc::clone(&closed_flag);
+            dlg.save(win.as_ref(), gio::Cancellable::NONE, move |res| {
+                let Ok(file) = res else {
+                    return;
+                };
+                let Some(mut out_path) = file.path() else {
+                    return;
+                };
+                if out_path.extension().is_none() {
+                    out_path.set_extension("png");
+                }
+                let (tx, rx) = mpsc::channel::<Result<PathBuf, String>>();
+                thread::spawn(move || {
+                    let result = capture_frame_png(&input_path, pos, crop, &out_path)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(result);
+                });
+                let on_error = Rc::clone(&on_error);
+                let closed_flag = Rc::clone(&closed_flag);
+                glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                    Ok(Ok(saved)) => {
+                        if !closed_flag.get() {
+                            let name = saved
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("kare.png");
+                            on_error(format!("Kare kaydedildi: {name}"));
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        if !closed_flag.get() {
+                            on_error(format!("Kare kaydedilemedi: {err}"));
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                });
+            });
+        });
+    }
+
+    // Hızlı Kırp (kayıpsız anlık kopya — görsel/ses düzenleme filtrelerini kasten uygulamaz)
+    {
         let launch_export = Rc::clone(&launch_export);
         let timeline = timeline.clone();
         let clip_state = Rc::clone(&clip_state);
         let mixer_state = Rc::clone(&mixer_state);
-        act.connect_activate(move |_, _| {
+        fast_trim_btn.connect_clicked(move |_| {
             let (start_secs, end_secs) = timeline.range();
             let input_path = clip_state.borrow().file_path.clone();
             let output_path = suggest_trimmed_output_path(&input_path);
@@ -1496,15 +2108,14 @@ pub fn build_editor_view(
                 output_path,
                 start_secs,
                 end_secs,
-                mode,
-                audio_mode,
+                mode: TrimMode::FastCopy,
+                audio_mode: AudioExportMode::KeepSeparateTracks,
                 audio_stream_count: audio_count,
                 audio_mixes: mixer_state.borrow().clone(),
+                edit: VideoEditOptions::default(),
             };
-            let status = format!("{label}…");
-            let label = label.to_string();
             launch_export(
-                status,
+                "Hızlı Kırp…".to_string(),
                 Box::new(move |cancel, tx| {
                     match trim_video(&req, &cancel, |p| {
                         let _ = tx.send(ExportMsg::Progress(p));
@@ -1512,7 +2123,7 @@ pub fn build_editor_view(
                         Ok(path) => {
                             let _ = tx.send(ExportMsg::Done {
                                 kind: ExportKind::LibraryTrim,
-                                label,
+                                label: "Hızlı Kırp".to_string(),
                                 path,
                             });
                         }
@@ -1526,15 +2137,637 @@ pub fn build_editor_view(
                 }),
             );
         });
-        trim_group.add_action(&act);
     }
-    export_menu_btn.insert_action_group("trim", Some(&trim_group));
 
-    let export_menu = gio::Menu::new();
-    export_menu.append(Some("Hızlı Kırp (Kayıpsız)"), Some("trim.fast"));
-    export_menu.append(Some("Hassas Kırp (Tek Ses)"), Some("trim.mix"));
-    export_menu.append(Some("Hassas Kırp (Ayrı Sesler)"), Some("trim.separate"));
-    export_menu_btn.set_menu_model(Some(&export_menu));
+    // Dışa Aktar… modal diyalogu (nötr Libadwaita teması)
+    {
+        let view_weak = view.downgrade();
+        let launch_export = Rc::clone(&launch_export);
+        let timeline = timeline.clone();
+        let clip_state = Rc::clone(&clip_state);
+        let mixer_state = Rc::clone(&mixer_state);
+        let edit_state = Rc::clone(&edit_state);
+        export_dialog_btn.connect_clicked(move |_| {
+            let Some(host_view) = view_weak.upgrade() else {
+                return;
+            };
+            let host_win = host_view
+                .root()
+                .and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let (start_secs, end_secs) = timeline.range();
+            let base_edit = edit_state.borrow().clone();
+            let input_path = clip_state.borrow().file_path.clone();
+            let mixes = mixer_state.borrow().clone();
+
+            let preset_state = Rc::new(Cell::new(match base_edit.aspect_crop {
+                AspectCrop::Portrait9x16 => ExportPreset::Shorts9x16,
+                _ => match base_edit.container {
+                    ExportContainer::WebM => ExportPreset::WebM,
+                    _ => ExportPreset::StandardMp4,
+                },
+            }));
+            let container_state = Rc::new(Cell::new(base_edit.container));
+            let res_state = Rc::new(Cell::new(base_edit.resolution));
+            let fps_state = Rc::new(Cell::new(base_edit.fps));
+            let quality_state = Rc::new(Cell::new(base_edit.quality));
+            let audio_mode_state = Rc::new(Cell::new(AudioExportMode::MixToStereo));
+            let crop_state = Rc::new(Cell::new(base_edit.aspect_crop));
+            let gif_height_state = Rc::new(Cell::new(480u32));
+            let gif_fps_state = Rc::new(Cell::new(15u32));
+            let audio_fmt_state = Rc::new(Cell::new(AudioOnlyFormat::Mp3));
+            let normalize_state = Rc::new(Cell::new(base_edit.normalize_audio));
+            let speed_val = base_edit.speed;
+            let fade_in_val = base_edit.fade_in_secs;
+            let fade_out_val = base_edit.fade_out_secs;
+
+            let dlg = adw::Dialog::builder()
+                .title("Dışa Aktar")
+                .content_width(520)
+                .build();
+
+            let root = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Vertical)
+                .css_classes(["editor-export-dialog"])
+                .build();
+
+            let header = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .css_classes(["editor-export-header"])
+                .build();
+            header.append(
+                &gtk4::Label::builder()
+                    .label("Dışa Aktar")
+                    .halign(gtk4::Align::Start)
+                    .hexpand(true)
+                    .css_classes(["editor-export-title"])
+                    .build(),
+            );
+            root.append(&header);
+
+            let body = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Vertical)
+                .spacing(14)
+                .css_classes(["editor-export-body"])
+                .build();
+
+            // Hazır Profil bölümü
+            let preset_box = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Vertical)
+                .spacing(6)
+                .build();
+            preset_box.append(&make_section_title("HAZIR PROFİL"));
+
+            // Bağlama duyarlı seçenek kartı
+            let options_card = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Vertical)
+                .css_classes(["editor-export-card"])
+                .build();
+
+            let make_opt_row = |label: &str, control: &gtk4::Widget, first: bool| {
+                let classes = if first {
+                    vec!["editor-export-row"]
+                } else {
+                    vec!["editor-export-row", "editor-export-row-sep"]
+                };
+                let row = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(12)
+                    .css_classes(classes)
+                    .build();
+                row.append(
+                    &gtk4::Label::builder()
+                        .label(label)
+                        .halign(gtk4::Align::Start)
+                        .hexpand(true)
+                        .valign(gtk4::Align::Center)
+                        .css_classes(["editor-export-row-label"])
+                        .build(),
+                );
+                control.set_valign(gtk4::Align::Center);
+                row.append(control);
+                row
+            };
+
+            // Video satırları
+            let container_btns_cell: Rc<RefCell<Vec<(ExportContainer, gtk4::ToggleButton)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let container_row = {
+                let cs = Rc::clone(&container_state);
+                let (seg, btns) = make_seg_pills(
+                    &[
+                        (ExportContainer::Mp4, "MP4"),
+                        (ExportContainer::Mkv, "MKV"),
+                        (ExportContainer::WebM, "WebM"),
+                    ],
+                    container_state.get(),
+                    Rc::new(move |v| cs.set(v)),
+                );
+                *container_btns_cell.borrow_mut() = btns;
+                make_opt_row("Biçim", seg.upcast_ref(), true)
+            };
+            let res_row = {
+                let rs = Rc::clone(&res_state);
+                let (seg, _) = make_seg_pills(
+                    &[
+                        (ExportResolution::Original, "Orijinal"),
+                        (ExportResolution::P1080, "1080p"),
+                        (ExportResolution::P720, "720p"),
+                    ],
+                    res_state.get(),
+                    Rc::new(move |v| rs.set(v)),
+                );
+                make_opt_row("Çözünürlük", seg.upcast_ref(), false)
+            };
+            let fps_row = {
+                let fs = Rc::clone(&fps_state);
+                let (seg, _) = make_seg_pills(
+                    &[
+                        (ExportFps::Original, "Orijinal"),
+                        (ExportFps::Fps60, "60"),
+                        (ExportFps::Fps30, "30"),
+                    ],
+                    fps_state.get(),
+                    Rc::new(move |v| fs.set(v)),
+                );
+                make_opt_row("FPS", seg.upcast_ref(), false)
+            };
+            let quality_row = {
+                let qs = Rc::clone(&quality_state);
+                let (seg, _) = make_seg_pills(
+                    &[
+                        (ExportQuality::High, "Yüksek"),
+                        (ExportQuality::Balanced, "Dengeli"),
+                        (ExportQuality::Compact, "Küçük"),
+                    ],
+                    quality_state.get(),
+                    Rc::new(move |v| qs.set(v)),
+                );
+                make_opt_row("Kalite", seg.upcast_ref(), false)
+            };
+            let audio_mode_row = {
+                let ams = Rc::clone(&audio_mode_state);
+                let (seg, _) = make_seg_pills(
+                    &[
+                        (AudioExportMode::MixToStereo, "Birleştir"),
+                        (AudioExportMode::KeepSeparateTracks, "Ayrı İzler"),
+                    ],
+                    audio_mode_state.get(),
+                    Rc::new(move |v| ams.set(v)),
+                );
+                make_opt_row("Ses", seg.upcast_ref(), false)
+            };
+
+            // GIF satırları
+            let gif_res_row = {
+                let ghs = Rc::clone(&gif_height_state);
+                let (seg, _) = make_seg_pills(
+                    &[(480u32, "480p"), (720u32, "720p")],
+                    gif_height_state.get(),
+                    Rc::new(move |v| ghs.set(v)),
+                );
+                make_opt_row("Çözünürlük", seg.upcast_ref(), true)
+            };
+            let gif_fps_row = {
+                let gfs = Rc::clone(&gif_fps_state);
+                let (seg, _) = make_seg_pills(
+                    &[(15u32, "15"), (20u32, "20")],
+                    gif_fps_state.get(),
+                    Rc::new(move |v| gfs.set(v)),
+                );
+                make_opt_row("FPS", seg.upcast_ref(), false)
+            };
+
+            // Ses satırları
+            let audio_fmt_row = {
+                let afs = Rc::clone(&audio_fmt_state);
+                let (seg, _) = make_seg_pills(
+                    &[(AudioOnlyFormat::Mp3, "MP3"), (AudioOnlyFormat::Wav, "WAV")],
+                    audio_fmt_state.get(),
+                    Rc::new(move |v| afs.set(v)),
+                );
+                make_opt_row("Biçim", seg.upcast_ref(), true)
+            };
+            let audio_norm_row = {
+                let sw = gtk4::Switch::builder()
+                    .active(normalize_state.get())
+                    .valign(gtk4::Align::Center)
+                    .build();
+                let ns = Rc::clone(&normalize_state);
+                sw.connect_state_set(move |_, active| {
+                    ns.set(active);
+                    glib::Propagation::Proceed
+                });
+                make_opt_row("Ses Dengele", sw.upcast_ref(), false)
+            };
+
+            for r in [
+                &container_row,
+                &res_row,
+                &fps_row,
+                &quality_row,
+                &audio_mode_row,
+                &gif_res_row,
+                &gif_fps_row,
+                &audio_fmt_row,
+                &audio_norm_row,
+            ] {
+                options_card.append(r);
+            }
+
+            let summary_lbl = gtk4::Label::builder()
+                .halign(gtk4::Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["editor-export-summary"])
+                .build();
+
+            let refresh_dialog_ui: Rc<dyn Fn()> = {
+                let preset_state = Rc::clone(&preset_state);
+                let crop_state = Rc::clone(&crop_state);
+                let normalize_state = Rc::clone(&normalize_state);
+                let container_row = container_row.clone();
+                let res_row = res_row.clone();
+                let fps_row = fps_row.clone();
+                let quality_row = quality_row.clone();
+                let audio_mode_row = audio_mode_row.clone();
+                let gif_res_row = gif_res_row.clone();
+                let gif_fps_row = gif_fps_row.clone();
+                let audio_fmt_row = audio_fmt_row.clone();
+                let audio_norm_row = audio_norm_row.clone();
+                let summary_lbl = summary_lbl.clone();
+                Rc::new(move || {
+                    let p = preset_state.get();
+                    let is_video = matches!(
+                        p,
+                        ExportPreset::StandardMp4
+                            | ExportPreset::Shorts9x16
+                            | ExportPreset::WebM
+                    );
+                    let is_gif = p == ExportPreset::Gif;
+                    let is_audio = p == ExportPreset::Audio;
+
+                    container_row.set_visible(is_video);
+                    res_row.set_visible(is_video);
+                    fps_row.set_visible(is_video);
+                    quality_row.set_visible(is_video);
+                    audio_mode_row.set_visible(is_video);
+                    gif_res_row.set_visible(is_gif);
+                    gif_fps_row.set_visible(is_gif);
+                    audio_fmt_row.set_visible(is_audio);
+                    audio_norm_row.set_visible(is_audio);
+
+                    summary_lbl.set_label(&format_export_summary(
+                        start_secs,
+                        end_secs,
+                        speed_val,
+                        crop_state.get(),
+                        fade_in_val.max(fade_out_val),
+                        normalize_state.get(),
+                        !is_audio,
+                    ));
+                })
+            };
+
+            let (preset_seg, _) = {
+                let preset_state = Rc::clone(&preset_state);
+                let container_state = Rc::clone(&container_state);
+                let container_btns_cell = Rc::clone(&container_btns_cell);
+                let crop_state = Rc::clone(&crop_state);
+                let orig_crop = base_edit.aspect_crop;
+                let refresh_dialog_ui = Rc::clone(&refresh_dialog_ui);
+                make_seg_pills(
+                    &[
+                        (ExportPreset::StandardMp4, "Standart MP4"),
+                        (ExportPreset::Shorts9x16, "Shorts (9:16)"),
+                        (ExportPreset::Gif, "GIF"),
+                        (ExportPreset::Audio, "Ses (MP3)"),
+                        (ExportPreset::WebM, "WebM"),
+                    ],
+                    preset_state.get(),
+                    Rc::new(move |p| {
+                        preset_state.set(p);
+                        match p {
+                            ExportPreset::StandardMp4 => {
+                                container_state.set(ExportContainer::Mp4);
+                                crop_state.set(if orig_crop == AspectCrop::Portrait9x16 {
+                                    AspectCrop::Original
+                                } else {
+                                    orig_crop
+                                });
+                            }
+                            ExportPreset::Shorts9x16 => {
+                                container_state.set(ExportContainer::Mp4);
+                                crop_state.set(AspectCrop::Portrait9x16);
+                            }
+                            ExportPreset::WebM => {
+                                container_state.set(ExportContainer::WebM);
+                                crop_state.set(orig_crop);
+                            }
+                            ExportPreset::Gif => {
+                                crop_state.set(orig_crop);
+                            }
+                            ExportPreset::Audio => {}
+                        }
+                        let want_container = container_state.get();
+                        for (c, btn) in container_btns_cell.borrow().iter() {
+                            if btn.is_active() != (*c == want_container) {
+                                btn.set_active(*c == want_container);
+                            }
+                        }
+                        refresh_dialog_ui();
+                    }),
+                )
+            };
+            let preset_scroll = gtk4::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk4::PolicyType::Automatic)
+                .vscrollbar_policy(gtk4::PolicyType::Never)
+                .child(&preset_seg)
+                .build();
+            preset_box.append(&preset_scroll);
+
+            refresh_dialog_ui();
+
+            body.append(&preset_box);
+            body.append(&options_card);
+            body.append(&summary_lbl);
+            root.append(&body);
+
+            // Alt butonlar: Vazgeç | ... | Farklı Kaydet… | Kütüphaneye Aktar
+            let footer = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(8)
+                .css_classes(["editor-export-footer"])
+                .build();
+            let cancel_btn = gtk4::Button::builder()
+                .label("Vazgeç")
+                .css_classes(["editor-action-btn"])
+                .build();
+            let save_as_btn = gtk4::Button::builder()
+                .label("Farklı Kaydet…")
+                .css_classes(["editor-action-btn"])
+                .build();
+            let export_lib_btn = gtk4::Button::builder()
+                .label("Kütüphaneye Aktar")
+                .css_classes(["suggested-action", "editor-action-primary-btn"])
+                .build();
+            footer.append(&cancel_btn);
+            footer.append(&gtk4::Box::builder().hexpand(true).build());
+            footer.append(&save_as_btn);
+            footer.append(&export_lib_btn);
+            root.append(&footer);
+
+            dlg.set_child(Some(&root));
+
+            {
+                let dlg = dlg.clone();
+                cancel_btn.connect_clicked(move |_| {
+                    dlg.close();
+                });
+            }
+
+            // Seçili ayarlara göre varsayılan dosya yolu ve dışa aktarma işi oluşturucu
+            let default_output_and_ext: Rc<dyn Fn() -> (PathBuf, &'static str, String)> = {
+                let input_path = input_path.clone();
+                let preset_state = Rc::clone(&preset_state);
+                let container_state = Rc::clone(&container_state);
+                let crop_state = Rc::clone(&crop_state);
+                let audio_fmt_state = Rc::clone(&audio_fmt_state);
+                Rc::new(move || match preset_state.get() {
+                    ExportPreset::Gif => (
+                        suggest_export_path(&input_path, "gif", "gif"),
+                        "gif",
+                        "GIF".to_string(),
+                    ),
+                    ExportPreset::Audio => {
+                        let fmt = audio_fmt_state.get();
+                        let ext = fmt.extension();
+                        (
+                            suggest_export_path(&input_path, "ses", ext),
+                            ext,
+                            format!("Ses ({})", ext.to_ascii_uppercase()),
+                        )
+                    }
+                    ExportPreset::Shorts9x16 => {
+                        let c = container_state.get();
+                        let ext = c.extension();
+                        (
+                            suggest_export_path(&input_path, "shorts", ext),
+                            ext,
+                            "Shorts (9:16)".to_string(),
+                        )
+                    }
+                    ExportPreset::WebM => {
+                        let c = container_state.get();
+                        let ext = c.extension();
+                        (
+                            suggest_export_path(&input_path, "kirpildi", ext),
+                            ext,
+                            "WebM".to_string(),
+                        )
+                    }
+                    ExportPreset::StandardMp4 => {
+                        let c = container_state.get();
+                        let ext = c.extension();
+                        let suffix = if crop_state.get() == AspectCrop::Square1x1 {
+                            "kare-1x1"
+                        } else {
+                            "kirpildi"
+                        };
+                        (
+                            suggest_export_path(&input_path, suffix, ext),
+                            ext,
+                            format!("Dışa Aktar ({})", ext.to_ascii_uppercase()),
+                        )
+                    }
+                })
+            };
+
+            let start_job: Rc<dyn Fn(PathBuf, ExportKind, String)> = {
+                let launch_export = Rc::clone(&launch_export);
+                let input_path = input_path.clone();
+                let mixes = mixes.clone();
+                let preset_state = Rc::clone(&preset_state);
+                let container_state = Rc::clone(&container_state);
+                let res_state = Rc::clone(&res_state);
+                let fps_state = Rc::clone(&fps_state);
+                let quality_state = Rc::clone(&quality_state);
+                let audio_mode_state = Rc::clone(&audio_mode_state);
+                let crop_state = Rc::clone(&crop_state);
+                let gif_height_state = Rc::clone(&gif_height_state);
+                let gif_fps_state = Rc::clone(&gif_fps_state);
+                let audio_fmt_state = Rc::clone(&audio_fmt_state);
+                let normalize_state = Rc::clone(&normalize_state);
+                Rc::new(move |output_path: PathBuf, kind: ExportKind, label: String| {
+                    let status = format!("{label}…");
+                    match preset_state.get() {
+                        ExportPreset::Gif => {
+                            let req = GifExportRequest {
+                                input_path: input_path.clone(),
+                                output_path,
+                                start_secs,
+                                end_secs,
+                                max_height: gif_height_state.get(),
+                                fps: gif_fps_state.get(),
+                                speed: speed_val,
+                                aspect_crop: crop_state.get(),
+                            };
+                            launch_export(
+                                status,
+                                Box::new(move |cancel, tx| {
+                                    match export_gif(&req, &cancel, |p| {
+                                        let _ = tx.send(ExportMsg::Progress(p));
+                                    }) {
+                                        Ok(path) => {
+                                            let _ = tx.send(ExportMsg::Done { kind, label, path });
+                                        }
+                                        Err(rustrec_media::MediaError::Cancelled) => {
+                                            let _ = tx.send(ExportMsg::Cancelled);
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(ExportMsg::Failed(err.to_string()));
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        ExportPreset::Audio => {
+                            let req = AudioOnlyExportRequest {
+                                input_path: input_path.clone(),
+                                output_path,
+                                start_secs,
+                                end_secs,
+                                format: audio_fmt_state.get(),
+                                audio_stream_count: audio_count,
+                                audio_mixes: mixes.clone(),
+                                speed: speed_val,
+                                fade_in_secs: fade_in_val,
+                                fade_out_secs: fade_out_val,
+                                normalize_audio: normalize_state.get(),
+                            };
+                            launch_export(
+                                status,
+                                Box::new(move |cancel, tx| {
+                                    match export_audio_only(&req, &cancel, |p| {
+                                        let _ = tx.send(ExportMsg::Progress(p));
+                                    }) {
+                                        Ok(path) => {
+                                            let _ = tx.send(ExportMsg::Done { kind, label, path });
+                                        }
+                                        Err(rustrec_media::MediaError::Cancelled) => {
+                                            let _ = tx.send(ExportMsg::Cancelled);
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(ExportMsg::Failed(err.to_string()));
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        ExportPreset::StandardMp4
+                        | ExportPreset::Shorts9x16
+                        | ExportPreset::WebM => {
+                            let edit = VideoEditOptions {
+                                speed: speed_val,
+                                fade_in_secs: fade_in_val,
+                                fade_out_secs: fade_out_val,
+                                aspect_crop: crop_state.get(),
+                                normalize_audio: normalize_state.get(),
+                                container: container_state.get(),
+                                resolution: res_state.get(),
+                                fps: fps_state.get(),
+                                quality: quality_state.get(),
+                            };
+                            let req = TrimRequest {
+                                input_path: input_path.clone(),
+                                output_path,
+                                start_secs,
+                                end_secs,
+                                mode: TrimMode::AccurateReencode,
+                                audio_mode: audio_mode_state.get(),
+                                audio_stream_count: audio_count,
+                                audio_mixes: mixes.clone(),
+                                edit,
+                            };
+                            launch_export(
+                                status,
+                                Box::new(move |cancel, tx| {
+                                    match trim_video(&req, &cancel, |p| {
+                                        let _ = tx.send(ExportMsg::Progress(p));
+                                    }) {
+                                        Ok(path) => {
+                                            let _ = tx.send(ExportMsg::Done { kind, label, path });
+                                        }
+                                        Err(rustrec_media::MediaError::Cancelled) => {
+                                            let _ = tx.send(ExportMsg::Cancelled);
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(ExportMsg::Failed(err.to_string()));
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                })
+            };
+
+            {
+                let dlg = dlg.clone();
+                let default_output_and_ext = Rc::clone(&default_output_and_ext);
+                let start_job = Rc::clone(&start_job);
+                export_lib_btn.connect_clicked(move |_| {
+                    let (path, _ext, label) = default_output_and_ext();
+                    dlg.close();
+                    start_job(path, ExportKind::LibraryTrim, label);
+                });
+            }
+            {
+                let dlg = dlg.clone();
+                let host_win_c = host_win.clone();
+                let default_output_and_ext = Rc::clone(&default_output_and_ext);
+                let start_job = Rc::clone(&start_job);
+                save_as_btn.connect_clicked(move |_| {
+                    let (suggested, ext, label) = default_output_and_ext();
+                    let file_filter = gtk4::FileFilter::new();
+                    file_filter.set_name(Some(&format!("*.{ext}")));
+                    file_filter.add_suffix(ext);
+                    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+                    filters.append(&file_filter);
+                    let file_dlg = gtk4::FileDialog::builder()
+                        .title("Farklı Kaydet")
+                        .filters(&filters)
+                        .default_filter(&file_filter)
+                        .initial_name(
+                            suggested
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("cikti"),
+                        )
+                        .build();
+                    if let Some(dir) = suggested.parent() {
+                        file_dlg.set_initial_folder(Some(&gio::File::for_path(dir)));
+                    }
+                    let dlg_c = dlg.clone();
+                    let start_job = Rc::clone(&start_job);
+                    file_dlg.save(host_win_c.as_ref(), gio::Cancellable::NONE, move |res| {
+                        let Ok(file) = res else {
+                            return;
+                        };
+                        let Some(mut chosen) = file.path() else {
+                            return;
+                        };
+                        if chosen.extension().is_none() {
+                            chosen.set_extension(ext);
+                        }
+                        dlg_c.close();
+                        start_job(chosen, ExportKind::ExternalSave, label);
+                    });
+                });
+            }
+
+            dlg.present(host_win.as_ref());
+        });
+    }
 
     // Tek kullanımlık Discord (<10 MB) aksiyonu — geçici önbelleğe yazar, kütüphaneye eklemez
     {
@@ -1626,7 +2859,16 @@ pub fn build_editor_view(
                     total_time_lbl.set_label(&format_editor_time(dur));
                     detail_duration_lbl.set_label(&format_duration_human(dur));
                 }
-                let pos = player.time_pos();
+                let raw_pos = player.time_pos();
+                let raw_paused = player.is_paused();
+                let (_trim_s, trim_e) = timeline.range();
+                let pos = if should_pause_at_trim_end(raw_pos, raw_paused, trim_e) {
+                    player.set_pause(true);
+                    player.seek_absolute(trim_e);
+                    trim_e
+                } else {
+                    raw_pos
+                };
                 timeline.set_position(pos);
                 let formatted = format_editor_time(pos);
                 if *last_time_text.borrow() != formatted {
@@ -1793,11 +3035,11 @@ pub fn build_editor_view(
         view.set_focusable(true);
         let view_weak = view.downgrade();
         let player_cell = Rc::clone(&player_cell);
-        let play_pause_btn = play_pause_btn.clone();
+        let toggle_play = Rc::clone(&toggle_play);
+        let do_undo_trim = Rc::clone(&do_undo_trim);
         let mute_btn = mute_btn.clone();
         let set_in_btn = set_in_btn.clone();
         let set_out_btn = set_out_btn.clone();
-        let export_menu_btn = export_menu_btn.clone();
         let is_fullscreen = Rc::clone(&is_fullscreen);
         let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
         let trigger_close = Rc::clone(&trigger_close);
@@ -1808,17 +3050,6 @@ pub fn build_editor_view(
             if !view_for_focus.is_mapped() {
                 return glib::Propagation::Proceed;
             }
-            if mods.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
-            ) {
-                return glib::Propagation::Proceed;
-            }
-            if export_menu_btn.is_active() {
-                return glib::Propagation::Proceed;
-            }
-
             let win = view_for_focus
                 .root()
                 .and_then(|r| r.downcast::<gtk4::Window>().ok());
@@ -1836,6 +3067,26 @@ pub fn build_editor_view(
             let entry_focused = focus.as_ref().is_some_and(|w| {
                 w.is::<gtk4::Editable>() || w.is::<gtk4::Entry>() || w.is::<gtk4::Text>()
             });
+            // Ctrl+Z: Entry odaklı değilken son kırpma değişikliğini geri al
+            if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                && !mods.intersects(
+                    gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK
+                        | gdk::ModifierType::SHIFT_MASK,
+                )
+                && !entry_focused
+                && matches!(key, gdk::Key::z | gdk::Key::Z)
+            {
+                do_undo_trim();
+                return glib::Propagation::Stop;
+            }
+            if mods.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            ) {
+                return glib::Propagation::Proceed;
+            }
             if entry_focused {
                 if key == gdk::Key::Escape {
                     view_for_focus.grab_focus();
@@ -1855,14 +3106,7 @@ pub fn build_editor_view(
                     glib::Propagation::Stop
                 }
                 gdk::Key::space => {
-                    if let Some(player) = player_cell.borrow().as_ref() {
-                        let paused = player.toggle_pause();
-                        play_pause_btn.set_icon_name(if paused {
-                            "media-playback-start-symbolic"
-                        } else {
-                            "media-playback-pause-symbolic"
-                        });
-                    }
+                    toggle_play();
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left => {
@@ -2265,5 +3509,60 @@ mod tests {
         let err = copy_file_to_clipboard(Path::new("/tmp/definitely-missing-rustrec-clip.mp4"))
             .unwrap_err();
         assert!(err.contains("bulunamadı"));
+    }
+
+    #[test]
+    fn crop_guide_rect_computes_accurate_framing() {
+        // Orijinal kadraj rehber çizmez
+        assert_eq!(crop_guide_rect(1280.0, 720.0, 1920, 1080, AspectCrop::Original), None);
+        assert_eq!(crop_guide_rect(0.0, 720.0, 1920, 1080, AspectCrop::Portrait9x16), None);
+
+        // 16:9 viewport içinde 16:9 video -> 9:16 dikey pencere ortalanır
+        let (vid, guide) = crop_guide_rect(1600.0, 900.0, 1920, 1080, AspectCrop::Portrait9x16)
+            .expect("9:16 guide");
+        assert!((vid.w - 1600.0).abs() < 1e-3);
+        assert!((guide.h - 900.0).abs() < 1e-3);
+        assert!((guide.w - 506.25).abs() < 1e-2);
+        assert!((guide.x - (1600.0 - 506.25) / 2.0).abs() < 1e-2);
+
+        // 16:9 video içinde 1:1 kare pencere
+        let (_, sq) =
+            crop_guide_rect(1600.0, 900.0, 1920, 1080, AspectCrop::Square1x1).expect("1:1 guide");
+        assert!((sq.w - 900.0).abs() < 1e-3);
+        assert!((sq.h - 900.0).abs() < 1e-3);
+        assert!((sq.x - 350.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn export_summary_and_speed_index_helpers_work() {
+        assert_eq!(speed_index_for_value(0.5), 0);
+        assert_eq!(speed_index_for_value(0.75), 1);
+        assert_eq!(speed_index_for_value(1.0), 2);
+        assert_eq!(speed_index_for_value(1.5), 3);
+        assert_eq!(speed_index_for_value(2.0), 4);
+
+        let plain = format_export_summary(12.0, 28.0, 1.0, AspectCrop::Original, 0.0, false, true);
+        assert_eq!(plain, "Aralık: 0:12 – 0:28 (16.0 sn)");
+
+        let rich = format_export_summary(
+            12.0,
+            28.0,
+            2.0,
+            AspectCrop::Portrait9x16,
+            0.5,
+            true,
+            true,
+        );
+        assert!(rich.contains("16.0 sn → 8.0 sn"));
+        assert!(rich.contains("2×"));
+        assert!(rich.contains("9:16"));
+        assert!(rich.contains("Geçiş 0.5 sn"));
+        assert!(rich.contains("Ses Dengele"));
+
+        let audio_only =
+            format_export_summary(0.0, 10.0, 1.0, AspectCrop::Portrait9x16, 1.0, true, false);
+        assert!(!audio_only.contains("9:16"));
+        assert!(audio_only.contains("Geçiş 1 sn"));
+        assert!(audio_only.contains("Ses Dengele"));
     }
 }

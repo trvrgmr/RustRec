@@ -680,11 +680,12 @@ impl eframe::App for RustRecWinApp {
                             }
                         });
 
-                    // Arama
+                    // Arama (dar pencerelerde sağdaki kontrollerle çakışmaması için esnek genişlik)
+                    let search_w = (ui.available_width() - 250.0).clamp(110.0, 185.0);
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.filter.query)
                             .hint_text(RichText::new("Oyun, klip veya etiket ara…").color(TEXT_MUTED))
-                            .desired_width(185.0),
+                            .desired_width(search_w),
                     );
                     if search_resp.changed() {
                         self.refilter();
@@ -741,16 +742,18 @@ impl eframe::App for RustRecWinApp {
                         if ui.add(prefs_btn).clicked() {
                             self.prefs = Some(PreferencesModal::new(self.config.clone()));
                         }
-                        let total = total_library_size_bytes(&self.clips);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} klip · {}",
-                                self.clips.len(),
-                                format_size(total)
-                            ))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
+                        if ui.available_width() >= 130.0 {
+                            let total = total_library_size_bytes(&self.clips);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} klip · {}",
+                                    self.clips.len(),
+                                    format_size(total)
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        }
                     });
                 });
             });

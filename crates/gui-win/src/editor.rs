@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
-    cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir, editable_audio_indices,
-    export_for_discord, extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
-    prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip, trim_video,
-    update_clip_metadata, waveform_cache_dir, AudioChannelMix, AudioExportMode,
-    DiscordExportRequest, TrimMode, TrimRequest, DEFAULT_DISCORD_TEMP_MAX_AGE,
+    capture_frame_png, cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir,
+    editable_audio_indices, export_audio_only, export_for_discord, export_gif,
+    extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
+    prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip,
+    suggest_export_path, trim_video, update_clip_metadata, waveform_cache_dir, AspectCrop,
+    AudioChannelMix, AudioExportMode, AudioOnlyExportRequest, AudioOnlyFormat,
+    DiscordExportRequest, ExportContainer, ExportFps, ExportQuality, ExportResolution,
+    GifExportRequest, TrimMode, TrimRequest, VideoEditOptions, DEFAULT_DISCORD_TEMP_MAX_AGE,
     DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
 };
 
@@ -20,14 +23,148 @@ use crate::clipboard::{copy_file_to_clipboard, open_external_player, reveal_in_f
 use crate::player::EmbeddedPlayer;
 use crate::theme::{
     clip_display_title, draw_star_icon, format_clip_datetime, format_duration, format_size,
-    section_card_frame, ACCENT_DISCORD, ACCENT_RED, ACCENT_STAR, ACCENT_TEAL, BG_CARD,
-    BG_CARD_HOVER, BG_DECK, BG_PANEL, BG_STAGE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY,
+    section_card_frame, segmented_pill_row, toggle_switch, ACCENT_DISCORD, ACCENT_PRIMARY,
+    ACCENT_RED, ACCENT_STAR, ACCENT_TEAL, BG_CARD, BG_CARD_HOVER, BG_DECK, BG_INPUT, BG_PANEL,
+    BG_STAGE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
-use crate::timeline::TrimTimeline;
+use crate::timeline::{TrimHandle, TrimTimeline};
+
+const SPEED_OPTIONS: [f64; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FadePreset {
+    None,
+    HalfSec,
+    OneSec,
+}
+
+impl FadePreset {
+    fn secs(self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::HalfSec => 0.5,
+            Self::OneSec => 1.0,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Yok",
+            Self::HalfSec => "0.5 sn",
+            Self::OneSec => "1 sn",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportPreset {
+    StandardMp4,
+    ShortsReels,
+    Gif,
+    AudioMp3,
+    WebM,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportTargetKind {
+    Video,
+    Gif,
+    Audio,
+}
+
+struct ExportModalState {
+    preset: ExportPreset,
+    kind: ExportTargetKind,
+    container: ExportContainer,
+    resolution: ExportResolution,
+    fps: ExportFps,
+    quality: ExportQuality,
+    audio_mode: AudioExportMode,
+    crop_override: Option<AspectCrop>,
+    gif_height: u32,
+    gif_fps: u32,
+    audio_format: AudioOnlyFormat,
+    normalize_audio: bool,
+}
+
+impl ExportModalState {
+    fn new(normalize_audio: bool) -> Self {
+        Self {
+            preset: ExportPreset::StandardMp4,
+            kind: ExportTargetKind::Video,
+            container: ExportContainer::Mp4,
+            resolution: ExportResolution::Original,
+            fps: ExportFps::Original,
+            quality: ExportQuality::Balanced,
+            audio_mode: AudioExportMode::MixToStereo,
+            crop_override: None,
+            gif_height: 480,
+            gif_fps: 15,
+            audio_format: AudioOnlyFormat::Mp3,
+            normalize_audio,
+        }
+    }
+
+    fn apply_preset(&mut self, preset: ExportPreset) {
+        self.preset = preset;
+        match preset {
+            ExportPreset::StandardMp4 => {
+                self.kind = ExportTargetKind::Video;
+                self.container = ExportContainer::Mp4;
+                self.resolution = ExportResolution::Original;
+                self.fps = ExportFps::Original;
+                self.quality = ExportQuality::Balanced;
+                self.audio_mode = AudioExportMode::MixToStereo;
+                self.crop_override = None;
+            }
+            ExportPreset::ShortsReels => {
+                self.kind = ExportTargetKind::Video;
+                self.container = ExportContainer::Mp4;
+                self.resolution = ExportResolution::P1080;
+                self.fps = ExportFps::Fps60;
+                self.quality = ExportQuality::Balanced;
+                self.audio_mode = AudioExportMode::MixToStereo;
+                self.crop_override = Some(AspectCrop::Portrait9x16);
+            }
+            ExportPreset::Gif => {
+                self.kind = ExportTargetKind::Gif;
+                self.crop_override = None;
+            }
+            ExportPreset::AudioMp3 => {
+                self.kind = ExportTargetKind::Audio;
+                self.audio_format = AudioOnlyFormat::Mp3;
+            }
+            ExportPreset::WebM => {
+                self.kind = ExportTargetKind::Video;
+                self.container = ExportContainer::WebM;
+                self.resolution = ExportResolution::Original;
+                self.fps = ExportFps::Original;
+                self.quality = ExportQuality::Balanced;
+                self.audio_mode = AudioExportMode::MixToStereo;
+                self.crop_override = None;
+            }
+        }
+    }
+
+    fn default_suffix_and_ext(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            ExportTargetKind::Video => {
+                let suffix = if self.preset == ExportPreset::ShortsReels {
+                    "shorts"
+                } else {
+                    "kirpilmis"
+                };
+                (suffix, self.container.extension())
+            }
+            ExportTargetKind::Gif => ("klip", "gif"),
+            ExportTargetKind::Audio => ("ses", self.audio_format.extension()),
+        }
+    }
+}
 
 enum ExportKind {
-    LibraryTrim,
+    LibraryVideo,
+    AssetOrExternal,
     OneOffDiscord,
 }
 
@@ -62,9 +199,15 @@ pub struct EditorView {
     desc_input: String,
     tags_input: String,
     confirm_delete: bool,
+    edit_speed: f64,
+    edit_aspect_crop: AspectCrop,
+    edit_fade: FadePreset,
+    edit_normalize_audio: bool,
+    export_modal: Option<ExportModalState>,
     export_progress: Option<(String, f32)>,
     export_cancel: Option<Arc<AtomicBool>>,
     export_rx: Option<mpsc::Receiver<ExportMsg>>,
+    snapshot_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     discord_ready_path: Option<PathBuf>,
     media_cancel: Arc<AtomicBool>,
     media_rx: Option<mpsc::Receiver<(Vec<f32>, Vec<PathBuf>)>>,
@@ -87,7 +230,7 @@ impl EditorView {
                 muted: false,
             })
             .collect();
-        let player = EmbeddedPlayer::new(
+        let mut player = EmbeddedPlayer::new(
             clip.file_path.clone(),
             clip.width,
             clip.height,
@@ -97,6 +240,7 @@ impl EditorView {
             clip.audio_streams.len(),
         );
         let timeline = TrimTimeline::new(clip.duration_secs);
+        player.set_play_bounds(timeline.start, timeline.end);
         let title_input = clip_display_title(&clip);
         let desc_input = clip.description.clone();
         let tags_input = clip.tags.join(", ");
@@ -112,15 +256,120 @@ impl EditorView {
             desc_input,
             tags_input,
             confirm_delete: false,
+            edit_speed: 1.0,
+            edit_aspect_crop: AspectCrop::Original,
+            edit_fade: FadePreset::None,
+            edit_normalize_audio: false,
+            export_modal: None,
             export_progress: None,
             export_cancel: None,
             export_rx: None,
+            snapshot_rx: None,
             discord_ready_path: None,
             media_cancel: Arc::new(AtomicBool::new(false)),
             media_rx: None,
             media_started: false,
             opened_at: Instant::now(),
         }
+    }
+
+    fn has_active_edits(&self) -> bool {
+        (self.edit_speed - 1.0).abs() > 0.01
+            || self.edit_aspect_crop != AspectCrop::Original
+            || self.edit_fade != FadePreset::None
+            || self.edit_normalize_audio
+    }
+
+    fn set_edit_speed(&mut self, speed: f64) {
+        let clamped = speed.clamp(0.5, 2.0);
+        self.edit_speed = clamped;
+        self.player.set_speed(clamped);
+    }
+
+    fn apply_trim_bounds_change(&mut self, handle: Option<TrimHandle>, from_user_release: bool) {
+        let start = self.timeline.start;
+        let end = self.timeline.end;
+        self.player.set_play_bounds(start, end);
+        let pos = self.player.position();
+        if !self.player.is_paused() {
+            if pos >= end {
+                self.player.pause_at(end);
+            } else if pos < start {
+                self.player.seek(start, true);
+            }
+        } else if from_user_release {
+            match handle {
+                Some(TrimHandle::Start) if pos < start => {
+                    self.player.seek(start, true);
+                }
+                Some(TrimHandle::End) if pos > end => {
+                    self.player.seek(end, true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn format_edit_summary(&self, crop: AspectCrop, normalize: bool) -> String {
+        let range_len = (self.timeline.end - self.timeline.start).max(0.0);
+        let mut parts = vec![format!(
+            "Aralık: {} – {} ({:.1} sn)",
+            format_duration(self.timeline.start),
+            format_duration(self.timeline.end),
+            range_len
+        )];
+        if (self.edit_speed - 1.0).abs() > 0.01 {
+            let out_len = range_len / self.edit_speed.clamp(0.5, 2.0);
+            parts.push(format!("Hız: {} ({out_len:.1} sn)", format_speed(self.edit_speed)));
+        }
+        match crop {
+            AspectCrop::Original => {}
+            AspectCrop::Portrait9x16 => parts.push("Kadraj: 9:16".to_string()),
+            AspectCrop::Square1x1 => parts.push("Kadraj: 1:1".to_string()),
+        }
+        if self.edit_fade != FadePreset::None {
+            parts.push(format!("Geçiş: {}", self.edit_fade.label()));
+        }
+        if normalize {
+            parts.push("Ses Dengele".to_string());
+        }
+        parts.join(" · ")
+    }
+
+    fn start_capture_frame(&mut self) {
+        if self.snapshot_rx.is_some() {
+            return;
+        }
+        let default_path = suggest_export_path(&self.clip.file_path, "kare", "png");
+        let default_name = default_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("kare.png");
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("PNG Görseli", &["png"]);
+        if let Some(dir) = default_path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut out_path) = dialog.save_file() else {
+            return;
+        };
+        if out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("png"))
+        {
+            out_path.set_extension("png");
+        }
+        let input = self.clip.file_path.clone();
+        let ts = self.player.position();
+        let crop = self.edit_aspect_crop;
+        let (tx, rx) = mpsc::channel();
+        self.snapshot_rx = Some(rx);
+        thread::spawn(move || {
+            let res = capture_frame_png(&input, ts, crop, &out_path).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
     }
 
     pub fn teardown(&mut self) {
@@ -209,18 +458,53 @@ impl EditorView {
             }
         }
 
+        let mut snap_done = None;
+        if let Some(rx) = &self.snapshot_rx {
+            match rx.try_recv() {
+                Ok(res) => snap_done = Some(res),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    snap_done = Some(Err("Kare kaydedilemedi".to_string()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+            }
+        }
+        if let Some(res) = snap_done {
+            self.snapshot_rx = None;
+            return match res {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("kare.png");
+                    reveal_in_file_manager(&path);
+                    Some(EditorOutcome::Toast(format!("Kare kaydedildi: {name}")))
+                }
+                Err(e) => Some(EditorOutcome::Toast(format!("Kare kaydedilemedi: {e}"))),
+            };
+        }
+
         if let Some(msg) = done_msg {
             self.export_rx = None;
             self.export_progress = None;
             self.export_cancel = None;
             match msg {
                 ExportMsg::Done { kind, label, path } => match kind {
-                    ExportKind::LibraryTrim => {
+                    ExportKind::LibraryVideo => {
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("klip");
                         return Some(EditorOutcome::ClipExported(format!("{label} hazır: {name}")));
+                    }
+                    ExportKind::AssetOrExternal => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("dosya");
+                        reveal_in_file_manager(&path);
+                        return Some(EditorOutcome::Toast(format!("{label} hazır: {name}")));
                     }
                     ExportKind::OneOffDiscord => {
                         if let Some(prev) = self.discord_ready_path.replace(path) {
@@ -243,60 +527,32 @@ impl EditorView {
         None
     }
 
-    fn start_trim_export(&mut self, accurate: bool) {
+    fn start_fast_trim_export(&mut self) {
         if self.export_rx.is_some() {
             return;
         }
-        let stem = self
-            .clip
-            .file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("klip");
         let ext = self
             .clip
             .file_path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("mp4");
-        let out_dir = self
-            .clip
-            .file_path
-            .parent()
-            .unwrap_or_else(|| self.config.general.clips_dir.as_path());
-        let mut out_path = out_dir.join(format!("{stem}_kirpilmis.{ext}"));
-        let mut n = 2u32;
-        while out_path.exists() {
-            out_path = out_dir.join(format!("{stem}_kirpilmis_{n}.{ext}"));
-            n += 1;
-        }
-
+        let out_path = suggest_export_path(&self.clip.file_path, "kirpilmis", ext);
         let req = TrimRequest {
             input_path: self.clip.file_path.clone(),
             output_path: out_path.clone(),
             start_secs: self.timeline.start,
             end_secs: self.timeline.end,
-            mode: if accurate {
-                TrimMode::AccurateReencode
-            } else {
-                TrimMode::FastCopy
-            },
-            audio_mode: if accurate {
-                AudioExportMode::MixToStereo
-            } else {
-                AudioExportMode::KeepSeparateTracks
-            },
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::KeepSeparateTracks,
             audio_stream_count: self.clip.audio_streams.len(),
             audio_mixes: self.mixes.clone(),
+            edit: VideoEditOptions::default(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_job = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        let label = if accurate {
-            "Hassas Dışa Aktarma".to_string()
-        } else {
-            "Hızlı Kırpma".to_string()
-        };
+        let label = "Hızlı Kırpma".to_string();
         self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
         self.export_cancel = Some(cancel);
         self.export_rx = Some(rx);
@@ -308,7 +564,7 @@ impl EditorView {
             match res {
                 Ok(_path) => {
                     let _ = tx.send(ExportMsg::Done {
-                        kind: ExportKind::LibraryTrim,
+                        kind: ExportKind::LibraryVideo,
                         label,
                         path: out_path,
                     });
@@ -321,6 +577,195 @@ impl EditorView {
                 }
             }
         });
+    }
+
+    fn start_modal_export(&mut self, state: &ExportModalState, save_as: bool) -> bool {
+        if self.export_rx.is_some() {
+            return false;
+        }
+        let (suffix, ext) = state.default_suffix_and_ext();
+        let suggested = suggest_export_path(&self.clip.file_path, suffix, ext);
+        let out_path = if save_as {
+            let default_name = suggested
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("klip");
+            let filter_name = match state.kind {
+                ExportTargetKind::Video => match state.container {
+                    ExportContainer::Mp4 => "MP4 Video",
+                    ExportContainer::Mkv => "MKV Video",
+                    ExportContainer::WebM => "WebM Video",
+                },
+                ExportTargetKind::Gif => "GIF Animasyonu",
+                ExportTargetKind::Audio => match state.audio_format {
+                    AudioOnlyFormat::Mp3 => "MP3 Ses",
+                    AudioOnlyFormat::Wav => "WAV Ses",
+                },
+            };
+            let mut dialog = rfd::FileDialog::new()
+                .set_file_name(default_name)
+                .add_filter(filter_name, &[ext]);
+            if let Some(dir) = suggested.parent() {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(mut chosen) = dialog.save_file() else {
+                return false;
+            };
+            if chosen
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_none_or(|e| !e.eq_ignore_ascii_case(ext))
+            {
+                chosen.set_extension(ext);
+            }
+            chosen
+        } else {
+            suggested
+        };
+
+        let crop = state.crop_override.unwrap_or(self.edit_aspect_crop);
+        let fade_secs = self.edit_fade.secs();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_job = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+
+        match state.kind {
+            ExportTargetKind::Video => {
+                let is_library_video =
+                    !save_as || out_path.parent() == self.clip.file_path.parent();
+                let done_kind = if is_library_video {
+                    ExportKind::LibraryVideo
+                } else {
+                    ExportKind::AssetOrExternal
+                };
+                let label = match state.preset {
+                    ExportPreset::ShortsReels => "Shorts / Reels".to_string(),
+                    ExportPreset::WebM => "WebM Dışa Aktarma".to_string(),
+                    _ => format!("{} Dışa Aktarma", state.container.extension().to_uppercase()),
+                };
+                let req = TrimRequest {
+                    input_path: self.clip.file_path.clone(),
+                    output_path: out_path.clone(),
+                    start_secs: self.timeline.start,
+                    end_secs: self.timeline.end,
+                    mode: TrimMode::AccurateReencode,
+                    audio_mode: state.audio_mode,
+                    audio_stream_count: self.clip.audio_streams.len(),
+                    audio_mixes: self.mixes.clone(),
+                    edit: VideoEditOptions {
+                        speed: self.edit_speed,
+                        fade_in_secs: fade_secs,
+                        fade_out_secs: fade_secs,
+                        aspect_crop: crop,
+                        normalize_audio: state.normalize_audio,
+                        container: state.container,
+                        resolution: state.resolution,
+                        fps: state.fps,
+                        quality: state.quality,
+                    },
+                };
+                self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
+                self.export_cancel = Some(cancel);
+                self.export_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = trim_video(&req, &cancel_job, |p| {
+                        let _ = tx.send(ExportMsg::Progress(p as f32));
+                    });
+                    match res {
+                        Ok(_) => {
+                            let _ = tx.send(ExportMsg::Done {
+                                kind: done_kind,
+                                label,
+                                path: out_path,
+                            });
+                        }
+                        Err(rustrec_media::MediaError::Cancelled) => {
+                            let _ = tx.send(ExportMsg::Cancelled);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ExportMsg::Failed(e.to_string()));
+                        }
+                    }
+                });
+            }
+            ExportTargetKind::Gif => {
+                let label = "GIF Dışa Aktarma".to_string();
+                let req = GifExportRequest {
+                    input_path: self.clip.file_path.clone(),
+                    output_path: out_path.clone(),
+                    start_secs: self.timeline.start,
+                    end_secs: self.timeline.end,
+                    max_height: state.gif_height,
+                    fps: state.gif_fps,
+                    speed: self.edit_speed,
+                    aspect_crop: crop,
+                };
+                self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
+                self.export_cancel = Some(cancel);
+                self.export_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = export_gif(&req, &cancel_job, |p| {
+                        let _ = tx.send(ExportMsg::Progress(p as f32));
+                    });
+                    match res {
+                        Ok(_) => {
+                            let _ = tx.send(ExportMsg::Done {
+                                kind: ExportKind::AssetOrExternal,
+                                label,
+                                path: out_path,
+                            });
+                        }
+                        Err(rustrec_media::MediaError::Cancelled) => {
+                            let _ = tx.send(ExportMsg::Cancelled);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ExportMsg::Failed(e.to_string()));
+                        }
+                    }
+                });
+            }
+            ExportTargetKind::Audio => {
+                let fmt_lbl = state.audio_format.extension().to_uppercase();
+                let label = format!("Ses ({fmt_lbl})");
+                let req = AudioOnlyExportRequest {
+                    input_path: self.clip.file_path.clone(),
+                    output_path: out_path.clone(),
+                    start_secs: self.timeline.start,
+                    end_secs: self.timeline.end,
+                    format: state.audio_format,
+                    audio_stream_count: self.clip.audio_streams.len(),
+                    audio_mixes: self.mixes.clone(),
+                    speed: self.edit_speed,
+                    fade_in_secs: fade_secs,
+                    fade_out_secs: fade_secs,
+                    normalize_audio: state.normalize_audio,
+                };
+                self.export_progress = Some((format!("{label} dışa aktarılıyor…"), 0.0));
+                self.export_cancel = Some(cancel);
+                self.export_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = export_audio_only(&req, &cancel_job, |p| {
+                        let _ = tx.send(ExportMsg::Progress(p as f32));
+                    });
+                    match res {
+                        Ok(_) => {
+                            let _ = tx.send(ExportMsg::Done {
+                                kind: ExportKind::AssetOrExternal,
+                                label,
+                                path: out_path,
+                            });
+                        }
+                        Err(rustrec_media::MediaError::Cancelled) => {
+                            let _ = tx.send(ExportMsg::Cancelled);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ExportMsg::Failed(e.to_string()));
+                        }
+                    }
+                });
+            }
+        }
+        true
     }
 
     fn start_discord_export(&mut self) {
@@ -375,22 +820,30 @@ impl EditorView {
 
         // Klavye kısayolları (metin kutusu odaklı değilken)
         if !ctx.wants_keyboard_input() && !self.confirm_delete {
+            let modal_open = self.export_modal.is_some();
             let mut close = false;
+            let mut close_modal = false;
             let mut toggle_fs = false;
             let mut toggle_play = false;
             let mut seek_delta = 0.0f64;
             let mut step_dir: Option<bool> = None;
             let mut set_in = false;
             let mut set_out = false;
+            let mut undo_trim = false;
             let mut toggle_mute = false;
 
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Escape) {
-                    if self.fullscreen {
+                    if modal_open {
+                        close_modal = true;
+                    } else if self.fullscreen {
                         toggle_fs = true;
                     } else {
                         close = true;
                     }
+                }
+                if modal_open {
+                    return;
                 }
                 if i.key_pressed(egui::Key::Space) {
                     toggle_play = true;
@@ -415,6 +868,9 @@ impl EditorView {
                 if i.key_pressed(egui::Key::O) {
                     set_out = true;
                 }
+                if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Z) {
+                    undo_trim = true;
+                }
                 if i.key_pressed(egui::Key::M) {
                     toggle_mute = true;
                 }
@@ -423,6 +879,9 @@ impl EditorView {
                 }
             });
 
+            if close_modal {
+                self.export_modal = None;
+            }
             if close {
                 self.teardown();
                 return EditorOutcome::Close;
@@ -431,6 +890,7 @@ impl EditorView {
                 self.fullscreen = !self.fullscreen;
             }
             if toggle_play {
+                self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                 self.player.toggle_pause();
             }
             if seek_delta != 0.0 {
@@ -439,11 +899,14 @@ impl EditorView {
             if let Some(fwd) = step_dir {
                 self.player.step_frame(fwd);
             }
-            if set_in {
-                self.timeline.set_in_at_playhead();
+            if set_in && self.timeline.set_in_at_playhead() {
+                self.apply_trim_bounds_change(Some(TrimHandle::Start), false);
             }
-            if set_out {
-                self.timeline.set_out_at_playhead();
+            if set_out && self.timeline.set_out_at_playhead() {
+                self.apply_trim_bounds_change(Some(TrimHandle::End), false);
+            }
+            if undo_trim && self.timeline.undo_trim() {
+                self.apply_trim_bounds_change(None, false);
             }
             if toggle_mute {
                 let m = !self.player.is_muted();
@@ -551,20 +1014,36 @@ impl EditorView {
                                 }
 
                                 ui.add_space(6.0);
+                                let has_edits = self.has_active_edits();
                                 ui.columns(2, |cols| {
                                     let fast_btn = egui::Button::new("Hızlı Kırp")
                                         .fill(BG_CARD_HOVER)
                                         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                                         .min_size(egui::vec2(cols[0].available_width(), 32.0));
-                                    if cols[0].add_enabled(!busy, fast_btn).clicked() {
-                                        self.start_trim_export(false);
+                                    let fast_resp = cols[0].add_enabled(!busy && !has_edits, fast_btn);
+                                    if has_edits {
+                                        fast_resp.on_disabled_hover_text(
+                                            "Hız, kadraj, geçiş veya ses dengeleme açıkken kayıpsız kopya kullanılamaz. Dışa Aktar… seçeneğini kullanın.",
+                                        );
+                                    } else if fast_resp
+                                        .on_hover_text("Yeniden kodlamadan anında kırpar")
+                                        .clicked()
+                                    {
+                                        self.start_fast_trim_export();
                                     }
-                                    let acc_btn = egui::Button::new("Hassas Aktar")
-                                        .fill(BG_CARD_HOVER)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                        .min_size(egui::vec2(cols[1].available_width(), 32.0));
-                                    if cols[1].add_enabled(!busy, acc_btn).clicked() {
-                                        self.start_trim_export(true);
+
+                                    let exp_btn = egui::Button::new(
+                                        RichText::new("Dışa Aktar…")
+                                            .color(TEXT_ON_PRIMARY)
+                                            .strong(),
+                                    )
+                                    .fill(ACCENT_PRIMARY)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(egui::vec2(cols[1].available_width(), 32.0));
+                                    if cols[1].add_enabled(!busy, exp_btn).clicked() {
+                                        self.export_modal = Some(ExportModalState::new(
+                                            self.edit_normalize_audio,
+                                        ));
                                     }
                                 });
 
@@ -578,6 +1057,101 @@ impl EditorView {
                                         }
                                     }
                                 }
+                            });
+
+                            ui.add_space(10.0);
+
+                            // DÜZENLEME kartı (varsayılan kapalı)
+                            section_card_frame().show(ui, |ui| {
+                                let edit_header = if self.has_active_edits() {
+                                    "DÜZENLEME · Aktif"
+                                } else {
+                                    "DÜZENLEME"
+                                };
+                                egui::CollapsingHeader::new(
+                                    RichText::new(edit_header)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(if self.has_active_edits() {
+                                            ACCENT_PRIMARY
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .id_salt("editor_edit_controls")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new("Hız").size(11.5).color(TEXT_MUTED));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                        for sp in SPEED_OPTIONS {
+                                            let selected = (self.edit_speed - sp).abs() < 0.02;
+                                            if compact_pill(ui, &format_speed(sp), selected)
+                                                .clicked()
+                                            {
+                                                self.set_edit_speed(sp);
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Kadraj").size(11.5).color(TEXT_MUTED));
+                                    segmented_pill_row(
+                                        ui,
+                                        &mut self.edit_aspect_crop,
+                                        &[
+                                            (AspectCrop::Original, "Orijinal"),
+                                            (AspectCrop::Portrait9x16, "9:16"),
+                                            (AspectCrop::Square1x1, "1:1"),
+                                        ],
+                                    );
+
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Geçiş (Fade)")
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    segmented_pill_row(
+                                        ui,
+                                        &mut self.edit_fade,
+                                        &[
+                                            (FadePreset::None, "Yok"),
+                                            (FadePreset::HalfSec, "0.5 sn"),
+                                            (FadePreset::OneSec, "1 sn"),
+                                        ],
+                                    );
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Ses Dengele")
+                                                .size(12.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                toggle_switch(ui, &mut self.edit_normalize_audio);
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let snap_busy = self.snapshot_rx.is_some();
+                                    let snap_btn = egui::Button::new("Kareyi Kaydet (PNG)")
+                                        .fill(BG_CARD_HOVER)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                        .min_size(egui::vec2(ui.available_width(), 30.0));
+                                    if ui
+                                        .add_enabled(!snap_busy, snap_btn)
+                                        .on_hover_text("Mevcut kareyi PNG görseli olarak kaydeder")
+                                        .clicked()
+                                    {
+                                        self.start_capture_frame();
+                                    }
+                                });
                             });
 
                             ui.add_space(10.0);
@@ -851,6 +1425,7 @@ impl EditorView {
                         .on_hover_text("Oynat / Duraklat (Space)")
                         .clicked()
                     {
+                        self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                         self.player.toggle_pause();
                     }
                     let mute_txt = if self.player.is_muted() {
@@ -883,20 +1458,20 @@ impl EditorView {
                     }
 
                     // Oynatma hızı
-                    let cur_speed = self.player.speed();
+                    let cur_speed = self.edit_speed;
                     egui::ComboBox::from_id_salt("editor_speed")
                         .width(64.0)
-                        .selected_text(format!("{cur_speed:.1}×"))
+                        .selected_text(format_speed(cur_speed))
                         .show_ui(ui, |ui| {
-                            for sp in [0.5, 1.0, 1.5, 2.0] {
+                            for sp in SPEED_OPTIONS {
                                 if ui
                                     .selectable_label(
-                                        (cur_speed - sp).abs() < 0.05,
-                                        format!("{sp:.1}×"),
+                                        (cur_speed - sp).abs() < 0.02,
+                                        format_speed(sp),
                                     )
                                     .clicked()
                                 {
-                                    self.player.set_speed(sp);
+                                    self.set_edit_speed(sp);
                                 }
                             }
                         });
@@ -905,15 +1480,17 @@ impl EditorView {
                         .button("[ Başlangıç")
                         .on_hover_text("Başlangıcı bu ana ayarla (I)")
                         .clicked()
+                        && self.timeline.set_in_at_playhead()
                     {
-                        self.timeline.set_in_at_playhead();
+                        self.apply_trim_bounds_change(Some(TrimHandle::Start), false);
                     }
                     if ui
                         .button("Bitiş ]")
                         .on_hover_text("Bitişi bu ana ayarla (O)")
                         .clicked()
+                        && self.timeline.set_out_at_playhead()
                     {
-                        self.timeline.set_out_at_playhead();
+                        self.apply_trim_bounds_change(Some(TrimHandle::End), false);
                     }
 
                     let range_len = (self.timeline.end - self.timeline.start).max(0.0);
@@ -928,6 +1505,38 @@ impl EditorView {
                         .strong()
                         .color(ACCENT_TEAL),
                     );
+
+                    if self.timeline.can_undo()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Geri Al").size(11.5).color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            )
+                            .on_hover_text("Son kırpma değişikliğini geri al (Ctrl+Z)")
+                            .clicked()
+                        && self.timeline.undo_trim()
+                    {
+                        self.apply_trim_bounds_change(None, false);
+                    }
+
+                    if self.timeline.is_trimmed()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Sıfırla").size(11.5).color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            )
+                            .on_hover_text("Kırpmayı tüm klibe sıfırla")
+                            .clicked()
+                        && self.timeline.reset_trim()
+                    {
+                        self.apply_trim_bounds_change(None, false);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let fs_lbl = if self.fullscreen {
@@ -956,6 +1565,12 @@ impl EditorView {
 
                 ui.add_space(6.0);
                 let tl_action = self.timeline.show(ui);
+                if tl_action.range_changed {
+                    self.apply_trim_bounds_change(None, false);
+                }
+                if let Some(handle) = tl_action.trim_drag_finished {
+                    self.apply_trim_bounds_change(Some(handle), true);
+                }
                 if let Some((t, exact)) = tl_action.seek {
                     self.player.seek(t, exact);
                 }
@@ -1019,7 +1634,7 @@ impl EditorView {
 
                 ui.label(
                     RichText::new(
-                        "Kısayollar: Space Oynat/Duraklat · Sol/Sağ ±1 sn · Shift+Sol/Sağ Kare · I/O Kırp · M Sessiz · F Tam Ekran · Esc Geri",
+                        "Kısayollar: Space Oynat/Duraklat · Sol/Sağ ±1 sn · Shift+Sol/Sağ Kare · I/O Kırp · Ctrl+Z Geri Al · M Sessiz · F Tam Ekran · Esc Geri",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -1054,6 +1669,13 @@ impl EditorView {
                                 .fit_to_exact_size(draw_size)
                                 .sense(egui::Sense::click()),
                         );
+                        if self.edit_aspect_crop != AspectCrop::Original {
+                            draw_crop_guide_overlay(
+                                ui.painter(),
+                                resp.rect,
+                                self.edit_aspect_crop,
+                            );
+                        }
                         if resp.clicked() {
                             toggle_click = true;
                         }
@@ -1064,9 +1686,214 @@ impl EditorView {
                     });
                 }
                 if toggle_click {
+                    self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                     self.player.toggle_pause();
                 }
             });
+
+        // Dışa Aktar modalı
+        if self.export_modal.is_some() {
+            let mut close_modal = false;
+            let mut trigger_export: Option<bool> = None;
+            if let Some(mut modal) = self.export_modal.take() {
+                egui::Window::new("Dışa Aktar")
+                    .collapsible(false)
+                    .resizable(false)
+                    .fixed_size(egui::vec2(480.0, 0.0))
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(18)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("HAZIR PROFİL")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            for (preset, label) in [
+                                (ExportPreset::StandardMp4, "Standart MP4"),
+                                (ExportPreset::ShortsReels, "Shorts / Reels (9:16)"),
+                                (ExportPreset::Gif, "GIF"),
+                                (ExportPreset::AudioMp3, "Ses (MP3)"),
+                                (ExportPreset::WebM, "WebM"),
+                            ] {
+                                if compact_pill(ui, label, modal.preset == preset).clicked() {
+                                    modal.apply_preset(preset);
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                match modal.kind {
+                                    ExportTargetKind::Video => {
+                                        modal_option_row(ui, "Dosya Biçimi", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.container,
+                                                &[
+                                                    (ExportContainer::Mp4, "MP4"),
+                                                    (ExportContainer::Mkv, "MKV"),
+                                                    (ExportContainer::WebM, "WebM"),
+                                                ],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "Çözünürlük", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.resolution,
+                                                &[
+                                                    (ExportResolution::Original, "Orijinal"),
+                                                    (ExportResolution::P1080, "1080p"),
+                                                    (ExportResolution::P720, "720p"),
+                                                ],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "FPS", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.fps,
+                                                &[
+                                                    (ExportFps::Original, "Orijinal"),
+                                                    (ExportFps::Fps60, "60"),
+                                                    (ExportFps::Fps30, "30"),
+                                                ],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "Kalite", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.quality,
+                                                &[
+                                                    (ExportQuality::High, "Yüksek"),
+                                                    (ExportQuality::Balanced, "Dengeli"),
+                                                    (ExportQuality::Compact, "Küçük"),
+                                                ],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "Ses", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.audio_mode,
+                                                &[
+                                                    (AudioExportMode::MixToStereo, "Birleştir"),
+                                                    (
+                                                        AudioExportMode::KeepSeparateTracks,
+                                                        "Ayrı İzler",
+                                                    ),
+                                                ],
+                                            );
+                                        });
+                                    }
+                                    ExportTargetKind::Gif => {
+                                        modal_option_row(ui, "Çözünürlük", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.gif_height,
+                                                &[(480, "480p"), (720, "720p")],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "FPS", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.gif_fps,
+                                                &[(15, "15 FPS"), (20, "20 FPS")],
+                                            );
+                                        });
+                                    }
+                                    ExportTargetKind::Audio => {
+                                        modal_option_row(ui, "Dosya Biçimi", |ui| {
+                                            segmented_pill_row(
+                                                ui,
+                                                &mut modal.audio_format,
+                                                &[
+                                                    (AudioOnlyFormat::Mp3, "MP3"),
+                                                    (AudioOnlyFormat::Wav, "WAV"),
+                                                ],
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        modal_option_row(ui, "Ses Dengele", |ui| {
+                                            toggle_switch(ui, &mut modal.normalize_audio);
+                                        });
+                                    }
+                                }
+                            });
+
+                        ui.add_space(10.0);
+                        let eff_crop = modal.crop_override.unwrap_or(self.edit_aspect_crop);
+                        let summary = self.format_edit_summary(eff_crop, modal.normalize_audio);
+                        egui::Frame::NONE
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(summary).size(11.5).color(TEXT_MUTED));
+                            });
+
+                        ui.add_space(14.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let primary_btn = egui::Button::new(
+                                RichText::new("Kütüphaneye Aktar")
+                                    .color(TEXT_ON_PRIMARY)
+                                    .strong(),
+                            )
+                            .fill(ACCENT_PRIMARY)
+                            .stroke(Stroke::NONE)
+                            .min_size(egui::vec2(0.0, 32.0));
+                            if ui.add(primary_btn).clicked() {
+                                trigger_export = Some(false);
+                            }
+
+                            let save_as_btn = egui::Button::new("Farklı Kaydet…")
+                                .fill(BG_CARD_HOVER)
+                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                .min_size(egui::vec2(0.0, 32.0));
+                            if ui.add(save_as_btn).clicked() {
+                                trigger_export = Some(true);
+                            }
+
+                            let cancel_btn = egui::Button::new("Vazgeç")
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .min_size(egui::vec2(0.0, 32.0));
+                            if ui.add(cancel_btn).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+
+                if let Some(save_as) = trigger_export {
+                    if self.start_modal_export(&modal, save_as) {
+                        close_modal = true;
+                    }
+                }
+                if !close_modal {
+                    self.export_modal = Some(modal);
+                }
+            }
+        }
 
         // Silme onay penceresi
         if self.confirm_delete {
@@ -1123,4 +1950,118 @@ impl EditorView {
 
         outcome
     }
+}
+
+fn format_speed(speed: f64) -> String {
+    if (speed - 0.75).abs() < 0.02 {
+        "0.75x".to_string()
+    } else if (speed - speed.round()).abs() < 0.02 {
+        format!("{:.0}x", speed.round())
+    } else {
+        format!("{speed:.1}x")
+    }
+}
+
+fn compact_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let fill = if selected { ACCENT_PRIMARY } else { BG_INPUT };
+    let border = if selected {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let fg = if selected {
+        TEXT_ON_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.5).strong().color(fg))
+            .fill(fill)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(14))
+            .min_size(egui::vec2(0.0, 24.0)),
+    )
+}
+
+fn modal_option_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(TEXT_PRIMARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            add_control(ui);
+        });
+    });
+}
+
+fn draw_crop_guide_overlay(painter: &egui::Painter, rect: egui::Rect, crop: AspectCrop) {
+    let target_aspect = match crop {
+        AspectCrop::Original => return,
+        AspectCrop::Portrait9x16 => 9.0_f32 / 16.0_f32,
+        AspectCrop::Square1x1 => 1.0_f32,
+    };
+    let src_w = rect.width().max(1.0);
+    let src_h = rect.height().max(1.0);
+    let src_aspect = src_w / src_h;
+
+    let crop_rect = if src_aspect > target_aspect {
+        let cw = src_h * target_aspect;
+        let x0 = rect.center().x - cw * 0.5;
+        egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x0 + cw, rect.bottom()))
+    } else {
+        let ch = src_w / target_aspect;
+        let y0 = rect.center().y - ch * 0.5;
+        egui::Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y0 + ch))
+    };
+
+    let scrim = Color32::from_black_alpha(145);
+    if crop_rect.left() > rect.left() {
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.left_top(), egui::pos2(crop_rect.left(), rect.bottom())),
+            CornerRadius::ZERO,
+            scrim,
+        );
+    }
+    if crop_rect.right() < rect.right() {
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(crop_rect.right(), rect.top()), rect.right_bottom()),
+            CornerRadius::ZERO,
+            scrim,
+        );
+    }
+    if crop_rect.top() > rect.top() {
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), crop_rect.top())),
+            CornerRadius::ZERO,
+            scrim,
+        );
+    }
+    if crop_rect.bottom() < rect.bottom() {
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(rect.left(), crop_rect.bottom()), rect.right_bottom()),
+            CornerRadius::ZERO,
+            scrim,
+        );
+    }
+
+    painter.rect_stroke(
+        crop_rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.5_f32, ACCENT_TEAL),
+        egui::StrokeKind::Inside,
+    );
+
+    let badge = match crop {
+        AspectCrop::Portrait9x16 => "9:16",
+        AspectCrop::Square1x1 => "1:1",
+        AspectCrop::Original => "",
+    };
+    let label_pos = egui::pos2(crop_rect.left() + 8.0, crop_rect.top() + 8.0);
+    let badge_rect = egui::Rect::from_min_size(label_pos, egui::vec2(36.0, 20.0));
+    painter.rect_filled(badge_rect, CornerRadius::same(4), Color32::from_black_alpha(175));
+    painter.text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        badge,
+        egui::FontId::proportional(11.0),
+        ACCENT_TEAL,
+    );
 }
