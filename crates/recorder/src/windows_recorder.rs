@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, Utc};
 use rustrec_core::{
-    configure_background_command, resolve_bundled_binary, AppConfig, CaptureTarget,
-    ContainerFormat, QualityPreset, RecorderState, ReplayStorage, Resolution, VideoCodec,
+    configure_background_command, resolve_bundled_binary, sanitize_app_list, AppConfig,
+    AudioConfig, CaptureTarget, ContainerFormat, DesktopAudioMode, QualityPreset, RecorderState,
+    ReplayStorage, Resolution, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
@@ -23,7 +24,8 @@ use crate::args::LaunchOptions;
 use crate::discover::{MonitorInfo, SystemCapabilities};
 use crate::error::RecorderError;
 use crate::windows_audio::{
-    spawn_audio_pipe, AudioCaptureHandle, CAPTURE_CHANNELS, CAPTURE_SAMPLE_RATE,
+    spawn_audio_pipe_for_target, AudioCaptureHandle, WindowsAudioCaptureTarget, CAPTURE_CHANNELS,
+    CAPTURE_SAMPLE_RATE,
 };
 
 const MAX_STDERR_LINES: usize = 40;
@@ -160,7 +162,7 @@ pub fn query_windows_system_info() -> Result<SystemCapabilities, RecorderError> 
 
     Ok(SystemCapabilities {
         display_server: Some("windows".to_string()),
-        supports_app_audio: false,
+        supports_app_audio: true,
         gsr_version: Some("ffmpeg-dxgi".to_string()),
         gpu_vendor,
         card_path: None,
@@ -464,33 +466,157 @@ fn apply_audio_track_metadata(cmd: &mut Command, labels: &[String]) {
         cmd.args([&format!("-metadata:s:a:{i}"), &format!("title={label}")]);
     }
     if labels.len() >= 3 {
-        cmd.args([
-            "-disposition:a:0",
-            "default",
-            "-disposition:a:1",
-            "0",
-            "-disposition:a:2",
-            "0",
-        ]);
+        cmd.args(["-disposition:a:0", "default"]);
+        for i in 1..labels.len() {
+            cmd.args([&format!("-disposition:a:{i}"), "0"]);
+        }
     }
 }
 
-fn build_audio_filter_graph(
-    has_desktop: bool,
-    has_mic: bool,
-    mic_noise_suppression: bool,
-) -> Option<String> {
-    match (has_desktop, has_mic, mic_noise_suppression) {
-        (true, true, true) => Some(format!(
-            "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]{MIC_NOISE_FILTER},asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixed]"
-        )),
-        (true, true, false) => Some(
-            "[1:a:0]asplit=2[d_mix][d_iso];[2:a:0]asplit=2[m_mix][m_iso];[d_mix][m_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixed]"
-                .to_string(),
-        ),
-        (false, true, true) => Some(format!("[1:a:0]{MIC_NOISE_FILTER}[m_clean]")),
-        _ => None,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsAudioTrackSpec {
+    role: &'static str,
+    label: String,
+    is_mic: bool,
+    target: WindowsAudioCaptureTarget,
+}
+
+fn format_app_track_label(label: &str, apps: &[String]) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        apps.join(", ")
+    } else if trimmed == "Sohbet / Uygulama" && apps.len() == 1 {
+        format!("Sohbet ({})", apps[0])
+    } else {
+        trimmed.to_string()
     }
+}
+
+fn resolve_windows_audio_plan(audio: &AudioConfig) -> Vec<WindowsAudioTrackSpec> {
+    let mut specs = Vec::new();
+    let desktop_apps = sanitize_app_list(&audio.desktop_apps);
+    let app_apps = sanitize_app_list(&audio.app_track.apps);
+
+    if audio.desktop.enabled {
+        let target = match audio.desktop_mode {
+            DesktopAudioMode::AllDesktop => {
+                if audio.app_track.enabled
+                    && audio.app_track.exclude_from_desktop
+                    && !app_apps.is_empty()
+                {
+                    WindowsAudioCaptureTarget::DesktopExcludeApps {
+                        fallback_device: audio.desktop.source.clone(),
+                        excluded_apps: app_apps.clone(),
+                    }
+                } else {
+                    WindowsAudioCaptureTarget::Device {
+                        source: audio.desktop.source.clone(),
+                        is_input: false,
+                    }
+                }
+            }
+            DesktopAudioMode::ExcludeApps => {
+                let mut combined = desktop_apps.clone();
+                if audio.app_track.enabled && audio.app_track.exclude_from_desktop {
+                    combined.extend(app_apps.iter().cloned());
+                }
+                let excluded = sanitize_app_list(&combined);
+                if !excluded.is_empty() {
+                    WindowsAudioCaptureTarget::DesktopExcludeApps {
+                        fallback_device: audio.desktop.source.clone(),
+                        excluded_apps: excluded,
+                    }
+                } else {
+                    WindowsAudioCaptureTarget::Device {
+                        source: audio.desktop.source.clone(),
+                        is_input: false,
+                    }
+                }
+            }
+            DesktopAudioMode::IncludeApps => {
+                if !desktop_apps.is_empty() {
+                    WindowsAudioCaptureTarget::IncludeApps { apps: desktop_apps }
+                } else {
+                    WindowsAudioCaptureTarget::Device {
+                        source: audio.desktop.source.clone(),
+                        is_input: false,
+                    }
+                }
+            }
+        };
+        specs.push(WindowsAudioTrackSpec {
+            role: "desktop",
+            label: "Oyun / Masaüstü".to_string(),
+            is_mic: false,
+            target,
+        });
+    }
+
+    if audio.app_track.enabled && !app_apps.is_empty() {
+        let label = format_app_track_label(&audio.app_track.label, &app_apps);
+        specs.push(WindowsAudioTrackSpec {
+            role: "app",
+            label,
+            is_mic: false,
+            target: WindowsAudioCaptureTarget::IncludeApps { apps: app_apps },
+        });
+    }
+
+    if audio.microphone.enabled {
+        specs.push(WindowsAudioTrackSpec {
+            role: "mic",
+            label: "Mikrofon".to_string(),
+            is_mic: true,
+            target: WindowsAudioCaptureTarget::Device {
+                source: audio.microphone.source.clone(),
+                is_input: true,
+            },
+        });
+    }
+
+    specs
+}
+
+fn build_audio_filter_graph(
+    raw_count: usize,
+    mic_pos: Option<usize>,
+    mic_noise_suppression: bool,
+) -> Option<(String, Vec<String>)> {
+    if raw_count == 0 {
+        return None;
+    }
+    if raw_count == 1 {
+        return if mic_pos == Some(0) && mic_noise_suppression {
+            Some((
+                format!("[1:a:0]{MIC_NOISE_FILTER}[a0_clean]"),
+                vec!["[a0_clean]".to_string()],
+            ))
+        } else {
+            None
+        };
+    }
+
+    let mut parts = Vec::with_capacity(raw_count + 1);
+    let mut mix_inputs = String::new();
+    let mut maps = Vec::with_capacity(raw_count + 1);
+    maps.push("[mixed]".to_string());
+
+    for k in 0..raw_count {
+        let in_idx = k + 1;
+        let prefix = if mic_pos == Some(k) && mic_noise_suppression {
+            format!("{MIC_NOISE_FILTER},")
+        } else {
+            String::new()
+        };
+        parts.push(format!("[{in_idx}:a:0]{prefix}asplit=2[mix_{k}][iso_{k}]"));
+        mix_inputs.push_str(&format!("[mix_{k}]"));
+        maps.push(format!("[iso_{k}]"));
+    }
+
+    parts.push(format!(
+        "{mix_inputs}amix=inputs={raw_count}:duration=longest:dropout_transition=0:normalize=0[mixed]"
+    ));
+    Some((parts.join(";"), maps))
 }
 
 fn supports_d3d11_input(encoder: &str) -> bool {
@@ -672,36 +798,27 @@ impl ReplayRecorder {
 
         let mut audio_handles = Vec::new();
         let mut raw_audio_labels: Vec<String> = Vec::new();
-        let mut has_desktop = false;
-        let mut has_mic = false;
-        if config.audio.desktop.enabled {
-            match spawn_audio_pipe(
-                "desktop",
-                config.audio.desktop.source.clone(),
-                false,
-                Arc::new(AtomicBool::new(false)),
-            ) {
+        let mut raw_roles: Vec<&'static str> = Vec::new();
+        let mut mic_pos: Option<usize> = None;
+
+        for spec in resolve_windows_audio_plan(&config.audio) {
+            let muted_flag = if spec.is_mic {
+                Arc::clone(&self.mic_muted)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
+            match spawn_audio_pipe_for_target(spec.role, spec.target, muted_flag) {
                 Ok(h) => {
+                    if spec.is_mic {
+                        mic_pos = Some(audio_handles.len());
+                    }
                     audio_handles.push(h);
-                    raw_audio_labels.push("Oyun / Masaüstü".to_string());
-                    has_desktop = true;
+                    raw_audio_labels.push(spec.label);
+                    raw_roles.push(spec.role);
                 }
-                Err(e) => tracing::warn!(error = %e, "Masaüstü WASAPI sesi başlatılamadı"),
-            }
-        }
-        if config.audio.microphone.enabled {
-            match spawn_audio_pipe(
-                "mic",
-                config.audio.microphone.source.clone(),
-                true,
-                Arc::clone(&self.mic_muted),
-            ) {
-                Ok(h) => {
-                    audio_handles.push(h);
-                    raw_audio_labels.push("Mikrofon".to_string());
-                    has_mic = true;
+                Err(e) => {
+                    tracing::warn!(role = spec.role, error = %e, "WASAPI ses kanalı başlatılamadı");
                 }
-                Err(e) => tracing::warn!(error = %e, "Mikrofon WASAPI sesi başlatılamadı"),
             }
         }
 
@@ -804,39 +921,32 @@ impl ReplayRecorder {
             ]);
         }
 
-        // İki ses kaynağı da açıksa İz 0'a Birleşik (Oyun + Mikrofon) yazılır; harici oynatıcılar
+        // 2 veya 3 ham ses kaynağı açıksa İz 0'a Birleşik kanal yazılır; harici oynatıcılar
         // (Windows Medya Oynatıcı, VLC, tarayıcı, Discord) varsayılan olarak İz 0'ı oynatır.
         let mic_noise_suppression = config.audio.mic_noise_suppression;
-        let audio_filter = build_audio_filter_graph(has_desktop, has_mic, mic_noise_suppression);
-        let planned_track_labels = if has_desktop && has_mic {
-            if let Some(filter) = audio_filter {
-                cmd.args(["-filter_complex", &filter]);
+        let audio_filter =
+            build_audio_filter_graph(audio_handles.len(), mic_pos, mic_noise_suppression);
+        let planned_track_labels = if let Some((filter, maps)) = audio_filter {
+            cmd.args(["-filter_complex", &filter, "-map", "0:v:0"]);
+            for m in &maps {
+                cmd.args(["-map", m]);
             }
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "[mixed]",
-                "-map",
-                "[d_iso]",
-                "-map",
-                "[m_iso]",
-            ]);
-            vec![
-                "Birleşik (Oyun + Mikrofon)".to_string(),
-                raw_audio_labels[0].clone(),
-                raw_audio_labels[1].clone(),
-            ]
-        } else if let Some(filter) = audio_filter {
-            cmd.args([
-                "-filter_complex",
-                &filter,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[m_clean]",
-            ]);
-            raw_audio_labels
+            if audio_handles.len() >= 2 {
+                let combined_label = if raw_roles.len() == 2
+                    && raw_roles[0] == "desktop"
+                    && raw_roles[1] == "mic"
+                {
+                    "Birleşik (Oyun + Mikrofon)".to_string()
+                } else {
+                    format!("Birleşik ({})", raw_audio_labels.join(" + "))
+                };
+                let mut labels = Vec::with_capacity(raw_audio_labels.len() + 1);
+                labels.push(combined_label);
+                labels.extend(raw_audio_labels);
+                labels
+            } else {
+                raw_audio_labels
+            }
         } else {
             cmd.args(["-map", "0:v:0"]);
             for i in 0..audio_handles.len() {
@@ -1618,18 +1728,50 @@ mod tests {
     }
 
     #[test]
-    fn audio_filter_graph_handles_noise_suppression_and_3_tracks() {
-        let both_ns = build_audio_filter_graph(true, true, true).unwrap();
+    fn audio_filter_graph_handles_noise_suppression_3_and_4_tracks() {
+        let (both_ns, both_maps) = build_audio_filter_graph(2, Some(1), true).unwrap();
         assert!(both_ns.contains(MIC_NOISE_FILTER));
         assert!(both_ns.contains("[mixed]"));
-        assert!(both_ns.contains("[d_iso]"));
-        assert!(both_ns.contains("[m_iso]"));
+        assert_eq!(both_maps, vec!["[mixed]", "[iso_0]", "[iso_1]"]);
 
-        let mic_only_ns = build_audio_filter_graph(false, true, true).unwrap();
+        let (three_raw, three_maps) = build_audio_filter_graph(3, Some(2), true).unwrap();
+        assert!(three_raw.contains("amix=inputs=3:duration=longest:dropout_transition=0:normalize=0[mixed]"));
+        assert!(three_raw.contains(&format!("[3:a:0]{MIC_NOISE_FILTER},asplit=2[mix_2][iso_2]")));
+        assert_eq!(three_maps, vec!["[mixed]", "[iso_0]", "[iso_1]", "[iso_2]"]);
+
+        let (mic_only_ns, mic_maps) = build_audio_filter_graph(1, Some(0), true).unwrap();
         assert!(mic_only_ns.contains(MIC_NOISE_FILTER));
-        assert!(mic_only_ns.contains("[m_clean]"));
+        assert_eq!(mic_maps, vec!["[a0_clean]"]);
 
-        assert!(build_audio_filter_graph(true, false, true).is_none());
+        assert!(build_audio_filter_graph(1, None, true).is_none());
+        assert!(build_audio_filter_graph(0, None, false).is_none());
+    }
+
+    #[test]
+    fn resolve_windows_audio_plan_handles_app_separation() {
+        let mut cfg = AppConfig::default();
+        let default_plan = resolve_windows_audio_plan(&cfg.audio);
+        assert_eq!(default_plan.len(), 2);
+        assert_eq!(default_plan[0].role, "desktop");
+        assert_eq!(default_plan[1].role, "mic");
+
+        cfg.audio.desktop_mode = DesktopAudioMode::ExcludeApps;
+        cfg.audio.desktop_apps = vec!["Spotify".to_string()];
+        cfg.audio.app_track.enabled = true;
+        cfg.audio.app_track.apps = vec!["Discord".to_string()];
+        cfg.audio.app_track.exclude_from_desktop = true;
+        let plan = resolve_windows_audio_plan(&cfg.audio);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].target, WindowsAudioCaptureTarget::DesktopExcludeApps {
+            fallback_device: "default_output".to_string(),
+            excluded_apps: vec!["Spotify".to_string(), "Discord".to_string()],
+        });
+        assert_eq!(plan[1].role, "app");
+        assert_eq!(plan[1].label, "Sohbet (Discord)");
+        assert_eq!(plan[1].target, WindowsAudioCaptureTarget::IncludeApps {
+            apps: vec!["Discord".to_string()],
+        });
+        assert_eq!(plan[2].role, "mic");
     }
 
     #[test]

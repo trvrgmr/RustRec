@@ -11,8 +11,8 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use rustrec_core::{
-    AppConfig, CaptureTarget, ContainerFormat, HudPosition, QualityPreset, ReplayStorage,
-    Resolution, VideoCodec,
+    normalize_app_match_key, parse_app_list, AppConfig, CaptureTarget, ContainerFormat,
+    DesktopAudioMode, HudPosition, QualityPreset, ReplayStorage, Resolution, VideoCodec,
 };
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo, SystemCapabilities};
 
@@ -24,6 +24,7 @@ struct DiscoveryPayload {
     caps: Option<SystemCapabilities>,
     monitors: Vec<MonitorInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
+    audio_apps: Vec<String>,
 }
 
 const FPS_OPTIONS: [u32; 3] = [30, 60, 120];
@@ -240,6 +241,7 @@ pub fn show_preferences_dialog(
         "opus".to_string()
     }));
     let audio_bitrate_state = Rc::new(Cell::new(initial.audio.audio_bitrate_kbps));
+    let desktop_mode_state = Rc::new(Cell::new(initial.audio.desktop_mode));
     let save_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.save_clip.clone()));
     let toggle_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_replay.clone()));
     let mute_mic_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_mic_mute.clone()));
@@ -634,6 +636,182 @@ pub fn show_preferences_dialog(
     );
     audio_ch_card.append(&r_row);
     audio_body.append(&audio_ch_card);
+
+    audio_body.append(&make_section_label("Uygulama Bazlı Ses Ayrıştırma"));
+    let app_audio_card = make_card();
+
+    let desktop_apps_entry = gtk4::Entry::builder()
+        .text(initial.audio.desktop_apps.join(", "))
+        .placeholder_text("örn. spotify, chrome")
+        .width_chars(24)
+        .valign(gtk4::Align::Center)
+        .build();
+    let desktop_apps_chips = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .margin_start(18)
+        .margin_end(18)
+        .margin_bottom(10)
+        .visible(initial.audio.desktop_mode != DesktopAudioMode::AllDesktop)
+        .build();
+    let (desktop_apps_row, desktop_apps_desc) = make_row(
+        "Hedef Uygulamalar",
+        if initial.audio.desktop_mode == DesktopAudioMode::IncludeApps {
+            "Masaüstü kanalında yalnızca bu uygulamaların sesi kaydedilir."
+        } else {
+            "Masaüstü sesinden hariç tutulacak uygulama adları (virgülle ayırın)."
+        },
+        &desktop_apps_entry,
+        false,
+    );
+    desktop_apps_row.set_visible(initial.audio.desktop_mode != DesktopAudioMode::AllDesktop);
+
+    let dm_state_c = Rc::clone(&desktop_mode_state);
+    let da_row_c = desktop_apps_row.clone();
+    let da_chips_c = desktop_apps_chips.clone();
+    let da_desc_c = desktop_apps_desc.clone();
+    let (dm_seg, _) = make_segmented_pills(
+        &[
+            (DesktopAudioMode::AllDesktop, "Tüm Masaüstü"),
+            (DesktopAudioMode::ExcludeApps, "Uygulama Hariç Tut"),
+            (DesktopAudioMode::IncludeApps, "Yalnızca Seçili"),
+        ],
+        initial.audio.desktop_mode,
+        Rc::new(move |mode| {
+            dm_state_c.set(mode);
+            let show = mode != DesktopAudioMode::AllDesktop;
+            da_row_c.set_visible(show);
+            da_chips_c.set_visible(show);
+            da_desc_c.set_label(if mode == DesktopAudioMode::IncludeApps {
+                "Masaüstü kanalında yalnızca bu uygulamaların sesi kaydedilir."
+            } else {
+                "Masaüstü sesinden hariç tutulacak uygulama adları (virgülle ayırın)."
+            });
+        }),
+    );
+    let (r_row, _) = make_row(
+        "Masaüstü Ses Kapsamı",
+        "Müzik veya sohbet uygulamalarını masaüstü kanalından ayırmak için mod seçin.",
+        &dm_seg,
+        true,
+    );
+    app_audio_card.append(&r_row);
+    app_audio_card.append(&desktop_apps_row);
+    app_audio_card.append(&desktop_apps_chips);
+
+    let app_track_sw = gtk4::Switch::builder()
+        .active(initial.audio.app_track.enabled)
+        .build();
+    let (r_row, _) = make_row(
+        "Ayrı Uygulama Kanalı",
+        "Discord veya sohbet uygulamasını düzenleyicide bağımsız ses kanalı olarak kaydet.",
+        &app_track_sw,
+        false,
+    );
+    app_audio_card.append(&r_row);
+
+    let app_track_entry = gtk4::Entry::builder()
+        .text(initial.audio.app_track.apps.join(", "))
+        .placeholder_text("örn. discord, vesktop")
+        .width_chars(24)
+        .valign(gtk4::Align::Center)
+        .build();
+    let (app_track_apps_row, _) = make_row(
+        "Ayrı Kanal Uygulamaları",
+        "Bu kanalda toplanacak uygulama adları (virgülle ayırın).",
+        &app_track_entry,
+        false,
+    );
+    let app_track_chips = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .margin_start(18)
+        .margin_end(18)
+        .margin_bottom(10)
+        .build();
+    let app_track_label_entry = gtk4::Entry::builder()
+        .text(&initial.audio.app_track.label)
+        .width_chars(24)
+        .valign(gtk4::Align::Center)
+        .build();
+    let (app_track_label_row, _) = make_row(
+        "Kanal Adı",
+        "Düzenleyici ses mikserinde gösterilecek ad.",
+        &app_track_label_entry,
+        false,
+    );
+    let app_track_excl_sw = gtk4::Switch::builder()
+        .active(initial.audio.app_track.exclude_from_desktop)
+        .build();
+    let (app_track_excl_row, _) = make_row(
+        "Masaüstü Kanalından Hariç Tut",
+        "Çift ses oluşmaması için seçili uygulamaları oyun/masaüstü kanalından çıkarır.",
+        &app_track_excl_sw,
+        false,
+    );
+
+    let init_at_en = initial.audio.app_track.enabled;
+    app_track_apps_row.set_visible(init_at_en);
+    app_track_chips.set_visible(init_at_en);
+    app_track_label_row.set_visible(init_at_en);
+    app_track_excl_row.set_visible(init_at_en);
+
+    {
+        let r1 = app_track_apps_row.clone();
+        let r2 = app_track_chips.clone();
+        let r3 = app_track_label_row.clone();
+        let r4 = app_track_excl_row.clone();
+        app_track_sw.connect_state_set(move |_, active| {
+            r1.set_visible(active);
+            r2.set_visible(active);
+            r3.set_visible(active);
+            r4.set_visible(active);
+            glib::Propagation::Proceed
+        });
+    }
+
+    let populate_chips = |flow: &gtk4::FlowBox, entry: &gtk4::Entry, apps: &[String]| {
+        while let Some(child) = flow.first_child() {
+            flow.remove(&child);
+        }
+        for app in apps {
+            let btn = gtk4::Button::builder()
+                .label(app)
+                .css_classes(["pill", "flat"])
+                .build();
+            let entry_c = entry.clone();
+            let app_name = app.clone();
+            btn.connect_clicked(move |_| {
+                let mut list = parse_app_list(&entry_c.text());
+                let key = normalize_app_match_key(&app_name);
+                if let Some(pos) = list.iter().position(|x| normalize_app_match_key(x) == key) {
+                    list.remove(pos);
+                } else {
+                    list.push(app_name.clone());
+                }
+                entry_c.set_text(&list.join(", "));
+            });
+            flow.insert(&btn, -1);
+        }
+    };
+    populate_chips(
+        &desktop_apps_chips,
+        &desktop_apps_entry,
+        &["spotify".to_string(), "discord".to_string(), "firefox".to_string()],
+    );
+    populate_chips(
+        &app_track_chips,
+        &app_track_entry,
+        &["discord".to_string(), "vesktop".to_string(), "teamspeak".to_string()],
+    );
+
+    app_audio_card.append(&app_track_apps_row);
+    app_audio_card.append(&app_track_chips);
+    app_audio_card.append(&app_track_label_row);
+    app_audio_card.append(&app_track_excl_row);
+    audio_body.append(&app_audio_card);
 
     audio_body.append(&make_section_label("Ses Kalitesi"));
     let audio_enc_card = make_card();
@@ -1139,10 +1317,12 @@ pub fn show_preferences_dialog(
             .and_then(|p| discover::query_system_info_cached(p).ok());
         let monitors = discover::list_monitors().unwrap_or_default();
         let audio_devices = discover::list_audio_devices().unwrap_or_default();
+        let audio_apps = discover::list_application_audio().unwrap_or_default();
         let _ = tx.send(DiscoveryPayload {
             caps,
             monitors,
             audio_devices,
+            audio_apps,
         });
     });
 
@@ -1157,6 +1337,10 @@ pub fn show_preferences_dialog(
         let mic_ids = Rc::clone(&mic_ids);
         let mic_model = mic_model.clone();
         let mic_dd = mic_dd.clone();
+        let da_chips_async = desktop_apps_chips.clone();
+        let da_entry_async = desktop_apps_entry.clone();
+        let at_chips_async = app_track_chips.clone();
+        let at_entry_async = app_track_entry.clone();
         let init_target = initial.recorder.capture_target.clone();
         let init_desktop = initial.audio.desktop.source.clone();
         let init_mic = initial.audio.microphone.source.clone();
@@ -1210,6 +1394,58 @@ pub fn show_preferences_dialog(
                     }
                     if let Some(pos) = mic_ids.borrow().iter().position(|id| id == &init_mic) {
                         mic_dd.set_selected(pos as u32);
+                    }
+
+                    if !payload.audio_apps.is_empty() {
+                        let mut d_list = vec![
+                            "spotify".to_string(),
+                            "discord".to_string(),
+                            "firefox".to_string(),
+                        ];
+                        let mut a_list = vec![
+                            "discord".to_string(),
+                            "vesktop".to_string(),
+                            "teamspeak".to_string(),
+                        ];
+                        for app in &payload.audio_apps {
+                            let key = normalize_app_match_key(app);
+                            if !d_list.iter().any(|c| normalize_app_match_key(c) == key) {
+                                d_list.push(app.clone());
+                            }
+                            if !a_list.iter().any(|c| normalize_app_match_key(c) == key) {
+                                a_list.push(app.clone());
+                            }
+                        }
+                        for (flow, entry, apps) in [
+                            (&da_chips_async, &da_entry_async, &d_list),
+                            (&at_chips_async, &at_entry_async, &a_list),
+                        ] {
+                            while let Some(child) = flow.first_child() {
+                                flow.remove(&child);
+                            }
+                            for app in apps {
+                                let btn = gtk4::Button::builder()
+                                    .label(app)
+                                    .css_classes(["pill", "flat"])
+                                    .build();
+                                let entry_c = entry.clone();
+                                let app_name = app.clone();
+                                btn.connect_clicked(move |_| {
+                                    let mut list = parse_app_list(&entry_c.text());
+                                    let key = normalize_app_match_key(&app_name);
+                                    if let Some(pos) = list
+                                        .iter()
+                                        .position(|x| normalize_app_match_key(x) == key)
+                                    {
+                                        list.remove(pos);
+                                    } else {
+                                        list.push(app_name.clone());
+                                    }
+                                    entry_c.set_text(&list.join(", "));
+                                });
+                                flow.insert(&btn, -1);
+                            }
+                        }
                     }
 
                     glib::ControlFlow::Break
@@ -1275,6 +1511,17 @@ pub fn show_preferences_dialog(
                 cfg.audio.microphone.source = src.clone();
             }
             cfg.audio.mic_noise_suppression = mic_ns_sw.is_active();
+            cfg.audio.desktop_mode = desktop_mode_state.get();
+            cfg.audio.desktop_apps = parse_app_list(&desktop_apps_entry.text());
+            cfg.audio.app_track.enabled = app_track_sw.is_active();
+            cfg.audio.app_track.apps = parse_app_list(&app_track_entry.text());
+            let label_trimmed = app_track_label_entry.text().trim().to_string();
+            cfg.audio.app_track.label = if label_trimmed.is_empty() {
+                "Sohbet / Uygulama".to_string()
+            } else {
+                label_trimmed
+            };
+            cfg.audio.app_track.exclude_from_desktop = app_track_excl_sw.is_active();
             cfg.audio.audio_codec = audio_codec_state.borrow().clone();
             cfg.audio.audio_bitrate_kbps = if AUDIO_BITRATES.contains(&audio_bitrate_state.get()) {
                 audio_bitrate_state.get()

@@ -9,8 +9,8 @@ static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use crate::error::CoreError;
 use crate::types::{
-    AudioTrackConfig, CaptureTarget, ContainerFormat, HudPosition, HudSize, QualityPreset,
-    ReplayStorage, Resolution, VideoCodec,
+    AppAudioTrackConfig, AudioTrackConfig, CaptureTarget, ContainerFormat, DesktopAudioMode,
+    HudPosition, HudSize, QualityPreset, ReplayStorage, Resolution, VideoCodec,
 };
 use crate::APP_NAME;
 
@@ -100,6 +100,12 @@ pub struct AudioConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default)]
     pub mic_noise_suppression: bool,
+    #[serde(default)]
+    pub desktop_mode: DesktopAudioMode,
+    #[serde(default)]
+    pub desktop_apps: Vec<String>,
+    #[serde(default)]
+    pub app_track: AppAudioTrackConfig,
 }
 
 impl Default for AudioConfig {
@@ -118,6 +124,9 @@ impl Default for AudioConfig {
             audio_codec: "opus".to_string(),
             audio_bitrate_kbps: 128,
             mic_noise_suppression: false,
+            desktop_mode: DesktopAudioMode::AllDesktop,
+            desktop_apps: Vec::new(),
+            app_track: AppAudioTrackConfig::default(),
         }
     }
 }
@@ -640,5 +649,65 @@ hud_position = "top_right"
         assert_eq!(reloaded.general.hud_duration_ms, 4000);
         assert_eq!(reloaded.general.hud_size, HudSize::Large);
         assert!(!reloaded.general.hud_show_details);
+    }
+
+    #[test]
+    fn legacy_toml_without_app_audio_fields_defaults_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy_app_audio.toml");
+        fs::write(
+            &path,
+            r#"
+[audio]
+audio_codec = "opus"
+audio_bitrate_kbps = 128
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.audio.desktop_mode, DesktopAudioMode::AllDesktop);
+        assert!(cfg.audio.desktop_apps.is_empty());
+        assert!(!cfg.audio.app_track.enabled);
+        assert!(cfg.audio.app_track.apps.is_empty());
+        assert_eq!(cfg.audio.app_track.label, "Sohbet / Uygulama");
+        assert!(cfg.audio.app_track.exclude_from_desktop);
+
+        let mut updated = cfg;
+        updated.audio.desktop_mode = DesktopAudioMode::ExcludeApps;
+        updated.audio.desktop_apps = vec!["Spotify".to_string()];
+        updated.audio.app_track.enabled = true;
+        updated.audio.app_track.apps = vec!["Discord".to_string(), "Vesktop".to_string()];
+        updated.audio.app_track.label = "Sohbet".to_string();
+        updated.audio.app_track.exclude_from_desktop = true;
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.audio.desktop_mode, DesktopAudioMode::ExcludeApps);
+        assert_eq!(reloaded.audio.desktop_apps, vec!["Spotify"]);
+        assert!(reloaded.audio.app_track.enabled);
+        assert_eq!(reloaded.audio.app_track.apps, vec!["Discord", "Vesktop"]);
+        assert_eq!(reloaded.audio.app_track.label, "Sohbet");
+        assert!(reloaded.audio.app_track.exclude_from_desktop);
+    }
+
+    #[test]
+    fn app_list_helpers_normalize_and_dedup() {
+        use crate::{normalize_app_match_key, parse_app_list, sanitize_app_list};
+        assert_eq!(normalize_app_match_key(" Spotify.EXE "), "spotify");
+        assert_eq!(normalize_app_match_key("discord"), "discord");
+        assert_eq!(
+            parse_app_list("Spotify, discord.exe; spotify.EXE\nVesktop, "),
+            vec!["Spotify", "discord.exe", "Vesktop"]
+        );
+        assert_eq!(
+            sanitize_app_list(&[
+                " ".to_string(),
+                "Discord".to_string(),
+                "discord.exe".to_string(),
+                "Chrome".to_string(),
+            ]),
+            vec!["Discord", "Chrome"]
+        );
     }
 }

@@ -4,8 +4,8 @@ use std::thread;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rustrec_core::updater::RELEASES_PAGE_URL;
 use rustrec_core::{
-    AppConfig, CaptureTarget, ContainerFormat, HudPosition, HudSize, QualityPreset, ReplayStorage,
-    Resolution, VideoCodec,
+    normalize_app_match_key, parse_app_list, AppConfig, CaptureTarget, ContainerFormat,
+    DesktopAudioMode, HudPosition, HudSize, QualityPreset, ReplayStorage, Resolution, VideoCodec,
 };
 use rustrec_daemon::notify;
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo};
@@ -70,6 +70,9 @@ pub struct PreferencesModal {
     active_tab: PrefsTab,
     monitors: Vec<MonitorInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
+    audio_apps: Vec<String>,
+    desktop_apps_text: String,
+    app_track_apps_text: String,
     capturing_save_key: bool,
     capturing_toggle_key: bool,
     capturing_mic_mute_key: bool,
@@ -81,17 +84,62 @@ impl PreferencesModal {
     pub fn new(current: AppConfig) -> Self {
         let monitors = discover::list_monitors().unwrap_or_default();
         let audio_devices = discover::list_audio_devices().unwrap_or_default();
+        let audio_apps = discover::list_application_audio().unwrap_or_default();
+        let desktop_apps_text = current.audio.desktop_apps.join(", ");
+        let app_track_apps_text = current.audio.app_track.apps.join(", ");
         Self {
             draft: current,
             active_tab: PrefsTab::Recording,
             monitors,
             audio_devices,
+            audio_apps,
+            desktop_apps_text,
+            app_track_apps_text,
             capturing_save_key: false,
             capturing_toggle_key: false,
             capturing_mic_mute_key: false,
             windows_startup: startup::is_windows_startup_enabled(),
             error: None,
         }
+    }
+
+    fn toggle_app_in_text(text: &mut String, app_name: &str) {
+        let mut list = parse_app_list(text);
+        let key = normalize_app_match_key(app_name);
+        if let Some(pos) = list.iter().position(|x| normalize_app_match_key(x) == key) {
+            list.remove(pos);
+        } else {
+            list.push(app_name.to_string());
+        }
+        *text = list.join(", ");
+    }
+
+    fn app_chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .size(11.5)
+                .strong()
+                .color(if selected {
+                    TEXT_ON_PRIMARY
+                } else {
+                    TEXT_PRIMARY
+                }),
+        )
+        .fill(if selected {
+            ACCENT_PRIMARY
+        } else {
+            BG_INPUT
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if selected {
+                ACCENT_PRIMARY
+            } else {
+                BORDER_STRONG
+            },
+        ))
+        .corner_radius(CornerRadius::same(14));
+        ui.add(btn)
     }
 
     fn audio_device_label(&self, source_id: &str, is_input: bool) -> String {
@@ -283,6 +331,10 @@ impl PreferencesModal {
                                     .corner_radius(CornerRadius::same(18))
                                     .min_size(Vec2::new(138.0, 34.0));
                                     if ui.add(save_btn).clicked() {
+                                        self.draft.audio.desktop_apps =
+                                            parse_app_list(&self.desktop_apps_text);
+                                        self.draft.audio.app_track.apps =
+                                            parse_app_list(&self.app_track_apps_text);
                                         match self.draft.save_to(config_path) {
                                             Ok(()) => {
                                                 let sc_res = if self.draft.general.start_menu_shortcut {
@@ -690,6 +742,199 @@ impl PreferencesModal {
                         toggle_switch(ui, &mut self.draft.audio.mic_noise_suppression);
                     },
                 );
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Uygulama Bazlı Ses Ayrıştırma");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                "Masaüstü Ses Kapsamı",
+                "Müzik veya sohbet uygulamalarını masaüstü kanalından ayırmak için mod seçin.",
+                true,
+                |ui| {
+                    segmented_pill_row(
+                        ui,
+                        &mut self.draft.audio.desktop_mode,
+                        &[
+                            (DesktopAudioMode::AllDesktop, "Tüm Masaüstü"),
+                            (DesktopAudioMode::ExcludeApps, "Uygulama Hariç Tut"),
+                            (DesktopAudioMode::IncludeApps, "Yalnızca Seçili"),
+                        ],
+                    );
+                },
+            );
+
+            if self.draft.audio.desktop_mode != DesktopAudioMode::AllDesktop {
+                let row_desc = match self.draft.audio.desktop_mode {
+                    DesktopAudioMode::ExcludeApps => {
+                        "Masaüstü sesinden hariç tutulacak uygulama adları (virgülle ayırın)."
+                    }
+                    _ => "Masaüstü kanalında yalnızca bu uygulamaların sesi kaydedilir.",
+                };
+                setting_row(ui, "Hedef Uygulamalar", row_desc, false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.desktop_apps_text)
+                                .hint_text("örn. Spotify, Chrome")
+                                .desired_width(210.0),
+                        );
+                        if ui.button("Yenile").clicked() {
+                            self.audio_apps = discover::list_application_audio().unwrap_or_default();
+                        }
+                    });
+                });
+
+                let mut desktop_chip_candidates = vec![
+                    "Spotify".to_string(),
+                    "Discord".to_string(),
+                    "Chrome".to_string(),
+                ];
+                for detected in &self.audio_apps {
+                    let key = normalize_app_match_key(detected);
+                    if !desktop_chip_candidates
+                        .iter()
+                        .any(|c| normalize_app_match_key(c) == key)
+                    {
+                        desktop_chip_candidates.push(detected.clone());
+                    }
+                }
+                let selected_desktop: Vec<String> = parse_app_list(&self.desktop_apps_text)
+                    .into_iter()
+                    .map(|s| normalize_app_match_key(&s))
+                    .collect();
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 2,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for app in &desktop_chip_candidates {
+                                let is_sel =
+                                    selected_desktop.contains(&normalize_app_match_key(app));
+                                if Self::app_chip_button(ui, app, is_sel).clicked() {
+                                    Self::toggle_app_in_text(&mut self.desktop_apps_text, app);
+                                }
+                            }
+                        });
+                        if self.draft.audio.desktop_mode == DesktopAudioMode::ExcludeApps {
+                            let mut excl = parse_app_list(&self.desktop_apps_text);
+                            if self.draft.audio.app_track.enabled
+                                && self.draft.audio.app_track.exclude_from_desktop
+                            {
+                                excl.extend(parse_app_list(&self.app_track_apps_text));
+                            }
+                            let unique_excl = rustrec_core::sanitize_app_list(&excl);
+                            if unique_excl.len() > 1 {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Not: Windows tek bir kanalda yalnızca bir uygulamayı hariç tutabilir; birden fazla uygulama için \"Yalnızca Seçili\" modunu öneririz.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+                    });
+            }
+
+            setting_row(
+                ui,
+                "Ayrı Uygulama Kanalı",
+                "Discord veya sohbet uygulamasını düzenleyicide bağımsız ses kanalı olarak kaydet.",
+                false,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.audio.app_track.enabled);
+                },
+            );
+
+            if self.draft.audio.app_track.enabled {
+                setting_row(
+                    ui,
+                    "Ayrı Kanal Uygulamaları",
+                    "Bu kanalda toplanacak uygulama adları (virgülle ayırın).",
+                    false,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.app_track_apps_text)
+                                    .hint_text("örn. Discord, Vesktop")
+                                    .desired_width(210.0),
+                            );
+                            if ui.button("Yenile").clicked() {
+                                self.audio_apps =
+                                    discover::list_application_audio().unwrap_or_default();
+                            }
+                        });
+                    },
+                );
+
+                let mut app_chip_candidates = vec![
+                    "Discord".to_string(),
+                    "Vesktop".to_string(),
+                    "TeamSpeak".to_string(),
+                ];
+                for detected in &self.audio_apps {
+                    let key = normalize_app_match_key(detected);
+                    if !app_chip_candidates
+                        .iter()
+                        .any(|c| normalize_app_match_key(c) == key)
+                    {
+                        app_chip_candidates.push(detected.clone());
+                    }
+                }
+                let selected_apps: Vec<String> = parse_app_list(&self.app_track_apps_text)
+                    .into_iter()
+                    .map(|s| normalize_app_match_key(&s))
+                    .collect();
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 2,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for app in &app_chip_candidates {
+                                let is_sel = selected_apps.contains(&normalize_app_match_key(app));
+                                if Self::app_chip_button(ui, app, is_sel).clicked() {
+                                    Self::toggle_app_in_text(&mut self.app_track_apps_text, app);
+                                }
+                            }
+                        });
+                    });
+
+                setting_row(
+                    ui,
+                    "Kanal Adı",
+                    "Düzenleyici ses mikserinde gösterilecek ad.",
+                    false,
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.audio.app_track.label)
+                                .desired_width(210.0),
+                        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Masaüstü Kanalından Hariç Tut",
+                    "Çift ses oluşmaması için seçili uygulamaları oyun/masaüstü kanalından çıkarır.",
+                    false,
+                    |ui| {
+                        toggle_switch(ui, &mut self.draft.audio.app_track.exclude_from_desktop);
+                    },
+                );
+            }
         });
 
         ui.add_space(14.0);

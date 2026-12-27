@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,13 +12,78 @@ use rustrec_media::{build_mixed_audio_filter, AudioChannelMix};
 
 const MIN_PREVIEW_W: u32 = 640;
 const MIN_PREVIEW_H: u32 = 360;
-const MAX_PREVIEW_W: u32 = 1280;
-const MAX_PREVIEW_H: u32 = 720;
-const MAX_PREVIEW_FPS: u32 = 30;
-const SCRUB_THROTTLE: Duration = Duration::from_millis(90);
+const MAX_PREVIEW_W: u32 = 1920;
+const MAX_PREVIEW_H: u32 = 1080;
+const MAX_PREVIEW_FPS: u32 = 60;
+const SCRUB_THROTTLE: Duration = Duration::from_millis(75);
 const VIEWPORT_RESIZE_THROTTLE: Duration = Duration::from_millis(250);
 const AUDIO_SR: u32 = 48_000;
 const AUDIO_CHANNELS: u32 = 2;
+const FIRST_FRAME_AUDIO_WAIT_MAX: Duration = Duration::from_millis(350);
+
+// Doğrudan raw RGBA -> Color32 okumanın bellek düzeni güvenliği.
+const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
+const _: () = assert!(std::mem::align_of::<egui::Color32>() == 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoDecodeBackend {
+    D3d11va,
+    Dxva2,
+    Cpu,
+}
+
+impl VideoDecodeBackend {
+    fn to_cache_code(self) -> u8 {
+        match self {
+            Self::D3d11va => 1,
+            Self::Dxva2 => 2,
+            Self::Cpu => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::D3d11va => "GPU (D3D11)",
+            Self::Dxva2 => "GPU (DXVA2)",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+/// `0`: otomatik, `1`: D3D11VA, `2`: DXVA2, `3`: CPU
+static CACHED_DECODE_BACKEND: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(windows)]
+fn decode_backend_chain() -> &'static [VideoDecodeBackend] {
+    match CACHED_DECODE_BACKEND.load(Ordering::Acquire) {
+        2 => &[VideoDecodeBackend::Dxva2, VideoDecodeBackend::Cpu],
+        3 => &[VideoDecodeBackend::Cpu],
+        _ => &[
+            VideoDecodeBackend::D3d11va,
+            VideoDecodeBackend::Dxva2,
+            VideoDecodeBackend::Cpu,
+        ],
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_backend_chain() -> &'static [VideoDecodeBackend] {
+    &[VideoDecodeBackend::Cpu]
+}
+
+fn apply_decode_backend_args(cmd: &mut Command, backend: VideoDecodeBackend) {
+    match backend {
+        VideoDecodeBackend::D3d11va => {
+            cmd.args(["-hwaccel", "d3d11va", "-threads", "2"]);
+        }
+        VideoDecodeBackend::Dxva2 => {
+            cmd.args(["-hwaccel", "dxva2", "-threads", "2"]);
+        }
+        VideoDecodeBackend::Cpu => {
+            cmd.args(["-threads", "4"]);
+        }
+    }
+}
 
 fn compute_preview_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let w = src_w.max(2);
@@ -43,6 +108,7 @@ struct SharedFrame {
 
 struct SessionHandles {
     stop: Arc<AtomicBool>,
+    first_frame_ready: Arc<AtomicBool>,
     video_child: Arc<Mutex<Option<Child>>>,
     audio_child: Arc<Mutex<Option<Child>>>,
     has_audio: bool,
@@ -85,12 +151,14 @@ impl SessionHandles {
     }
 }
 
-/// Saf Rust + `ffmpeg.exe` + Windows `waveOut` gömülü video oynatıcı.
+/// Saf Rust + GPU destekli `ffmpeg.exe` + Windows `waveOut` gömülü video oynatıcı.
+/// 1080p/60fps'e kadar donanım hızlandırmalı çözme (D3D11VA -> DXVA2 -> CPU yedeği).
 /// Harici `libmpv` / `libvlc` / GTK DLL'lerine sıfır bağımlılık.
 pub struct EmbeddedPlayer {
     path: PathBuf,
     src_w: u32,
     src_h: u32,
+    src_fps: f64,
     width: u32,
     height: u32,
     preview_fps: u32,
@@ -129,16 +197,18 @@ impl EmbeddedPlayer {
         audio_stream_count: usize,
     ) -> Self {
         let (width, height) = compute_preview_size(src_w, src_h, MAX_PREVIEW_W, MAX_PREVIEW_H);
-        let preview_fps = if src_fps.is_finite() && src_fps > 1.0 {
-            src_fps.clamp(24.0, MAX_PREVIEW_FPS as f64).round() as u32
+        let safe_src_fps = if src_fps.is_finite() && src_fps > 1.0 {
+            src_fps.clamp(15.0, 120.0)
         } else {
-            MAX_PREVIEW_FPS
+            MAX_PREVIEW_FPS as f64
         };
+        let preview_fps = safe_src_fps.clamp(24.0, MAX_PREVIEW_FPS as f64).round() as u32;
         let initial_vol: f32 = 0.8;
         let mut player = Self {
             path,
             src_w: src_w.max(2),
             src_h: src_h.max(2),
+            src_fps: safe_src_fps,
             width,
             height,
             preview_fps,
@@ -167,6 +237,19 @@ impl EmbeddedPlayer {
         };
         player.restart_stream(0.0, true, true);
         player
+    }
+
+    pub fn active_decode_label(&self) -> &'static str {
+        match CACHED_DECODE_BACKEND.load(Ordering::Acquire) {
+            1 => VideoDecodeBackend::D3d11va.label(),
+            2 => VideoDecodeBackend::Dxva2.label(),
+            3 => VideoDecodeBackend::Cpu.label(),
+            _ => "Otomatik",
+        }
+    }
+
+    pub fn preview_dimensions(&self) -> (u32, u32, u32) {
+        (self.width, self.height, self.preview_fps)
     }
 
     pub fn set_path(&mut self, path: PathBuf) {
@@ -201,7 +284,7 @@ impl EmbeddedPlayer {
         self.restart_stream(clamped, false, false);
     }
 
-    /// Önizleme çözünürlüğünü görünüm alanına göre `640x360..=1280x720` aralığında günceller.
+    /// Önizleme çözünürlüğünü görünüm alanına göre `640x360..=1920x1080` aralığında günceller.
     pub fn set_viewport_hint(&mut self, w: u32, h: u32) {
         let cap_w = w.clamp(MIN_PREVIEW_W, MAX_PREVIEW_W);
         let cap_h = h.clamp(MIN_PREVIEW_H, MAX_PREVIEW_H);
@@ -329,7 +412,8 @@ impl EmbeddedPlayer {
 
     pub fn step_frame(&mut self, forward: bool) {
         self.paused = true;
-        let delta = if forward { 1.0 / 30.0 } else { -1.0 / 30.0 };
+        let step = 1.0 / self.src_fps.clamp(15.0, 120.0);
+        let delta = if forward { step } else { -step };
         self.seek(self.position + delta, true);
     }
 
@@ -339,22 +423,33 @@ impl EmbeddedPlayer {
         }
 
         if !self.paused {
-            let (trim_start, trim_end) = self.effective_bounds();
-            let bound_end = if trim_end > trim_start {
-                trim_end
+            let waiting_first_frame = self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.first_frame_ready.load(Ordering::Acquire));
+            if waiting_first_frame {
+                // İlk kare ekrana düşene kadar oynatma imlecini sabit tut.
+                self.clock_anchor = Instant::now();
+                self.clock_pos = self.position;
+                ctx.request_repaint_after(Duration::from_millis(16));
             } else {
-                self.duration.max(0.0)
-            };
-            let elapsed = self.clock_anchor.elapsed().as_secs_f64() * self.speed;
-            let next = (self.clock_pos + elapsed).min(bound_end);
-            self.position = next;
-            if bound_end > 0.0 && next >= bound_end {
-                self.position = bound_end;
-                self.paused = true;
-                self.stop_session();
-            } else {
-                let wait_ms = (1000 / self.preview_fps.max(1)).clamp(20, 40);
-                ctx.request_repaint_after(Duration::from_millis(u64::from(wait_ms)));
+                let (trim_start, trim_end) = self.effective_bounds();
+                let bound_end = if trim_end > trim_start {
+                    trim_end
+                } else {
+                    self.duration.max(0.0)
+                };
+                let elapsed = self.clock_anchor.elapsed().as_secs_f64() * self.speed;
+                let next = (self.clock_pos + elapsed).min(bound_end);
+                self.position = next;
+                if bound_end > 0.0 && next >= bound_end {
+                    self.position = bound_end;
+                    self.paused = true;
+                    self.stop_session();
+                } else {
+                    let wait_ms = (1000 / self.preview_fps.max(1)).clamp(8, 33);
+                    ctx.request_repaint_after(Duration::from_millis(u64::from(wait_ms)));
+                }
             }
         }
 
@@ -374,7 +469,7 @@ impl EmbeddedPlayer {
         if let Some(frame) = new_frame {
             self.last_uploaded_gen = frame.gen;
             self.last_uploaded_seq = frame.seq;
-            // Sıfır kopya: decode iş parçacığında hazırlanmış `Vec<Color32>` doğrudan GPU'ya aktarılır.
+            // Sıfır kopya: decode iş parçacığında doğrudan RGBA olarak doldurulmuş `Vec<Color32>` GPU'ya aktarılır.
             let img = egui::ColorImage {
                 size: [frame.width, frame.height],
                 pixels: frame.pixels,
@@ -418,6 +513,7 @@ impl EmbeddedPlayer {
         self.stop_session();
         let my_gen = self.generation.load(Ordering::Acquire);
         let stop = Arc::new(AtomicBool::new(false));
+        let first_frame_ready = Arc::new(AtomicBool::new(false));
         let video_child = Arc::new(Mutex::new(None));
         let audio_child = Arc::new(Mutex::new(None));
 
@@ -430,6 +526,7 @@ impl EmbeddedPlayer {
         let speed = self.speed;
         let slot = Arc::clone(&self.frame_slot);
         let stop_v = Arc::clone(&stop);
+        let first_v = Arc::clone(&first_frame_ready);
         let gen_v = Arc::clone(&self.generation);
         let child_v = Arc::clone(&video_child);
         let ctx_v = self.egui_ctx.clone();
@@ -450,17 +547,22 @@ impl EmbeddedPlayer {
                     my_gen,
                     gen_v,
                     stop_v,
+                    first_v,
                     child_v,
                     slot,
                     ctx_v,
                 );
             });
 
-        let spawn_audio =
-            with_audio && play_continuous && !self.muted && self.volume > 0.005 && self.audio_stream_count > 0;
+        let spawn_audio = with_audio
+            && play_continuous
+            && !self.muted
+            && self.volume > 0.005
+            && self.audio_stream_count > 0;
         if spawn_audio {
             let path_a = self.path.clone();
             let stop_a = Arc::clone(&stop);
+            let first_a = Arc::clone(&first_frame_ready);
             let mixes = self.mixes.clone();
             let count = self.audio_stream_count;
             let live_vol = Arc::clone(&self.live_volume_bits);
@@ -478,6 +580,7 @@ impl EmbeddedPlayer {
                         count,
                         &mixes,
                         stop_a,
+                        first_a,
                         child_a,
                     );
                 });
@@ -487,6 +590,7 @@ impl EmbeddedPlayer {
         self.clock_pos = start_secs;
         self.session = Some(SessionHandles {
             stop,
+            first_frame_ready,
             video_child,
             audio_child,
             has_audio: spawn_audio,
@@ -500,7 +604,15 @@ impl Drop for EmbeddedPlayer {
     }
 }
 
-fn build_video_filter(src_w: u32, src_h: u32, w: u32, h: u32, preview_fps: u32, speed: f64, continuous: bool) -> Option<String> {
+fn build_video_filter(
+    src_w: u32,
+    src_h: u32,
+    w: u32,
+    h: u32,
+    preview_fps: u32,
+    speed: f64,
+    continuous: bool,
+) -> Option<String> {
     let mut parts = Vec::new();
     if continuous {
         if (speed - 1.0).abs() > 0.01 {
@@ -509,7 +621,7 @@ fn build_video_filter(src_w: u32, src_h: u32, w: u32, h: u32, preview_fps: u32, 
         parts.push(format!("fps={preview_fps}"));
     }
     if w != src_w || h != src_h {
-        parts.push(format!("scale={w}:{h}:flags=fast_bilinear"));
+        parts.push(format!("scale={w}:{h}:flags=bilinear"));
     }
     if parts.is_empty() {
         None
@@ -532,112 +644,133 @@ fn run_video_pipe(
     my_gen: u64,
     current_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    first_frame_ready: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     slot: Arc<Mutex<Option<SharedFrame>>>,
     ctx_opt: Option<egui::Context>,
 ) {
     let ffmpeg = resolve_bundled_binary("ffmpeg");
-    let mut cmd = Command::new(&ffmpeg);
-    configure_background_command(&mut cmd);
-
-    cmd.args([
-        "-hide_banner",
-        "-v",
-        "error",
-        "-threads",
-        "2",
-        "-ss",
-        &format!("{start_secs:.3}"),
-        "-i",
-    ])
-    .arg(path)
-    .args(["-an"]);
-
-    if let Some(vf) = build_video_filter(src_w, src_h, w, h, preview_fps, speed, continuous) {
-        cmd.args(["-vf", &vf]);
-    }
-    if !continuous {
-        cmd.args(["-frames:v", "1"]);
-    }
-    cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let Ok(mut child) = cmd.spawn() else {
-        return;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        kill_child(&mut child);
-        return;
-    };
-    if let Ok(mut guard) = child_slot.lock() {
-        *guard = Some(child);
-    } else {
-        kill_child(&mut child);
-        return;
-    }
-
+    let vf = build_video_filter(src_w, src_h, w, h, preview_fps, speed, continuous);
     let pixel_count = (w as usize) * (h as usize);
     let frame_bytes = pixel_count * 4;
-    let mut raw_buf = vec![0u8; frame_bytes];
-    let mut pixel_buf: Vec<egui::Color32> = Vec::with_capacity(pixel_count);
+    let mut pixel_buf: Vec<egui::Color32> = vec![egui::Color32::BLACK; pixel_count];
     let frame_interval = Duration::from_secs_f64(1.0 / preview_fps.max(1) as f64);
-    let start_wall = Instant::now();
-    let mut frame_idx: u64 = 0;
-    let mut seq: u64 = 0;
 
-    while !stop.load(Ordering::Acquire) && current_gen.load(Ordering::Acquire) == my_gen {
-        if stdout.read_exact(&mut raw_buf).is_err() {
-            break;
-        }
+    for &backend in decode_backend_chain() {
         if stop.load(Ordering::Acquire) || current_gen.load(Ordering::Acquire) != my_gen {
             break;
         }
-        frame_idx += 1;
-        seq += 1;
 
-        pixel_buf.clear();
-        for px in raw_buf.chunks_exact(4) {
-            pixel_buf.push(egui::Color32::from_rgb(px[0], px[1], px[2]));
-        }
+        let mut cmd = Command::new(&ffmpeg);
+        configure_background_command(&mut cmd);
+        cmd.args(["-hide_banner", "-v", "error", "-fflags", "nobuffer"]);
+        apply_decode_backend_args(&mut cmd, backend);
+        cmd.args(["-ss", &format!("{start_secs:.3}"), "-i"])
+            .arg(path)
+            .args(["-an"]);
 
-        if let Ok(mut guard) = slot.lock() {
-            if current_gen.load(Ordering::Acquire) != my_gen {
-                break;
-            }
-            let next_pixels = match guard.take() {
-                Some(old) if old.pixels.capacity() >= pixel_count => old.pixels,
-                _ => Vec::with_capacity(pixel_count),
-            };
-            let ready = std::mem::replace(&mut pixel_buf, next_pixels);
-            *guard = Some(SharedFrame {
-                width: w as usize,
-                height: h as usize,
-                pixels: ready,
-                gen: my_gen,
-                seq,
-            });
-        }
-
-        if let Some(ref ctx) = ctx_opt {
-            ctx.request_repaint();
+        if let Some(ref filter) = vf {
+            cmd.args(["-vf", filter]);
         }
         if !continuous {
-            break;
+            cmd.args(["-frames:v", "1"]);
         }
-        let target_wall = start_wall + frame_interval * (frame_idx as u32);
-        let now = Instant::now();
-        if target_wall > now {
-            let sleep = (target_wall - now).min(Duration::from_millis(50));
-            thread::sleep(sleep);
-        }
-    }
+        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
 
-    drop(stdout);
-    if let Ok(mut guard) = child_slot.lock() {
-        if let Some(mut c) = guard.take() {
-            kill_child(&mut c);
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            kill_child(&mut child);
+            continue;
+        };
+        if let Ok(mut guard) = child_slot.lock() {
+            *guard = Some(child);
+        } else {
+            kill_child(&mut child);
+            return;
+        }
+
+        let mut got_any_frame = false;
+        let mut start_wall = Instant::now();
+        let mut paced_frames: u32 = 0;
+        let mut seq: u64 = 0;
+
+        while !stop.load(Ordering::Acquire) && current_gen.load(Ordering::Acquire) == my_gen {
+            if pixel_buf.len() != pixel_count {
+                pixel_buf.resize(pixel_count, egui::Color32::BLACK);
+            }
+            let raw_slice: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(pixel_buf.as_mut_ptr().cast::<u8>(), frame_bytes)
+            };
+            if stdout.read_exact(raw_slice).is_err() {
+                break;
+            }
+            if stop.load(Ordering::Acquire) || current_gen.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+
+            if !got_any_frame {
+                got_any_frame = true;
+                CACHED_DECODE_BACKEND.store(backend.to_cache_code(), Ordering::Release);
+                // İlk kare geldiğinde duvar saatini sıfırla ki FFmpeg başlatma gecikmesi akışı kaydırmasın.
+                start_wall = Instant::now();
+                paced_frames = 0;
+                first_frame_ready.store(true, Ordering::Release);
+            } else {
+                paced_frames = paced_frames.saturating_add(1);
+            }
+            seq += 1;
+
+            if let Ok(mut guard) = slot.lock() {
+                if current_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let mut next_pixels = match guard.take() {
+                    Some(old) if old.pixels.capacity() >= pixel_count => old.pixels,
+                    _ => Vec::with_capacity(pixel_count),
+                };
+                next_pixels.resize(pixel_count, egui::Color32::BLACK);
+                let ready = std::mem::replace(&mut pixel_buf, next_pixels);
+                *guard = Some(SharedFrame {
+                    width: w as usize,
+                    height: h as usize,
+                    pixels: ready,
+                    gen: my_gen,
+                    seq,
+                });
+            }
+
+            if let Some(ref ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+            if !continuous {
+                break;
+            }
+            let target_wall = start_wall + frame_interval * paced_frames;
+            let now = Instant::now();
+            if target_wall > now {
+                let sleep = (target_wall - now).min(Duration::from_millis(50));
+                thread::sleep(sleep);
+            } else if now.duration_since(target_wall) > Duration::from_millis(120) {
+                // Decode takılması sonrası hızlı sarma sıçramasını önle.
+                start_wall = now;
+                paced_frames = 0;
+            }
+        }
+
+        drop(stdout);
+        if let Ok(mut guard) = child_slot.lock() {
+            if let Some(mut c) = guard.take() {
+                kill_child(&mut c);
+            }
+        }
+
+        if got_any_frame {
+            break;
         }
     }
 }
@@ -658,6 +791,7 @@ fn run_audio_pipe(
     audio_count: usize,
     mixes: &[AudioChannelMix],
     stop: Arc<AtomicBool>,
+    first_frame_ready: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
 ) {
     use windows_sys::Win32::Media::Audio::{
@@ -673,7 +807,10 @@ fn run_audio_pipe(
         return;
     };
     let filter = if (speed - 1.0).abs() > 0.01 {
-        format!("{base_filter};[aout]atempo={:.2}[final]", speed.clamp(0.5, 2.0))
+        format!(
+            "{base_filter};[aout]atempo={:.2}[final]",
+            speed.clamp(0.5, 2.0)
+        )
     } else {
         format!("{base_filter};[aout]anull[final]")
     };
@@ -685,6 +822,8 @@ fn run_audio_pipe(
         "-hide_banner",
         "-v",
         "error",
+        "-fflags",
+        "nobuffer",
         "-threads",
         "1",
         "-ss",
@@ -752,6 +891,7 @@ fn run_audio_pipe(
             .map(|_| std::mem::zeroed::<WAVEHDR>())
             .collect();
         let mut idx = 0usize;
+        let mut synced_first_frame = false;
 
         const WHDR_DONE: u32 = 0x01;
         const WHDR_PREPARED: u32 = 0x02;
@@ -782,7 +922,22 @@ fn run_audio_pipe(
                 break;
             }
 
-            // Canlı ses seviyesi ve susturma doğrudan PCM tamponunda uygulanır (FFmpeg yeniden başlatılmaz).
+            // İlk video karesi hazır olana kadar kısa süre bekleyerek ses/görüntü hizasını sıkı tut.
+            if !synced_first_frame {
+                let wait_deadline = Instant::now() + FIRST_FRAME_AUDIO_WAIT_MAX;
+                while !first_frame_ready.load(Ordering::Acquire)
+                    && !stop.load(Ordering::Acquire)
+                    && Instant::now() < wait_deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                synced_first_frame = true;
+            }
+
+            // Canlı ses seviyesi ve susturma doğrudan PCM alanında uygulanır (FFmpeg yeniden başlatılmaz).
             let muted = live_muted.load(Ordering::Acquire);
             let vol = f32::from_bits(live_volume_bits.load(Ordering::Acquire)).clamp(0.0, 1.0);
             let pcm = &mut buffers[idx][..sample_bytes];
@@ -791,7 +946,9 @@ fn run_audio_pipe(
             } else if (vol - 1.0).abs() > 0.005 {
                 for s in pcm.chunks_exact_mut(2) {
                     let v = i16::from_le_bytes([s[0], s[1]]);
-                    let scaled = (v as f32 * vol).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                    let scaled = (v as f32 * vol)
+                        .round()
+                        .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
                     s.copy_from_slice(&scaled.to_le_bytes());
                 }
             }
@@ -840,6 +997,40 @@ fn run_audio_pipe(
     _audio_count: usize,
     _mixes: &[AudioChannelMix],
     _stop: Arc<AtomicBool>,
+    _first_frame_ready: Arc<AtomicBool>,
     _child_slot: Arc<Mutex<Option<Child>>>,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_preview_size_caps_at_1080p_and_preserves_aspect() {
+        assert_eq!(compute_preview_size(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(compute_preview_size(1920, 1080, 1920, 1080), (1920, 1080));
+        assert_eq!(compute_preview_size(1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(compute_preview_size(2560, 1440, 1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn build_video_filter_omits_scale_on_native_and_uses_bilinear_when_scaling() {
+        assert_eq!(
+            build_video_filter(1920, 1080, 1920, 1080, 60, 1.0, true).as_deref(),
+            Some("fps=60")
+        );
+        assert_eq!(
+            build_video_filter(3840, 2160, 1920, 1080, 60, 1.5, true).as_deref(),
+            Some("setpts=PTS/1.500,fps=60,scale=1920:1080:flags=bilinear")
+        );
+        assert!(build_video_filter(1920, 1080, 1920, 1080, 60, 1.0, false).is_none());
+    }
+
+    #[test]
+    fn decode_backend_labels_are_readable() {
+        assert_eq!(VideoDecodeBackend::D3d11va.label(), "GPU (D3D11)");
+        assert_eq!(VideoDecodeBackend::Dxva2.label(), "GPU (DXVA2)");
+        assert_eq!(VideoDecodeBackend::Cpu.label(), "CPU");
+    }
 }

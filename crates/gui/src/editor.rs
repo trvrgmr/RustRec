@@ -978,14 +978,13 @@ pub fn build_editor_view(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if editable_indices.len() == 2 && vec_idx == 0 {
-                        "Oyun / Masaüstü".to_string()
-                    } else if editable_indices.len() == 2 && vec_idx == 1 {
-                        "Mikrofon".to_string()
-                    } else {
-                        format!("Kanal {}", vec_idx + 1)
-                    }
+                .unwrap_or_else(|| match (editable_indices.len(), vec_idx) {
+                    (2, 0) => "Oyun / Masaüstü".to_string(),
+                    (2, 1) => "Mikrofon".to_string(),
+                    (3, 0) => "Oyun / Masaüstü".to_string(),
+                    (3, 1) => "Sohbet / Uygulama".to_string(),
+                    (3, 2) => "Mikrofon".to_string(),
+                    _ => format!("Kanal {}", vec_idx + 1),
                 });
 
             let ch_box = gtk4::Box::builder()

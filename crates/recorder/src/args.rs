@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use rustrec_core::{AppConfig, CaptureTarget};
+use rustrec_core::{
+    normalize_app_match_key, sanitize_app_list, AppConfig, AudioConfig, CaptureTarget,
+    DesktopAudioMode,
+};
 
 use crate::error::RecorderError;
 
@@ -46,6 +49,77 @@ pub fn format_audio_source(source: &str) -> String {
     } else {
         format!("device:{trimmed}")
     }
+}
+
+/// `AudioConfig` ayarlarından Linux `gpu-screen-recorder` için ayrı `-a` ses izi
+/// kaynaklarını üretir (masaüstü/uygulama ayrıştırma, ayrı uygulama kanalı ve mikrofon).
+pub fn resolve_linux_audio_tracks(audio: &AudioConfig) -> Vec<String> {
+    let mut tracks = Vec::new();
+    let desktop_apps = sanitize_app_list(&audio.desktop_apps);
+    let app_apps = sanitize_app_list(&audio.app_track.apps);
+
+    let join_prefixed = |prefix: &str, apps: &[String]| -> String {
+        apps.iter()
+            .map(|a| format!("{prefix}:{}", normalize_app_match_key(a)))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+
+    if audio.desktop.enabled {
+        match audio.desktop_mode {
+            DesktopAudioMode::AllDesktop => {
+                if audio.app_track.enabled
+                    && audio.app_track.exclude_from_desktop
+                    && !app_apps.is_empty()
+                {
+                    tracks.push(join_prefixed("app-inverse", &app_apps));
+                } else {
+                    let formatted = format_audio_source(&audio.desktop.source);
+                    if !formatted.is_empty() {
+                        tracks.push(formatted);
+                    }
+                }
+            }
+            DesktopAudioMode::ExcludeApps => {
+                let mut excluded = desktop_apps.clone();
+                if audio.app_track.enabled && audio.app_track.exclude_from_desktop {
+                    excluded.extend(app_apps.iter().cloned());
+                }
+                let merged = sanitize_app_list(&excluded);
+                if !merged.is_empty() {
+                    tracks.push(join_prefixed("app-inverse", &merged));
+                } else {
+                    let formatted = format_audio_source(&audio.desktop.source);
+                    if !formatted.is_empty() {
+                        tracks.push(formatted);
+                    }
+                }
+            }
+            DesktopAudioMode::IncludeApps => {
+                if !desktop_apps.is_empty() {
+                    tracks.push(join_prefixed("app", &desktop_apps));
+                } else {
+                    let formatted = format_audio_source(&audio.desktop.source);
+                    if !formatted.is_empty() {
+                        tracks.push(formatted);
+                    }
+                }
+            }
+        }
+    }
+
+    if audio.app_track.enabled && !app_apps.is_empty() {
+        tracks.push(join_prefixed("app", &app_apps));
+    }
+
+    if audio.microphone.enabled {
+        let formatted = format_audio_source(&audio.microphone.source);
+        if !formatted.is_empty() {
+            tracks.push(formatted);
+        }
+    }
+
+    tracks
 }
 
 /// Verilen yapılandırma ve çalışma zamanı seçeneklerinden `gpu-screen-recorder`
@@ -100,16 +174,11 @@ pub fn build_replay_args(
     args.push("-cursor".to_string());
     args.push(yes_no(config.recorder.record_cursor).to_string());
 
-    let mut has_audio = false;
-    for track in [&config.audio.desktop, &config.audio.microphone] {
-        if track.enabled {
-            let formatted = format_audio_source(&track.source);
-            if !formatted.is_empty() {
-                args.push("-a".to_string());
-                args.push(formatted);
-                has_audio = true;
-            }
-        }
+    let audio_tracks = resolve_linux_audio_tracks(&config.audio);
+    let has_audio = !audio_tracks.is_empty();
+    for formatted in audio_tracks {
+        args.push("-a".to_string());
+        args.push(formatted);
     }
 
     if has_audio {
@@ -243,6 +312,66 @@ mod tests {
         assert_eq!(
             flag_values(&args, "-portal-session-token-filepath"),
             vec!["/tmp/portal.token"]
+        );
+    }
+
+    #[test]
+    fn resolve_linux_audio_tracks_handles_per_app_modes() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec!["default_output", "default_input"]
+        );
+
+        // ExcludeApps + Spotify
+        cfg.audio.desktop_mode = DesktopAudioMode::ExcludeApps;
+        cfg.audio.desktop_apps = vec!["Spotify.exe".to_string()];
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec!["app-inverse:spotify", "default_input"]
+        );
+
+        // ExcludeApps + app_track (exclude_from_desktop = true) -> merged inverse + separate app track + mic
+        cfg.audio.app_track.enabled = true;
+        cfg.audio.app_track.apps = vec!["Discord".to_string(), "Spotify".to_string()];
+        cfg.audio.app_track.exclude_from_desktop = true;
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec![
+                "app-inverse:spotify|app-inverse:discord",
+                "app:discord|app:spotify",
+                "default_input",
+            ]
+        );
+
+        // ExcludeApps + app_track (exclude_from_desktop = false) -> desktop excludes only desktop_apps
+        cfg.audio.app_track.exclude_from_desktop = false;
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec![
+                "app-inverse:spotify",
+                "app:discord|app:spotify",
+                "default_input",
+            ]
+        );
+
+        // AllDesktop + app_track (exclude_from_desktop = true)
+        cfg.audio.desktop_mode = DesktopAudioMode::AllDesktop;
+        cfg.audio.desktop_apps.clear();
+        cfg.audio.app_track.apps = vec!["Vesktop".to_string()];
+        cfg.audio.app_track.exclude_from_desktop = true;
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec!["app-inverse:vesktop", "app:vesktop", "default_input"]
+        );
+
+        // IncludeApps
+        cfg.audio.desktop_mode = DesktopAudioMode::IncludeApps;
+        cfg.audio.desktop_apps = vec!["cs2".to_string(), "valorant.exe".to_string()];
+        cfg.audio.app_track.enabled = false;
+        assert_eq!(
+            resolve_linux_audio_tracks(&cfg.audio),
+            vec!["app:cs2|app:valorant", "default_input"]
         );
     }
 

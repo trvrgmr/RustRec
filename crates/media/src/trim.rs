@@ -1133,6 +1133,26 @@ mod tests {
             make_stream(2, "Mikrofon"),
         ];
         assert_eq!(editable_audio_indices(&legacy_two_track), vec![0, 1]);
+
+        let four_track = vec![
+            make_stream(1, "Birleşik (Oyun / Masaüstü + Sohbet (Discord) + Mikrofon)"),
+            make_stream(2, "Oyun / Masaüstü"),
+            make_stream(3, "Sohbet (Discord)"),
+            make_stream(4, "Mikrofon"),
+        ];
+        assert_eq!(editable_audio_indices(&four_track), vec![1, 2, 3]);
+        let mixes_4: Vec<AudioChannelMix> = editable_audio_indices(&four_track)
+            .into_iter()
+            .map(|i| AudioChannelMix {
+                stream_index: i,
+                volume: 1.0,
+                muted: false,
+            })
+            .collect();
+        assert_eq!(
+            build_mixed_audio_filter(four_track.len(), &mixes_4).as_deref(),
+            Some("[0:a:1]volume=1.00[a0];[0:a:2]volume=1.00[a1];[0:a:3]volume=1.00[a2];[a0][a1][a2]amix=inputs=3:duration=longest:normalize=0[aout]")
+        );
     }
 
     #[test]

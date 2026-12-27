@@ -1348,6 +1348,20 @@ impl EditorView {
                                                 .size(12.0),
                                         );
                                         ui.end_row();
+
+                                        ui.label(
+                                            RichText::new("Oynatıcı").color(TEXT_MUTED).size(12.0),
+                                        );
+                                        let (pw, ph, pfps) = self.player.preview_dimensions();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{pw}×{ph} · {pfps} fps · {}",
+                                                self.player.active_decode_label()
+                                            ))
+                                            .color(TEXT_PRIMARY)
+                                            .size(12.0),
+                                        );
+                                        ui.end_row();
                                     });
                                 ui.add_space(8.0);
                                 let copy_btn = egui::Button::new(
@@ -1551,6 +1565,41 @@ impl EditorView {
                         {
                             self.fullscreen = !self.fullscreen;
                         }
+                        let spd_lbl = if (self.edit_speed - self.edit_speed.round()).abs() < 0.01 {
+                            format!("{:.0}x", self.edit_speed)
+                        } else {
+                            let s = format!("{:.2}", self.edit_speed);
+                            format!("{}x", s.trim_end_matches('0').trim_end_matches('.'))
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&spd_lbl).size(11.5).strong().color(
+                                        if (self.edit_speed - 1.0).abs() > 0.01 {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_MUTED
+                                        },
+                                    ),
+                                )
+                                .fill(if (self.edit_speed - 1.0).abs() > 0.01 {
+                                    BG_CARD_HOVER
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            )
+                            .on_hover_text("Oynatma hızını değiştir (0.5x – 2x)")
+                            .clicked()
+                        {
+                            const STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                            let next_idx = STEPS
+                                .iter()
+                                .position(|&s| (s - self.edit_speed).abs() < 0.05)
+                                .map(|i| (i + 1) % STEPS.len())
+                                .unwrap_or(2);
+                            self.set_edit_speed(STEPS[next_idx]);
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{} / {}",
@@ -1575,10 +1624,10 @@ impl EditorView {
                     self.player.seek(t, exact);
                 }
 
-                // Kanal bazlı ses mikseri (3-kanallı kliplerde yalnızca bağımsız Oyun/Mikrofon izleri gösterilir)
+                // Kanal bazlı ses mikseri (3+ kanallı kliplerde yalnızca bağımsız izler gösterilir)
                 if !self.mixes.is_empty() {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let mut changed = false;
                         for (pos, mix) in self.mixes.iter_mut().enumerate() {
                             let stream_title = self

@@ -298,7 +298,7 @@ pub fn list_application_audio() -> Result<Vec<String>, RecorderError> {
 
 #[cfg(windows)]
 pub fn list_application_audio() -> Result<Vec<String>, RecorderError> {
-    Ok(Vec::new())
+    Ok(crate::windows_audio::list_application_audio())
 }
 
 #[cfg(test)]

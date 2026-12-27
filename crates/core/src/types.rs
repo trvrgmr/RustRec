@@ -132,6 +132,93 @@ impl Default for AudioTrackConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopAudioMode {
+    #[default]
+    AllDesktop,
+    ExcludeApps,
+    IncludeApps,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppAudioTrackConfig {
+    pub enabled: bool,
+    pub apps: Vec<String>,
+    pub label: String,
+    pub exclude_from_desktop: bool,
+}
+
+impl Default for AppAudioTrackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            apps: Vec::new(),
+            label: "Sohbet / Uygulama".to_string(),
+            exclude_from_desktop: true,
+        }
+    }
+}
+
+/// Uygulama adı karşılaştırması için boşlukları ve sonda kalan `.exe` uzantısını
+/// büyük/küçük harf duyarsız şekilde temizler.
+pub fn normalize_app_match_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_exe = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            lower
+                .strip_suffix(".exe")
+                .map(|prefix| &trimmed[..prefix.len()])
+        })
+        .unwrap_or(trimmed);
+    without_exe.trim().to_ascii_lowercase()
+}
+
+/// Virgül, noktalı virgül veya satır sonuyla ayrılmış uygulama listesini ayrıştırıp
+/// tekrarları (büyük/küçük harf ve `.exe` farkını yok sayarak) temizler.
+pub fn parse_app_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split([',', ';', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_app_match_key(trimmed);
+        if key.is_empty() {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Mevcut uygulama adı dilimini boş değerlerden ve tekrarlardan arındırır.
+pub fn sanitize_app_list(apps: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in apps {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_app_match_key(trimmed);
+        if key.is_empty() {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameInfo {
     pub name: String,

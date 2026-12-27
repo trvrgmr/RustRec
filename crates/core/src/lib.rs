@@ -19,8 +19,10 @@ pub use error::CoreError;
 pub use ipc::{default_socket_path, IpcData, IpcRequest, IpcResponse};
 pub use naming::{clip_directory, format_clip_stem, resolve_unique_clip_path, sanitize_name};
 pub use types::{
-    AudioStreamInfo, AudioTrackConfig, CaptureTarget, ClipMetadata, ContainerFormat, GameInfo,
-    HudPosition, HudSize, QualityPreset, RecorderState, ReplayStorage, Resolution, VideoCodec,
+    normalize_app_match_key, parse_app_list, sanitize_app_list, AppAudioTrackConfig,
+    AudioStreamInfo, AudioTrackConfig, CaptureTarget, ClipMetadata, ContainerFormat,
+    DesktopAudioMode, GameInfo, HudPosition, HudSize, QualityPreset, RecorderState, ReplayStorage,
+    Resolution, VideoCodec,
 };
 
 /// Windows'ta arka plan alt süreçlerinin (`ffmpeg`, `ffprobe`, daemon) konsol penceresi
