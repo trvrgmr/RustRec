@@ -21,8 +21,8 @@ pub use naming::{clip_directory, format_clip_stem, resolve_unique_clip_path, san
 pub use types::{
     normalize_app_match_key, parse_app_list, sanitize_app_list, AppAudioTrackConfig,
     AudioStreamInfo, AudioTrackConfig, CaptureTarget, ClipMetadata, ContainerFormat,
-    DesktopAudioMode, GameInfo, HudPosition, HudSize, QualityPreset, RecorderState, ReplayStorage,
-    Resolution, VideoCodec,
+    DesktopAudioMode, GameAliasRule, GameInfo, HudPosition, HudSize, QualityPreset, RecorderState,
+    ReplayStorage, Resolution, VideoCodec,
 };
 
 /// Windows'ta arka plan alt süreçlerinin (`ffmpeg`, `ffprobe`, daemon) konsol penceresi

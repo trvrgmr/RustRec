@@ -9,14 +9,14 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
     capture_frame_png, cleanup_stale_discord_exports, delete_clip_caches, discord_temp_dir,
-    editable_audio_indices, export_audio_only, export_for_discord, export_gif,
-    extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
-    prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip,
-    suggest_export_path, trim_video, update_clip_metadata, waveform_cache_dir, AspectCrop,
-    AudioChannelMix, AudioExportMode, AudioOnlyExportRequest, AudioOnlyFormat,
-    DiscordExportRequest, ExportContainer, ExportFps, ExportQuality, ExportResolution,
-    GifExportRequest, TrimMode, TrimRequest, VideoEditOptions, DEFAULT_DISCORD_TEMP_MAX_AGE,
-    DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
+    editable_audio_indices, effective_output_duration, export_audio_only, export_for_discord,
+    export_gif, extract_editable_track_waveforms, extract_filmstrip_frames, extract_waveform_peaks,
+    filmstrip_cache_dir, prepare_one_off_discord_output, remove_one_off_discord_export,
+    rename_clip, suggest_export_path, trim_video, update_clip_metadata, waveform_cache_dir,
+    AspectCrop, AudioChannelMix, AudioExportMode, AudioMuteRange, AudioOnlyExportRequest,
+    AudioOnlyFormat, DiscordExportRequest, ExportContainer, ExportFps, ExportQuality,
+    ExportResolution, GifExportRequest, TrimMode, TrimRequest, VideoEditOptions,
+    DEFAULT_DISCORD_TEMP_MAX_AGE, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
 };
 
 use crate::clipboard::{copy_file_to_clipboard, open_external_player, reveal_in_file_manager};
@@ -188,6 +188,9 @@ pub enum EditorOutcome {
     Toast(String),
 }
 
+type TrackWaveform = (usize, Vec<f32>);
+type MediaLoadPayload = (Vec<f32>, Vec<TrackWaveform>, Vec<PathBuf>);
+
 pub struct EditorView {
     clip: ClipMetadata,
     config: AppConfig,
@@ -203,6 +206,9 @@ pub struct EditorView {
     edit_aspect_crop: AspectCrop,
     edit_fade: FadePreset,
     edit_normalize_audio: bool,
+    mic_stream_index: Option<usize>,
+    mute_ranges: Vec<AudioMuteRange>,
+    pending_mute_start: Option<f64>,
     export_modal: Option<ExportModalState>,
     export_progress: Option<(String, f32)>,
     export_cancel: Option<Arc<AtomicBool>>,
@@ -210,9 +216,37 @@ pub struct EditorView {
     snapshot_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     discord_ready_path: Option<PathBuf>,
     media_cancel: Arc<AtomicBool>,
-    media_rx: Option<mpsc::Receiver<(Vec<f32>, Vec<PathBuf>)>>,
+    media_rx: Option<mpsc::Receiver<MediaLoadPayload>>,
     media_started: bool,
     opened_at: Instant,
+}
+
+fn detect_mic_stream_index(clip: &ClipMetadata, editable: &[usize]) -> Option<usize> {
+    if let Some(&idx) = editable.iter().find(|&&i| {
+        clip.audio_streams
+            .get(i)
+            .and_then(|s| s.title.as_deref())
+            .is_some_and(|t| {
+                let lower = t.to_lowercase();
+                lower.contains("mikrofon") || lower.contains("mic")
+            })
+    }) {
+        return Some(idx);
+    }
+    if editable.len() >= 2 {
+        editable.last().copied()
+    } else {
+        None
+    }
+}
+
+fn track_label_for(clip: &ClipMetadata, stream_index: usize, pos: usize) -> String {
+    clip.audio_streams
+        .get(stream_index)
+        .and_then(|s| s.title.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("Kanal {}", pos + 1))
 }
 
 impl EditorView {
@@ -222,7 +256,9 @@ impl EditorView {
             cleanup_stale_discord_exports(&stale, DEFAULT_DISCORD_TEMP_MAX_AGE);
         });
 
-        let mixes: Vec<AudioChannelMix> = editable_audio_indices(&clip.audio_streams)
+        let editable = editable_audio_indices(&clip.audio_streams);
+        let mic_stream_index = detect_mic_stream_index(&clip, &editable);
+        let mixes: Vec<AudioChannelMix> = editable
             .into_iter()
             .map(|i| AudioChannelMix {
                 stream_index: i,
@@ -239,7 +275,8 @@ impl EditorView {
             mixes.clone(),
             clip.audio_streams.len(),
         );
-        let timeline = TrimTimeline::new(clip.duration_secs);
+        let mut timeline = TrimTimeline::new(clip.duration_secs);
+        timeline.mic_stream_index = mic_stream_index;
         player.set_play_bounds(timeline.start, timeline.end);
         let title_input = clip_display_title(&clip);
         let desc_input = clip.description.clone();
@@ -260,6 +297,9 @@ impl EditorView {
             edit_aspect_crop: AspectCrop::Original,
             edit_fade: FadePreset::None,
             edit_normalize_audio: false,
+            mic_stream_index,
+            mute_ranges: Vec::new(),
+            pending_mute_start: None,
             export_modal: None,
             export_progress: None,
             export_cancel: None,
@@ -278,6 +318,106 @@ impl EditorView {
             || self.edit_aspect_crop != AspectCrop::Original
             || self.edit_fade != FadePreset::None
             || self.edit_normalize_audio
+            || !self.timeline.cut_ranges.is_empty()
+            || !self.mute_ranges.is_empty()
+    }
+
+    fn toggle_cut_at_playhead(&mut self) {
+        let pos = self.player.position();
+        if let Some(start) = self.timeline.pending_cut_start.take() {
+            if self.timeline.add_cut_range(start, pos) {
+                self.skip_cuts_if_playing();
+            }
+        } else {
+            self.timeline.pending_cut_start = Some(pos.clamp(0.0, self.timeline.duration.max(0.0)));
+        }
+    }
+
+    fn toggle_mic_mute_at_playhead(&mut self) {
+        let Some(mic_idx) = self.mic_stream_index else {
+            return;
+        };
+        let pos = self.player.position().clamp(0.0, self.timeline.duration.max(0.0));
+        if let Some(start) = self.pending_mute_start.take() {
+            self.add_mute_range(mic_idx, start, pos);
+        } else {
+            self.pending_mute_start = Some(pos);
+        }
+        self.sync_mute_state();
+    }
+
+    fn add_mute_range(&mut self, stream_index: usize, a: f64, b: f64) {
+        if !a.is_finite() || !b.is_finite() {
+            return;
+        }
+        let dur = self.timeline.duration.max(0.0);
+        let lo = a.min(b).clamp(0.0, dur);
+        let hi = a.max(b).clamp(0.0, dur);
+        if hi - lo < 0.1 {
+            return;
+        }
+        self.mute_ranges.push(AudioMuteRange {
+            stream_index,
+            start_secs: lo,
+            end_secs: hi,
+        });
+        self.mute_ranges.sort_by(|x, y| {
+            x.stream_index
+                .cmp(&y.stream_index)
+                .then_with(|| x.start_secs.total_cmp(&y.start_secs))
+                .then_with(|| x.end_secs.total_cmp(&y.end_secs))
+        });
+        let mut merged: Vec<AudioMuteRange> = Vec::with_capacity(self.mute_ranges.len());
+        for mr in self.mute_ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.stream_index == mr.stream_index && mr.start_secs <= last.end_secs + 0.001 {
+                    if mr.end_secs > last.end_secs {
+                        last.end_secs = mr.end_secs;
+                    }
+                    continue;
+                }
+            }
+            merged.push(mr);
+        }
+        self.mute_ranges = merged;
+    }
+
+    fn sync_mute_state(&mut self) {
+        self.timeline.mute_ranges = self.mute_ranges.clone();
+        self.timeline.pending_mute_start = self.pending_mute_start;
+        self.player.set_mute_ranges(self.mute_ranges.clone());
+    }
+
+    fn skip_cuts_if_playing(&mut self) {
+        if self.player.is_paused() || self.timeline.cut_ranges.is_empty() {
+            return;
+        }
+        let pos = self.player.position();
+        let trim_end = self.timeline.end;
+        let mut target = pos;
+        let mut skipped = false;
+        for _ in 0..self.timeline.cut_ranges.len() {
+            if let Some(cut) = self
+                .timeline
+                .cut_ranges
+                .iter()
+                .find(|c| target >= c.start_secs - 0.005 && target < c.end_secs - 0.005)
+            {
+                target = cut.end_secs;
+                skipped = true;
+            } else {
+                break;
+            }
+        }
+        if !skipped {
+            return;
+        }
+        if target >= trim_end - 0.05 {
+            self.player.pause_at(trim_end);
+        } else {
+            self.player.seek(target, true);
+        }
+        self.timeline.position = self.player.position();
     }
 
     fn set_edit_speed(&mut self, speed: f64) {
@@ -311,16 +451,31 @@ impl EditorView {
     }
 
     fn format_edit_summary(&self, crop: AspectCrop, normalize: bool) -> String {
-        let range_len = (self.timeline.end - self.timeline.start).max(0.0);
+        let opts = VideoEditOptions {
+            speed: self.edit_speed,
+            fade_in_secs: self.edit_fade.secs(),
+            fade_out_secs: self.edit_fade.secs(),
+            aspect_crop: crop,
+            normalize_audio: normalize,
+            cut_ranges: self.timeline.cut_ranges.clone(),
+            mute_ranges: self.mute_ranges.clone(),
+            ..VideoEditOptions::default()
+        };
+        let eff_len = effective_output_duration(self.timeline.start, self.timeline.end, &opts);
         let mut parts = vec![format!(
-            "Aralık: {} – {} ({:.1} sn)",
+            "Aralık: {} – {} (Net {:.1} sn)",
             format_duration(self.timeline.start),
             format_duration(self.timeline.end),
-            range_len
+            eff_len
         )];
+        if !self.timeline.cut_ranges.is_empty() {
+            parts.push(format!("{} kesit", self.timeline.cut_ranges.len()));
+        }
+        if !self.mute_ranges.is_empty() {
+            parts.push(format!("{} susturma", self.mute_ranges.len()));
+        }
         if (self.edit_speed - 1.0).abs() > 0.01 {
-            let out_len = range_len / self.edit_speed.clamp(0.5, 2.0);
-            parts.push(format!("Hız: {} ({out_len:.1} sn)", format_speed(self.edit_speed)));
+            parts.push(format!("Hız: {}", format_speed(self.edit_speed)));
         }
         match crop {
             AspectCrop::Original => {}
@@ -392,13 +547,32 @@ impl EditorView {
             let dur = self.clip.duration_secs;
             let wf_dir = waveform_cache_dir(&self.config);
             let fs_dir = filmstrip_cache_dir(&self.config);
+            let editable_indices: Vec<usize> = self.mixes.iter().map(|m| m.stream_index).collect();
             let cancel = Arc::clone(&self.media_cancel);
             thread::spawn(move || {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let peaks = extract_waveform_peaks(&path, &wf_dir, &id, DEFAULT_WAVEFORM_BUCKETS)
-                    .unwrap_or_default();
+                let track_peaks = if editable_indices.len() >= 2 {
+                    extract_editable_track_waveforms(
+                        &path,
+                        &wf_dir,
+                        &id,
+                        &editable_indices,
+                        DEFAULT_WAVEFORM_BUCKETS,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let peaks = if track_peaks.len() >= 2 {
+                    Vec::new()
+                } else {
+                    extract_waveform_peaks(&path, &wf_dir, &id, DEFAULT_WAVEFORM_BUCKETS)
+                        .unwrap_or_default()
+                };
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -406,7 +580,7 @@ impl EditorView {
                     extract_filmstrip_frames(&path, &fs_dir, &id, dur, DEFAULT_FILMSTRIP_FRAMES)
                         .unwrap_or_default();
                 if !cancel.load(Ordering::Acquire) {
-                    let _ = tx.send((peaks, frames));
+                    let _ = tx.send((peaks, track_peaks, frames));
                 }
             });
             self.media_rx = Some(rx);
@@ -414,9 +588,19 @@ impl EditorView {
 
         if let Some(rx) = &self.media_rx {
             match rx.try_recv() {
-                Ok((peaks, frames)) => {
+                Ok((peaks, track_peaks, frames)) => {
                     if !peaks.is_empty() {
                         self.timeline.set_waveform(peaks);
+                    }
+                    if track_peaks.len() >= 2 {
+                        let labeled: Vec<(usize, String, Vec<f32>)> = track_peaks
+                            .into_iter()
+                            .enumerate()
+                            .map(|(pos, (idx, p))| {
+                                (idx, track_label_for(&self.clip, idx, pos), p)
+                            })
+                            .collect();
+                        self.timeline.set_track_waveforms(labeled);
                     }
                     if !frames.is_empty() {
                         self.timeline.set_filmstrip(ctx, &frames);
@@ -662,6 +846,8 @@ impl EditorView {
                         resolution: state.resolution,
                         fps: state.fps,
                         quality: state.quality,
+                        cut_ranges: self.timeline.cut_ranges.clone(),
+                        mute_ranges: self.mute_ranges.clone(),
                     },
                 };
                 self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
@@ -699,6 +885,7 @@ impl EditorView {
                     fps: state.gif_fps,
                     speed: self.edit_speed,
                     aspect_crop: crop,
+                    cut_ranges: self.timeline.cut_ranges.clone(),
                 };
                 self.export_progress = Some((format!("{label} sürüyor…"), 0.0));
                 self.export_cancel = Some(cancel);
@@ -739,6 +926,8 @@ impl EditorView {
                     fade_in_secs: fade_secs,
                     fade_out_secs: fade_secs,
                     normalize_audio: state.normalize_audio,
+                    cut_ranges: self.timeline.cut_ranges.clone(),
+                    mute_ranges: self.mute_ranges.clone(),
                 };
                 self.export_progress = Some((format!("{label} dışa aktarılıyor…"), 0.0));
                 self.export_cancel = Some(cancel);
@@ -781,6 +970,8 @@ impl EditorView {
             target_mb: self.config.export.discord_target_mb,
             audio_kbps: self.config.export.discord_audio_kbps,
             audio_mixes: self.mixes.clone(),
+            cut_ranges: self.timeline.cut_ranges.clone(),
+            mute_ranges: self.mute_ranges.clone(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_job = Arc::clone(&cancel);
@@ -829,6 +1020,7 @@ impl EditorView {
             let mut step_dir: Option<bool> = None;
             let mut set_in = false;
             let mut set_out = false;
+            let mut toggle_cut = false;
             let mut undo_trim = false;
             let mut toggle_mute = false;
 
@@ -868,6 +1060,9 @@ impl EditorView {
                 if i.key_pressed(egui::Key::O) {
                     set_out = true;
                 }
+                if i.key_pressed(egui::Key::B) {
+                    toggle_cut = true;
+                }
                 if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Z) {
                     undo_trim = true;
                 }
@@ -892,6 +1087,7 @@ impl EditorView {
             if toggle_play {
                 self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                 self.player.toggle_pause();
+                self.skip_cuts_if_playing();
             }
             if seek_delta != 0.0 {
                 self.player.seek_relative(seek_delta);
@@ -904,6 +1100,9 @@ impl EditorView {
             }
             if set_out && self.timeline.set_out_at_playhead() {
                 self.apply_trim_bounds_change(Some(TrimHandle::End), false);
+            }
+            if toggle_cut {
+                self.toggle_cut_at_playhead();
             }
             if undo_trim && self.timeline.undo_trim() {
                 self.apply_trim_bounds_change(None, false);
@@ -1023,7 +1222,7 @@ impl EditorView {
                                     let fast_resp = cols[0].add_enabled(!busy && !has_edits, fast_btn);
                                     if has_edits {
                                         fast_resp.on_disabled_hover_text(
-                                            "Hız, kadraj, geçiş veya ses dengeleme açıkken kayıpsız kopya kullanılamaz. Dışa Aktar… seçeneğini kullanın.",
+                                            "Kesit, bölgesel susturma, hız, kadraj, geçiş veya ses dengeleme açıkken kayıpsız kopya kullanılamaz. Dışa Aktar… seçeneğini kullanın.",
                                         );
                                     } else if fast_resp
                                         .on_hover_text("Yeniden kodlamadan anında kırpar")
@@ -1137,6 +1336,235 @@ impl EditorView {
                                             },
                                         );
                                     });
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Kesitler").size(11.5).color(TEXT_MUTED));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if (!self.timeline.cut_ranges.is_empty()
+                                                    || self.timeline.pending_cut_start.is_some())
+                                                    && ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Temizle")
+                                                                    .size(11.0)
+                                                                    .color(TEXT_MUTED),
+                                                            )
+                                                            .fill(Color32::TRANSPARENT)
+                                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    self.timeline.clear_cuts();
+                                                }
+                                                let cut_pending =
+                                                    self.timeline.pending_cut_start.is_some();
+                                                let cut_lbl = if cut_pending {
+                                                    "Kesit Bitir"
+                                                } else {
+                                                    "Kesit Başlat"
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(cut_lbl).size(11.0).color(
+                                                                if cut_pending {
+                                                                    ACCENT_RED
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                },
+                                                            ),
+                                                        )
+                                                        .fill(if cut_pending {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0xe0, 0x4f, 0x4f, 0x26,
+                                                            )
+                                                        } else {
+                                                            BG_CARD_HOVER
+                                                        })
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            if cut_pending {
+                                                                ACCENT_RED
+                                                            } else {
+                                                                BORDER_STRONG
+                                                            },
+                                                        )),
+                                                    )
+                                                    .on_hover_text("Ara bölüm çıkar (B)")
+                                                    .clicked()
+                                                {
+                                                    self.toggle_cut_at_playhead();
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if !self.timeline.cut_ranges.is_empty() {
+                                        ui.add_space(4.0);
+                                        let mut remove_cut: Option<usize> = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                            for (idx, cut) in
+                                                self.timeline.cut_ranges.iter().enumerate()
+                                            {
+                                                let lbl = format!(
+                                                    "{} – {} ×",
+                                                    format_duration(cut.start_secs),
+                                                    format_duration(cut.end_secs)
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(lbl)
+                                                                .size(11.0)
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .fill(Color32::from_rgba_unmultiplied(
+                                                            0xe0, 0x4f, 0x4f, 0x22,
+                                                        ))
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0xe0, 0x4f, 0x4f, 0x80,
+                                                            ),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(12)),
+                                                    )
+                                                    .on_hover_text("Kesiti kaldır")
+                                                    .clicked()
+                                                {
+                                                    remove_cut = Some(idx);
+                                                }
+                                            }
+                                        });
+                                        if let Some(idx) = remove_cut {
+                                            self.timeline.remove_cut_at(idx);
+                                        }
+                                    }
+
+                                    if self.mic_stream_index.is_some() {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Mikrofon Susturma")
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if (!self.mute_ranges.is_empty()
+                                                        || self.pending_mute_start.is_some())
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Temizle")
+                                                                        .size(11.0)
+                                                                        .color(TEXT_MUTED),
+                                                                )
+                                                                .fill(Color32::TRANSPARENT)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    BORDER_SUBTLE,
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        self.mute_ranges.clear();
+                                                        self.pending_mute_start = None;
+                                                        self.sync_mute_state();
+                                                    }
+                                                    let m_pending =
+                                                        self.pending_mute_start.is_some();
+                                                    let m_lbl = if m_pending {
+                                                        "Bitir"
+                                                    } else {
+                                                        "Başlat"
+                                                    };
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(m_lbl)
+                                                                    .size(11.0)
+                                                                    .color(if m_pending {
+                                                                        ACCENT_RED
+                                                                    } else {
+                                                                        TEXT_PRIMARY
+                                                                    }),
+                                                            )
+                                                            .fill(if m_pending {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    0xe0, 0x4f, 0x4f, 0x26,
+                                                                )
+                                                            } else {
+                                                                BG_CARD_HOVER
+                                                            })
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                if m_pending {
+                                                                    ACCENT_RED
+                                                                } else {
+                                                                    BORDER_STRONG
+                                                                },
+                                                            )),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Mikrofon kanalını belirli aralıkta sustur",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.toggle_mic_mute_at_playhead();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if !self.mute_ranges.is_empty() {
+                                            ui.add_space(4.0);
+                                            let mut remove_mute: Option<usize> = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    egui::vec2(4.0, 4.0);
+                                                for (idx, mr) in
+                                                    self.mute_ranges.iter().enumerate()
+                                                {
+                                                    let lbl = format!(
+                                                        "{} – {} ×",
+                                                        format_duration(mr.start_secs),
+                                                        format_duration(mr.end_secs)
+                                                    );
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(lbl)
+                                                                    .size(11.0)
+                                                                    .color(TEXT_PRIMARY),
+                                                            )
+                                                            .fill(Color32::from_rgba_unmultiplied(
+                                                                0xf5, 0xb9, 0x42, 0x22,
+                                                            ))
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    0xf5, 0xb9, 0x42, 0x80,
+                                                                ),
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(12)),
+                                                        )
+                                                        .on_hover_text("Susturma aralığını kaldır")
+                                                        .clicked()
+                                                    {
+                                                        remove_mute = Some(idx);
+                                                    }
+                                                }
+                                            });
+                                            if let Some(idx) = remove_mute {
+                                                self.mute_ranges.remove(idx);
+                                                self.sync_mute_state();
+                                            }
+                                        }
+                                    }
 
                                     ui.add_space(8.0);
                                     let snap_busy = self.snapshot_rx.is_some();
@@ -1441,6 +1869,7 @@ impl EditorView {
                     {
                         self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                         self.player.toggle_pause();
+                        self.skip_cuts_if_playing();
                     }
                     let mute_txt = if self.player.is_muted() {
                         "Sessiz"
@@ -1507,17 +1936,71 @@ impl EditorView {
                         self.apply_trim_bounds_change(Some(TrimHandle::End), false);
                     }
 
-                    let range_len = (self.timeline.end - self.timeline.start).max(0.0);
-                    ui.label(
-                        RichText::new(format!(
+                    let cut_pending = self.timeline.pending_cut_start.is_some();
+                    let cut_btn_lbl = if cut_pending {
+                        "Kesit Bitir"
+                    } else {
+                        "Kesit Başlat"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(cut_btn_lbl).size(12.0).color(if cut_pending {
+                                    ACCENT_RED
+                                } else {
+                                    TEXT_PRIMARY
+                                }),
+                            )
+                            .fill(if cut_pending {
+                                Color32::from_rgba_unmultiplied(0xe0, 0x4f, 0x4f, 0x26)
+                            } else {
+                                BG_CARD
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if cut_pending {
+                                    ACCENT_RED
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            )),
+                        )
+                        .on_hover_text("Seçili aralık içinden bölüm çıkar (B)")
+                        .clicked()
+                    {
+                        self.toggle_cut_at_playhead();
+                    }
+
+                    let eff_opts = VideoEditOptions {
+                        speed: self.edit_speed,
+                        cut_ranges: self.timeline.cut_ranges.clone(),
+                        ..VideoEditOptions::default()
+                    };
+                    let eff_len = effective_output_duration(
+                        self.timeline.start,
+                        self.timeline.end,
+                        &eff_opts,
+                    );
+                    let dur_label = if !self.timeline.cut_ranges.is_empty() {
+                        format!(
+                            "{} – {} (Net {})",
+                            format_duration(self.timeline.start),
+                            format_duration(self.timeline.end),
+                            format_duration(eff_len)
+                        )
+                    } else {
+                        format!(
                             "{} – {} ({})",
                             format_duration(self.timeline.start),
                             format_duration(self.timeline.end),
-                            format_duration(range_len)
-                        ))
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT_TEAL),
+                            format_duration(eff_len)
+                        )
+                    };
+                    ui.label(
+                        RichText::new(dur_label)
+                            .size(12.0)
+                            .strong()
+                            .color(ACCENT_TEAL),
                     );
 
                     if self.timeline.can_undo()
@@ -1683,7 +2166,7 @@ impl EditorView {
 
                 ui.label(
                     RichText::new(
-                        "Kısayollar: Space Oynat/Duraklat · Sol/Sağ ±1 sn · Shift+Sol/Sağ Kare · I/O Kırp · Ctrl+Z Geri Al · M Sessiz · F Tam Ekran · Esc Geri",
+                        "Kısayollar: Space Oynat/Duraklat · Sol/Sağ ±1 sn · Shift+Sol/Sağ Kare · I/O Kırp · B Kesit · Ctrl+Z Geri Al · M Sessiz · F Tam Ekran · Esc Geri",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -1734,9 +2217,11 @@ impl EditorView {
                         ui.label(RichText::new("Video yükleniyor…").color(TEXT_MUTED));
                     });
                 }
+                self.skip_cuts_if_playing();
                 if toggle_click {
                     self.player.set_play_bounds(self.timeline.start, self.timeline.end);
                     self.player.toggle_pause();
+                    self.skip_cuts_if_playing();
                 }
             });
 

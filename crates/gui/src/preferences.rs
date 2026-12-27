@@ -1,24 +1,226 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use rustrec_core::updater::{
+    is_newer_version, parse_https_url, UpdateManifest, RELEASES_PAGE_URL, UPDATE_MANIFEST_URL,
+};
 use rustrec_core::{
     normalize_app_match_key, parse_app_list, AppConfig, CaptureTarget, ContainerFormat,
-    DesktopAudioMode, HudPosition, QualityPreset, ReplayStorage, Resolution, VideoCodec,
+    DesktopAudioMode, GameAliasRule, HudPosition, HudSize, QualityPreset, ReplayStorage,
+    Resolution, VideoCodec,
 };
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo, SystemCapabilities};
+use rustrec_recorder::MicLevelMonitor;
 
 use crate::desktop_integration;
+use crate::hud::HudController;
 use crate::ipc_client;
 use crate::keybind::build_keybind_control;
+
+/// Dış JSON bağımlılığı olmadan `UpdateManifest` içindeki üst düzey metin alanlarını okur.
+fn parse_json_string(src: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let ch = src[i..].chars().next()?;
+        i += ch.len_utf8();
+        match ch {
+            '"' => return Some((out, i)),
+            '\\' => {
+                let esc = src[i..].chars().next()?;
+                i += esc.len_utf8();
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex = src.get(i..i + 4)?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        i += 4;
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn skip_json_ws(src: &str, mut i: usize) -> usize {
+    let bytes = src.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_value(src: &str, start: usize) -> Option<usize> {
+    let mut i = skip_json_ws(src, start);
+    let first = *src.as_bytes().get(i)?;
+    match first {
+        b'"' => {
+            let (_, next) = parse_json_string(src, i)?;
+            Some(next)
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while i < src.len() {
+                let b = src.as_bytes()[i];
+                if b == b'"' {
+                    let (_, next) = parse_json_string(src, i)?;
+                    i = next;
+                    continue;
+                }
+                if b == b'{' || b == b'[' {
+                    depth += 1;
+                } else if b == b'}' || b == b']' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            while i < src.len()
+                && !matches!(src.as_bytes()[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+pub fn parse_update_manifest_json(json: &str) -> Result<UpdateManifest, String> {
+    let mut i = skip_json_ws(json, 0);
+    if json.as_bytes().get(i).copied() != Some(b'{') {
+        return Err("Geçersiz güncelleme bildirimi (JSON nesnesi bekleniyor).".to_string());
+    }
+    i += 1;
+
+    let mut version: Option<String> = None;
+    let mut published_at: Option<String> = None;
+    let mut notes = String::new();
+    let mut release_url: Option<String> = None;
+
+    loop {
+        i = skip_json_ws(json, i);
+        let Some(b) = json.as_bytes().get(i).copied() else {
+            return Err("JSON beklenmedik şekilde sona erdi.".to_string());
+        };
+        if b == b'}' {
+            break;
+        }
+        let (key, after_key) = parse_json_string(json, i)
+            .ok_or_else(|| "JSON anahtarı okunamadı.".to_string())?;
+        i = skip_json_ws(json, after_key);
+        if json.as_bytes().get(i).copied() != Some(b':') {
+            return Err("JSON ':' bekleniyordu.".to_string());
+        }
+        i = skip_json_ws(json, i + 1);
+
+        let val_end = match key.as_str() {
+            "version" | "published_at" | "notes" | "release_url" => {
+                if json.as_bytes().get(i).copied() == Some(b'"') {
+                    let (val, end) = parse_json_string(json, i)
+                        .ok_or_else(|| format!("JSON '{key}' alanı okunamadı."))?;
+                    match key.as_str() {
+                        "version" => version = Some(val),
+                        "published_at" => published_at = Some(val),
+                        "notes" => notes = val,
+                        "release_url" => release_url = Some(val),
+                        _ => {}
+                    }
+                    end
+                } else {
+                    skip_json_value(json, i)
+                        .ok_or_else(|| format!("JSON '{key}' değeri atlanamadı."))?
+                }
+            }
+            _ => skip_json_value(json, i)
+                .ok_or_else(|| format!("JSON '{key}' değeri atlanamadı."))?,
+        };
+        i = skip_json_ws(json, val_end);
+        match json.as_bytes().get(i).copied() {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return Err("JSON ',' veya '}' bekleniyordu.".to_string()),
+        }
+    }
+
+    let version = version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Güncelleme bilgisinde 'version' alanı eksik.".to_string())?;
+
+    Ok(UpdateManifest {
+        version,
+        published_at,
+        notes,
+        release_url,
+        windows_x64: None,
+    })
+}
+
+fn fetch_update_manifest_via_curl() -> Result<UpdateManifest, String> {
+    let output = Command::new("curl")
+        .args(["-fsSL", "--max-time", "6", UPDATE_MANIFEST_URL])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("curl çalıştırılamadı: {e}"))?;
+    if !output.status.success() {
+        return Err("Güncelleme sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.".to_string());
+    }
+    let body = String::from_utf8(output.stdout)
+        .map_err(|_| "Sunucu yanıtı geçerli UTF-8 değil.".to_string())?;
+    parse_update_manifest_json(&body)
+}
+
+fn open_url_xdg(url: &str) {
+    let safe_url = if parse_https_url(url).is_ok() {
+        url
+    } else {
+        RELEASES_PAGE_URL
+    };
+    let _ = Command::new("xdg-open")
+        .arg(safe_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+enum UpdateCheckOutcome {
+    UpToDate(String),
+    Available(UpdateManifest),
+    Failed(String),
+}
 
 struct DiscoveryPayload {
     caps: Option<SystemCapabilities>,
@@ -224,6 +426,7 @@ pub fn show_preferences_dialog(
     parent: &adw::ApplicationWindow,
     config_path: PathBuf,
     socket_path: PathBuf,
+    hud: HudController,
     on_saved: Rc<dyn Fn(AppConfig)>,
 ) {
     let initial = AppConfig::load_or_create(&config_path).unwrap_or_default();
@@ -242,16 +445,34 @@ pub fn show_preferences_dialog(
     }));
     let audio_bitrate_state = Rc::new(Cell::new(initial.audio.audio_bitrate_kbps));
     let desktop_mode_state = Rc::new(Cell::new(initial.audio.desktop_mode));
+    let mic_gain_state = Rc::new(Cell::new(if initial.audio.mic_gain_db.is_finite() {
+        initial.audio.mic_gain_db.clamp(-12.0, 18.0)
+    } else {
+        0.0
+    }));
+    let mic_gate_db_state = Rc::new(Cell::new(if initial.audio.mic_noise_gate_db.is_finite() {
+        initial.audio.mic_noise_gate_db.clamp(-60.0, -10.0)
+    } else {
+        -40.0
+    }));
+    let mic_ptt_hotkey_state = Rc::new(RefCell::new(initial.audio.mic_ptt_hotkey.clone()));
+    let mic_monitor: Rc<RefCell<Option<MicLevelMonitor>>> = Rc::new(RefCell::new(None));
     let save_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.save_clip.clone()));
     let toggle_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_replay.clone()));
     let mute_mic_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_mic_mute.clone()));
+    let manual_hotkey_state = Rc::new(RefCell::new(initial.hotkeys.toggle_manual_record.clone()));
     let sound_path_state = Rc::new(RefCell::new(initial.general.notification_sound_path.clone()));
     let hud_pos_state = Rc::new(Cell::new(initial.general.hud_position));
+    let hud_opacity_state = Rc::new(Cell::new(initial.general.hud_opacity.clamp(25, 100)));
+    let hud_duration_ms_state = Rc::new(Cell::new(initial.general.hud_duration_ms.clamp(1500, 5000)));
+    let hud_size_state = Rc::new(Cell::new(initial.general.hud_size));
     let discord_mb_state = Rc::new(Cell::new(initial.export.discord_target_mb));
     let discord_kbps_state = Rc::new(Cell::new(initial.export.discord_audio_kbps));
     let clips_dir_state = Rc::new(RefCell::new(initial.general.clips_dir.clone()));
     let temp_dir_state = Rc::new(RefCell::new(initial.general.temp_dir.clone()));
     let date_dot_state = Rc::new(Cell::new(initial.naming.date_separator == "."));
+    let aliases_state = Rc::new(RefCell::new(initial.naming.custom_game_aliases.clone()));
+    let skipped_version_state = Rc::new(RefCell::new(initial.updates.skipped_version.clone()));
 
     let dialog = adw::Dialog::builder()
         .title("Ayarlar")
@@ -323,6 +544,7 @@ pub fn show_preferences_dialog(
         ("hotkeys", "Kısayollar"),
         ("notify_export", "Bildirim ve Dışa Aktarım"),
         ("storage", "Depolama ve Gelişmiş"),
+        ("updates", "Güncelleme"),
     ];
     let mut tab_group: Option<gtk4::ToggleButton> = None;
     for (idx, (id, label)) in tabs.iter().enumerate() {
@@ -637,6 +859,363 @@ pub fn show_preferences_dialog(
     audio_ch_card.append(&r_row);
     audio_body.append(&audio_ch_card);
 
+    // --- Mikrofon İşleme ve Test (Canlı VU Metre, Kazanç, Gürültü Eşiği, Bas-Konuş) ---
+    audio_body.append(&make_section_label("Mikrofon İşleme ve Test"));
+    let mic_dsp_card = make_card();
+
+    let vu_level = Rc::new(Cell::new((0.0f32, -60.0f32)));
+    let mic_gate_sw = gtk4::Switch::builder()
+        .active(initial.audio.mic_noise_gate_enabled)
+        .build();
+    let vu_area = gtk4::DrawingArea::builder()
+        .hexpand(true)
+        .height_request(22)
+        .build();
+    {
+        let vu_level_c = Rc::clone(&vu_level);
+        let mic_gate_sw_c = mic_gate_sw.clone();
+        let mic_gate_db_c = Rc::clone(&mic_gate_db_state);
+        vu_area.set_draw_func(move |_, cr, width, height| {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let w = f64::from(width);
+            let h = f64::from(height);
+            let (peak, _dbfs) = vu_level_c.get();
+            let norm = f64::from(peak.clamp(0.0, 1.0));
+
+            // Arka plan rayı
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+            cr.rectangle(0.0, 2.0, w, (h - 4.0).max(2.0));
+            let _ = cr.fill();
+
+            // Seviye çubuğu (teal → kehribar → kırmızı)
+            let bar_w = w * norm;
+            if bar_w > 0.5 {
+                let (r, g, b) = if norm > 0.85 {
+                    (0.878, 0.310, 0.310)
+                } else if norm > 0.65 {
+                    (0.961, 0.725, 0.259)
+                } else {
+                    (0.176, 0.831, 0.749)
+                };
+                cr.set_source_rgba(r, g, b, 0.90);
+                cr.rectangle(0.0, 2.0, bar_w, (h - 4.0).max(2.0));
+                let _ = cr.fill();
+            }
+
+            // Gürültü eşiği dikey çizgisi
+            if mic_gate_sw_c.is_active() {
+                let gate_db = mic_gate_db_c.get().clamp(-60.0, -10.0);
+                let gate_linear = 10.0_f64.powf(f64::from(gate_db) / 20.0).clamp(0.0, 1.0);
+                let gx = (gate_linear * w).clamp(1.0, (w - 1.0).max(1.0));
+                cr.set_source_rgba(0.961, 0.725, 0.259, 0.95);
+                cr.set_line_width(2.0);
+                cr.move_to(gx, 0.0);
+                cr.line_to(gx, h);
+                let _ = cr.stroke();
+            }
+        });
+    }
+    let vu_db_lbl = gtk4::Label::builder()
+        .label("-60 dBFS")
+        .xalign(1.0)
+        .css_classes(["settings-vu-db"])
+        .build();
+    let vu_test_btn = gtk4::Button::builder()
+        .label("Testi Başlat")
+        .valign(gtk4::Align::Center)
+        .build();
+    let vu_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let stop_vu_test: Rc<dyn Fn()> = {
+        let mic_monitor_c = Rc::clone(&mic_monitor);
+        let vu_gen_c = Rc::clone(&vu_gen);
+        let vu_level_c = Rc::clone(&vu_level);
+        let vu_area_c = vu_area.clone();
+        let vu_db_c = vu_db_lbl.clone();
+        let vu_btn_c = vu_test_btn.clone();
+        Rc::new(move || {
+            vu_gen_c.set(vu_gen_c.get().wrapping_add(1));
+            if let Some(mut mon) = mic_monitor_c.borrow_mut().take() {
+                mon.stop();
+            }
+            vu_level_c.set((0.0, -60.0));
+            vu_db_c.set_label("-60 dBFS");
+            vu_area_c.queue_draw();
+            vu_btn_c.set_label("Testi Başlat");
+        })
+    };
+    let start_vu_test: Rc<dyn Fn()> = {
+        let mic_monitor_c = Rc::clone(&mic_monitor);
+        let vu_gen_c = Rc::clone(&vu_gen);
+        let vu_level_c = Rc::clone(&vu_level);
+        let vu_area_c = vu_area.clone();
+        let vu_db_c = vu_db_lbl.clone();
+        let vu_btn_c = vu_test_btn.clone();
+        let mic_ids_c = Rc::clone(&mic_ids);
+        let mic_dd_c = mic_dd.clone();
+        let dialog_weak = dialog.downgrade();
+        let stop_vu_c = Rc::clone(&stop_vu_test);
+        Rc::new(move || {
+            let next_gen = vu_gen_c.get().wrapping_add(1);
+            vu_gen_c.set(next_gen);
+            if let Some(mut prev) = mic_monitor_c.borrow_mut().take() {
+                prev.stop();
+            }
+            let src = mic_ids_c
+                .borrow()
+                .get(mic_dd_c.selected() as usize)
+                .cloned()
+                .unwrap_or_else(|| "default_input".to_string());
+            let mon = MicLevelMonitor::start(src);
+            *mic_monitor_c.borrow_mut() = Some(mon);
+            vu_btn_c.set_label("Testi Durdur");
+
+            let mic_monitor_poll = Rc::clone(&mic_monitor_c);
+            let vu_gen_poll = Rc::clone(&vu_gen_c);
+            let vu_level_poll = Rc::clone(&vu_level_c);
+            let vu_area_poll = vu_area_c.clone();
+            let vu_db_poll = vu_db_c.clone();
+            let dlg_weak = dialog_weak.clone();
+            let stop_vu_poll = Rc::clone(&stop_vu_c);
+            let started_at = Instant::now();
+            let saw_active = Cell::new(false);
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                if vu_gen_poll.get() != next_gen {
+                    return glib::ControlFlow::Break;
+                }
+                if dlg_weak.upgrade().is_none() {
+                    if let Some(mut mon) = mic_monitor_poll.borrow_mut().take() {
+                        mon.stop();
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                let status = {
+                    let guard = mic_monitor_poll.borrow();
+                    let Some(mon) = guard.as_ref() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if mon.is_active() {
+                        saw_active.set(true);
+                        Some(mon.level())
+                    } else if saw_active.get()
+                        || started_at.elapsed() >= Duration::from_millis(800)
+                    {
+                        None
+                    } else {
+                        // İşçi iş parçacığı `parec`/`ffmpeg` başlatırken kısa süre bekle
+                        return glib::ControlFlow::Continue;
+                    }
+                };
+                match status {
+                    Some((peak, dbfs)) => {
+                        vu_level_poll.set((peak, dbfs));
+                        vu_db_poll.set_label(&format!("{dbfs:.0} dBFS"));
+                        vu_area_poll.queue_draw();
+                        glib::ControlFlow::Continue
+                    }
+                    None => {
+                        stop_vu_poll();
+                        glib::ControlFlow::Break
+                    }
+                }
+            });
+        })
+    };
+    {
+        let mic_monitor_c = Rc::clone(&mic_monitor);
+        let stop_vu = Rc::clone(&stop_vu_test);
+        let start_vu = Rc::clone(&start_vu_test);
+        vu_test_btn.connect_clicked(move |_| {
+            if mic_monitor_c.borrow().is_some() {
+                stop_vu();
+            } else {
+                start_vu();
+            }
+        });
+    }
+    {
+        let mic_monitor_c = Rc::clone(&mic_monitor);
+        let start_vu = Rc::clone(&start_vu_test);
+        mic_dd.connect_selected_notify(move |_| {
+            if mic_monitor_c.borrow().is_some() {
+                start_vu();
+            }
+        });
+    }
+    let vu_row_wrap = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(6)
+        .css_classes(["settings-row"])
+        .build();
+    let vu_header = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(12)
+        .build();
+    let vu_title_col = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    vu_title_col.append(
+        &gtk4::Label::builder()
+            .label("Canlı Mikrofon Testi (VU Metre)")
+            .xalign(0.0)
+            .css_classes(["settings-row-title"])
+            .build(),
+    );
+    vu_title_col.append(
+        &gtk4::Label::builder()
+            .label("Mikrofon giriş seviyesini anlık olarak kontrol edin (durdurulunca 0 kaynak kullanır).")
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["settings-row-desc"])
+            .build(),
+    );
+    vu_header.append(&vu_title_col);
+    vu_header.append(&vu_test_btn);
+    let vu_meter_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(10)
+        .css_classes(["settings-vu-box"])
+        .build();
+    vu_meter_box.append(&vu_area);
+    vu_meter_box.append(&vu_db_lbl);
+    vu_row_wrap.append(&vu_header);
+    vu_row_wrap.append(&vu_meter_box);
+    mic_dsp_card.append(&vu_row_wrap);
+
+    // Mikrofon Kazancı (-12..=18 dB)
+    let gain_ctrl = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let gain_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, -12.0, 18.0, 0.5);
+    gain_scale.set_value(f64::from(mic_gain_state.get()));
+    gain_scale.set_draw_value(false);
+    gain_scale.set_width_request(150);
+    let gain_lbl = gtk4::Label::builder()
+        .label(format!("{:+.1} dB", mic_gain_state.get()))
+        .width_chars(8)
+        .xalign(1.0)
+        .css_classes(["settings-row-desc", "tabular-nums"])
+        .build();
+    {
+        let gs = Rc::clone(&mic_gain_state);
+        let gl = gain_lbl.clone();
+        gain_scale.connect_value_changed(move |sc| {
+            let v = (sc.value() as f32).clamp(-12.0, 18.0);
+            gs.set(v);
+            gl.set_label(&format!("{v:+.1} dB"));
+        });
+    }
+    gain_ctrl.append(&gain_scale);
+    gain_ctrl.append(&gain_lbl);
+    let (r_row, _) = make_row(
+        "Mikrofon Kazancı",
+        "Mikrofon sesini yazılımsal olarak artırır veya kısar (-12 ile +18 dB).",
+        &gain_ctrl,
+        false,
+    );
+    mic_dsp_card.append(&r_row);
+
+    // Gürültü Eşiği (Noise Gate)
+    let gate_ctrl = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let gate_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, -60.0, -10.0, 1.0);
+    gate_scale.set_value(f64::from(mic_gate_db_state.get()));
+    gate_scale.set_draw_value(false);
+    gate_scale.set_width_request(120);
+    gate_scale.set_sensitive(initial.audio.mic_noise_gate_enabled);
+    let gate_lbl = gtk4::Label::builder()
+        .label(format!("{:.0} dB", mic_gate_db_state.get()))
+        .width_chars(6)
+        .xalign(1.0)
+        .css_classes(["settings-row-desc", "tabular-nums"])
+        .build();
+    {
+        let gs = Rc::clone(&mic_gate_db_state);
+        let gl = gate_lbl.clone();
+        let va = vu_area.clone();
+        gate_scale.connect_value_changed(move |sc| {
+            let v = (sc.value() as f32).clamp(-60.0, -10.0);
+            gs.set(v);
+            gl.set_label(&format!("{v:.0} dB"));
+            va.queue_draw();
+        });
+    }
+    {
+        let sc = gate_scale.clone();
+        let va = vu_area.clone();
+        mic_gate_sw.connect_state_set(move |_, active| {
+            sc.set_sensitive(active);
+            va.queue_draw();
+            glib::Propagation::Proceed
+        });
+    }
+    gate_ctrl.append(&gate_scale);
+    gate_ctrl.append(&gate_lbl);
+    gate_ctrl.append(&mic_gate_sw);
+    let (r_row, _) = make_row(
+        "Gürültü Eşiği",
+        "Bu seviyenin altındaki klavye ve ortam seslerini otomatik keser.",
+        &gate_ctrl,
+        false,
+    );
+    mic_dsp_card.append(&r_row);
+
+    // Bas-Konuş (Push-to-Talk)
+    let ptt_sw = gtk4::Switch::builder()
+        .active(initial.audio.mic_ptt_enabled)
+        .build();
+    let (ptt_hk_ctrl, ptt_hk_keycap) = build_keybind_control(
+        &initial.audio.mic_ptt_hotkey,
+        Rc::clone(&mic_ptt_hotkey_state),
+    );
+    let ptt_clear_btn = gtk4::Button::builder()
+        .label("Temizle")
+        .tooltip_text("Bas-Konuş tuşunu kaldır")
+        .valign(gtk4::Align::Center)
+        .build();
+    {
+        let ps = Rc::clone(&mic_ptt_hotkey_state);
+        let pl = ptt_hk_keycap.clone();
+        ptt_clear_btn.connect_clicked(move |_| {
+            ps.borrow_mut().clear();
+            pl.set_label("Atanmadı");
+        });
+    }
+    ptt_hk_ctrl.append(&ptt_clear_btn);
+    ptt_hk_ctrl.append(&ptt_sw);
+    let (r_row, _) = make_row(
+        "Bas-Konuş (Push-to-Talk)",
+        "Etkinleştirildiğinde mikrofon yalnızca belirlenen tuş basılıyken açık kalır.",
+        &ptt_hk_ctrl,
+        false,
+    );
+    mic_dsp_card.append(&r_row);
+    audio_body.append(&mic_dsp_card);
+
+    // Diyalog kapandığında veya 'Ses' sekmesinden ayrılınca mikrofon testini kesin olarak durdur (0% boşta CPU)
+    {
+        let stop_vu_tab = Rc::clone(&stop_vu_test);
+        stack.connect_visible_child_name_notify(move |st| {
+            if st.visible_child_name().as_deref() != Some("audio") {
+                stop_vu_tab();
+            }
+        });
+    }
+    {
+        let stop_vu_close = Rc::clone(&stop_vu_test);
+        dialog.connect_closed(move |_| {
+            stop_vu_close();
+        });
+    }
+
     audio_body.append(&make_section_label("Uygulama Bazlı Ses Ayrıştırma"));
     let app_audio_card = make_card();
 
@@ -908,6 +1487,32 @@ pub fn show_preferences_dialog(
     );
     hk_card.append(&r_row);
 
+    let (manual_hk_ctrl, manual_hk_keycap) = build_keybind_control(
+        &initial.hotkeys.toggle_manual_record,
+        Rc::clone(&manual_hotkey_state),
+    );
+    let manual_clear_btn = gtk4::Button::builder()
+        .label("Temizle")
+        .tooltip_text("Uzun kayıt kısayolunu kaldır")
+        .valign(gtk4::Align::Center)
+        .build();
+    {
+        let ms = Rc::clone(&manual_hotkey_state);
+        let ml = manual_hk_keycap.clone();
+        manual_clear_btn.connect_clicked(move |_| {
+            ms.borrow_mut().clear();
+            ml.set_label("Atanmadı");
+        });
+    }
+    manual_hk_ctrl.append(&manual_clear_btn);
+    let (r_row, _) = make_row(
+        "Uzun Kaydı Başlat / Durdur",
+        "Süreli klip yerine durdurana kadar tam oturum kaydı başlatır veya bitirir.",
+        &manual_hk_ctrl,
+        false,
+    );
+    hk_card.append(&r_row);
+
     let reset_hk_btn = gtk4::Button::builder()
         .label("Varsayılana Sıfırla")
         .build();
@@ -915,20 +1520,28 @@ pub fn show_preferences_dialog(
         let save_s = Rc::clone(&save_hotkey_state);
         let toggle_s = Rc::clone(&toggle_hotkey_state);
         let mute_s = Rc::clone(&mute_mic_hotkey_state);
+        let manual_s = Rc::clone(&manual_hotkey_state);
         let save_lbl = save_hk_keycap.clone();
         let toggle_lbl = toggle_hk_keycap.clone();
         let mute_lbl = mute_mic_hk_keycap.clone();
+        let manual_lbl = manual_hk_keycap.clone();
         reset_hk_btn.connect_clicked(move |_| {
             let def = AppConfig::default();
             *save_s.borrow_mut() = def.hotkeys.save_clip.clone();
             *toggle_s.borrow_mut() = def.hotkeys.toggle_replay.clone();
             *mute_s.borrow_mut() = def.hotkeys.toggle_mic_mute.clone();
+            *manual_s.borrow_mut() = def.hotkeys.toggle_manual_record.clone();
             save_lbl.set_label(&def.hotkeys.save_clip.replace('+', " + "));
             toggle_lbl.set_label(&def.hotkeys.toggle_replay.replace('+', " + "));
             if def.hotkeys.toggle_mic_mute.trim().is_empty() {
                 mute_lbl.set_label("Atanmadı");
             } else {
                 mute_lbl.set_label(&def.hotkeys.toggle_mic_mute.replace('+', " + "));
+            }
+            if def.hotkeys.toggle_manual_record.trim().is_empty() {
+                manual_lbl.set_label("Atanmadı");
+            } else {
+                manual_lbl.set_label(&def.hotkeys.toggle_manual_record.replace('+', " + "));
             }
         });
     }
@@ -941,12 +1554,12 @@ pub fn show_preferences_dialog(
     hk_card.append(&r_row);
 
     let cli_pill = gtk4::Label::builder()
-        .label("rustrec save · mute-mic")
+        .label("rustrec save · record · mute-mic")
         .css_classes(["settings-info-pill"])
         .build();
     let (r_row, _) = make_row(
         "Hyprland / Sway Komutu",
-        "Kısayolu masaüstü yöneticinizden doğrudan 'rustrec save' / 'rustrec toggle' / 'rustrec mute-mic' olarak da bağlayabilirsiniz.",
+        "Kısayolu masaüstü yöneticinizden doğrudan 'rustrec save' / 'rustrec toggle' / 'rustrec record toggle' / 'rustrec mute-mic' olarak da bağlayabilirsiniz.",
         &cli_pill,
         false,
     );
@@ -1023,9 +1636,134 @@ pub fn show_preferences_dialog(
         Rc::new(move |v| hud_pos_c.set(v)),
     );
     let (r_row, _) = make_row(
-        "Uyarı Konumu",
+        "Bildirim Konumu",
         "Kısa süreli 'Klip Kaydedildi' rozetinin görüneceği köşe.",
         &hud_pos_seg,
+        false,
+    );
+    notify_card.append(&r_row);
+
+    let hud_op_ctrl = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let hud_op_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 25.0, 100.0, 1.0);
+    hud_op_scale.set_value(f64::from(hud_opacity_state.get()));
+    hud_op_scale.set_draw_value(false);
+    hud_op_scale.set_width_request(140);
+    let hud_op_lbl = gtk4::Label::builder()
+        .label(format!("{}%", hud_opacity_state.get()))
+        .width_chars(5)
+        .xalign(1.0)
+        .css_classes(["settings-row-desc", "tabular-nums"])
+        .build();
+    {
+        let os = Rc::clone(&hud_opacity_state);
+        let ol = hud_op_lbl.clone();
+        hud_op_scale.connect_value_changed(move |sc| {
+            let v = sc.value().round().clamp(25.0, 100.0) as u8;
+            os.set(v);
+            ol.set_label(&format!("{v}%"));
+        });
+    }
+    hud_op_ctrl.append(&hud_op_scale);
+    hud_op_ctrl.append(&hud_op_lbl);
+    let (r_row, _) = make_row(
+        "Bildirim Opaklığı",
+        "Oyun içi rozetin saydamlık düzeyi (%25 – %100).",
+        &hud_op_ctrl,
+        false,
+    );
+    notify_card.append(&r_row);
+
+    let hud_dur_ctrl = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let hud_dur_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 1.5, 5.0, 0.5);
+    hud_dur_scale.set_value(f64::from(hud_duration_ms_state.get()) / 1000.0);
+    hud_dur_scale.set_draw_value(false);
+    hud_dur_scale.set_width_request(140);
+    let hud_dur_lbl = gtk4::Label::builder()
+        .label(format!("{:.1} sn", f64::from(hud_duration_ms_state.get()) / 1000.0))
+        .width_chars(6)
+        .xalign(1.0)
+        .css_classes(["settings-row-desc", "tabular-nums"])
+        .build();
+    {
+        let ds = Rc::clone(&hud_duration_ms_state);
+        let dl = hud_dur_lbl.clone();
+        hud_dur_scale.connect_value_changed(move |sc| {
+            let secs = sc.value().clamp(1.5, 5.0);
+            ds.set((secs * 1000.0).round() as u32);
+            dl.set_label(&format!("{secs:.1} sn"));
+        });
+    }
+    hud_dur_ctrl.append(&hud_dur_scale);
+    hud_dur_ctrl.append(&hud_dur_lbl);
+    let (r_row, _) = make_row(
+        "Görünme Süresi",
+        "Rozetin ekranda kalma süresi (1.5 – 5 sn).",
+        &hud_dur_ctrl,
+        false,
+    );
+    notify_card.append(&r_row);
+
+    let hud_size_c = Rc::clone(&hud_size_state);
+    let (hud_size_seg, _) = make_segmented_pills(
+        &[
+            (HudSize::Compact, "Kompakt"),
+            (HudSize::Normal, "Normal"),
+            (HudSize::Large, "Büyük"),
+        ],
+        initial.general.hud_size,
+        Rc::new(move |v| hud_size_c.set(v)),
+    );
+    let (r_row, _) = make_row(
+        "Bildirim Boyutu",
+        "Oyun içi rozetin boyutunu seçin.",
+        &hud_size_seg,
+        false,
+    );
+    notify_card.append(&r_row);
+
+    let hud_details_sw = gtk4::Switch::builder()
+        .active(initial.general.hud_show_details)
+        .build();
+    let (r_row, _) = make_row(
+        "Klip Ayrıntılarını Göster",
+        "Rozetin altında oyun adı ve klip süresi gibi kısa bilgi satırını gösterir.",
+        &hud_details_sw,
+        false,
+    );
+    notify_card.append(&r_row);
+
+    let hud_preview_btn = gtk4::Button::builder()
+        .label("Bildirimi Önizle")
+        .build();
+    {
+        let hud_c = hud.clone();
+        let pos_s = Rc::clone(&hud_pos_state);
+        let op_s = Rc::clone(&hud_opacity_state);
+        let dur_s = Rc::clone(&hud_duration_ms_state);
+        let size_s = Rc::clone(&hud_size_state);
+        let det_sw = hud_details_sw.clone();
+        hud_preview_btn.connect_clicked(move |_| {
+            hud_c.preview_custom(
+                pos_s.get(),
+                op_s.get(),
+                dur_s.get(),
+                size_s.get(),
+                det_sw.is_active(),
+            );
+        });
+    }
+    let (r_row, _) = make_row(
+        "Önizleme",
+        "Seçili konum, boyut ve saydamlık ayarlarıyla örnek bir bildirim gösterir.",
+        &hud_preview_btn,
         false,
     );
     notify_card.append(&r_row);
@@ -1302,7 +2040,309 @@ pub fn show_preferences_dialog(
     );
     adv_card.append(&r_row);
     st_body.append(&adv_card);
+
+    // --- Özel Oyun Adı Eşlemeleri ---
+    st_body.append(&make_section_label("Özel Oyun Adı Eşlemeleri"));
+    let alias_card = make_card();
+    let alias_add_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .css_classes(["settings-row"])
+        .build();
+    let alias_pattern_entry = gtk4::Entry::builder()
+        .placeholder_text("Pencere veya işlem adı (örn. valorant)")
+        .hexpand(true)
+        .build();
+    let alias_name_entry = gtk4::Entry::builder()
+        .placeholder_text("Görünen oyun adı (örn. Valorant)")
+        .hexpand(true)
+        .build();
+    let alias_add_btn = gtk4::Button::builder()
+        .label("Ekle")
+        .valign(gtk4::Align::Center)
+        .build();
+    alias_add_row.append(&alias_pattern_entry);
+    alias_add_row.append(&alias_name_entry);
+    alias_add_row.append(&alias_add_btn);
+    alias_card.append(&alias_add_row);
+
+    let alias_list_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .build();
+    alias_card.append(&alias_list_box);
+
+    type RefreshAliasesSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let refresh_aliases_cell: RefreshAliasesSlot = Rc::new(RefCell::new(None));
+    let refresh_aliases: Rc<dyn Fn()> = {
+        let aliases_state = Rc::clone(&aliases_state);
+        let alias_list_box = alias_list_box.clone();
+        let refresh_aliases_cell = Rc::clone(&refresh_aliases_cell);
+        Rc::new(move || {
+            while let Some(child) = alias_list_box.first_child() {
+                alias_list_box.remove(&child);
+            }
+            let items = aliases_state.borrow().clone();
+            if items.is_empty() {
+                let empty = gtk4::Label::builder()
+                    .label("Henüz özel eşleme eklenmedi. Steam veya Epic dışında kalan oyunlar için kural ekleyebilirsiniz.")
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["settings-row-desc", "settings-alias-row"])
+                    .build();
+                alias_list_box.append(&empty);
+                return;
+            }
+            for (idx, rule) in items.into_iter().enumerate() {
+                let row = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(10)
+                    .css_classes(["settings-alias-row"])
+                    .build();
+                let pat = gtk4::Label::builder()
+                    .label(&rule.pattern)
+                    .css_classes(["settings-info-pill"])
+                    .build();
+                let arrow = gtk4::Label::builder()
+                    .label("→")
+                    .css_classes(["settings-row-desc"])
+                    .build();
+                let name = gtk4::Label::builder()
+                    .label(&rule.display_name)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .css_classes(["settings-row-title"])
+                    .build();
+                let rm = gtk4::Button::builder()
+                    .label("Kaldır")
+                    .valign(gtk4::Align::Center)
+                    .build();
+                let as_rm = Rc::clone(&aliases_state);
+                let cell_rm = Rc::clone(&refresh_aliases_cell);
+                rm.connect_clicked(move |_| {
+                    let mut list = as_rm.borrow_mut();
+                    if idx < list.len() {
+                        list.remove(idx);
+                    }
+                    drop(list);
+                    if let Some(cb) = cell_rm.borrow().as_ref() {
+                        cb();
+                    }
+                });
+                row.append(&pat);
+                row.append(&arrow);
+                row.append(&name);
+                row.append(&rm);
+                alias_list_box.append(&row);
+            }
+        })
+    };
+    *refresh_aliases_cell.borrow_mut() = Some(Rc::clone(&refresh_aliases));
+    refresh_aliases();
+
+    {
+        let aliases_state = Rc::clone(&aliases_state);
+        let pat_e = alias_pattern_entry.clone();
+        let name_e = alias_name_entry.clone();
+        let refresh = Rc::clone(&refresh_aliases);
+        alias_add_btn.connect_clicked(move |_| {
+            let pattern = pat_e.text().trim().to_string();
+            let display_name = name_e.text().trim().to_string();
+            if pattern.is_empty() || display_name.is_empty() {
+                return;
+            }
+            aliases_state.borrow_mut().push(GameAliasRule {
+                pattern,
+                display_name,
+            });
+            pat_e.set_text("");
+            name_e.set_text("");
+            refresh();
+        });
+    }
+    st_body.append(&alias_card);
     stack.add_named(&st_scroll, Some("storage"));
+
+    // ==================== 6. GÜNCELLEME ====================
+    let (upd_scroll, upd_body) = make_tab_page();
+    upd_body.append(&make_tab_banner(
+        "software-update-available-symbolic",
+        "Uygulama Güncellemeleri",
+        "Yeni sürümleri GitHub üzerinden isteğe bağlı olarak denetleyebilirsiniz.",
+    ));
+    upd_body.append(&make_section_label("Sürüm Bilgisi"));
+    let upd_card = make_card();
+
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let ver_pill = gtk4::Label::builder()
+        .label(format!("v{current_ver}"))
+        .css_classes(["settings-info-pill"])
+        .build();
+    let (r_row, _) = make_row(
+        "Yüklü Sürüm",
+        "Sisteminizde çalışan mevcut RustRec sürümü.",
+        &ver_pill,
+        true,
+    );
+    upd_card.append(&r_row);
+
+    let upd_actions = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let upd_check_btn = gtk4::Button::builder()
+        .label("Güncellemeleri Denetle")
+        .build();
+    let upd_open_btn = gtk4::Button::builder()
+        .label("GitHub Sayfasını Aç")
+        .build();
+    upd_actions.append(&upd_check_btn);
+    upd_actions.append(&upd_open_btn);
+    let (r_row, upd_status_lbl) = make_row(
+        "Güncelleme Denetimi",
+        "Sürüm bilgisini kontrol etmek için düğmeye basın.",
+        &upd_actions,
+        false,
+    );
+    upd_card.append(&r_row);
+
+    let upd_notes_lbl = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .margin_start(18)
+        .margin_end(18)
+        .margin_bottom(12)
+        .css_classes(["settings-update-note"])
+        .build();
+    upd_card.append(&upd_notes_lbl);
+
+    let latest_release_url: Rc<RefCell<String>> =
+        Rc::new(RefCell::new(RELEASES_PAGE_URL.to_string()));
+    {
+        let url_ref = Rc::clone(&latest_release_url);
+        upd_open_btn.connect_clicked(move |_| {
+            open_url_xdg(&url_ref.borrow());
+        });
+    }
+    {
+        let status_lbl = upd_status_lbl.clone();
+        let notes_lbl = upd_notes_lbl.clone();
+        let url_ref = Rc::clone(&latest_release_url);
+        let dlg_weak = dialog.downgrade();
+        upd_check_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            status_lbl.remove_css_class("settings-update-error");
+            status_lbl.set_label("Güncellemeler denetleniyor…");
+            notes_lbl.set_visible(false);
+
+            let (tx, rx) = mpsc::channel::<UpdateCheckOutcome>();
+            thread::spawn(move || {
+                let res = match fetch_update_manifest_via_curl() {
+                    Ok(manifest) => {
+                        if is_newer_version(current_ver, &manifest.version) {
+                            UpdateCheckOutcome::Available(manifest)
+                        } else {
+                            UpdateCheckOutcome::UpToDate(manifest.version)
+                        }
+                    }
+                    Err(err) => UpdateCheckOutcome::Failed(err),
+                };
+                let _ = tx.send(res);
+            });
+
+            let status_lbl = status_lbl.clone();
+            let notes_lbl = notes_lbl.clone();
+            let url_ref = Rc::clone(&url_ref);
+            let btn_weak = btn.downgrade();
+            let dlg_weak = dlg_weak.clone();
+            glib::timeout_add_local(Duration::from_millis(80), move || {
+                if dlg_weak.upgrade().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                match rx.try_recv() {
+                    Ok(UpdateCheckOutcome::UpToDate(ver)) => {
+                        status_lbl.set_label(&format!("Güncelsiniz (son sürüm: v{ver})."));
+                        if let Some(b) = btn_weak.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Ok(UpdateCheckOutcome::Available(manifest)) => {
+                        status_lbl.set_label(&format!(
+                            "Yeni sürüm mevcut: v{} (yüklü: v{current_ver})",
+                            manifest.version
+                        ));
+                        if let Some(url) = manifest
+                            .release_url
+                            .filter(|u| parse_https_url(u).is_ok())
+                        {
+                            *url_ref.borrow_mut() = url;
+                        }
+                        let note_trimmed = manifest.notes.trim();
+                        if !note_trimmed.is_empty() {
+                            notes_lbl.set_label(note_trimmed);
+                            notes_lbl.set_visible(true);
+                        }
+                        if let Some(b) = btn_weak.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Ok(UpdateCheckOutcome::Failed(err)) => {
+                        status_lbl.add_css_class("settings-update-error");
+                        status_lbl.set_label(&err);
+                        if let Some(b) = btn_weak.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if let Some(b) = btn_weak.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+    }
+    upd_body.append(&upd_card);
+
+    upd_body.append(&make_section_label("Tercihler"));
+    let upd_pref_card = make_card();
+    let upd_auto_sw = gtk4::Switch::builder()
+        .active(initial.updates.auto_check)
+        .build();
+    let (r_row, _) = make_row(
+        "Açılışta Güncelleme Denetle",
+        "Uygulama açıldığında yeni sürüm olup olmadığını arka planda denetler.",
+        &upd_auto_sw,
+        true,
+    );
+    upd_pref_card.append(&r_row);
+
+    if let Some(ref skipped) = initial.updates.skipped_version {
+        let reset_skip_btn = gtk4::Button::builder()
+            .label("Sıfırla")
+            .build();
+        let (skip_row, skip_desc_lbl) = make_row(
+            "Atlanan Sürüm",
+            &format!("v{skipped} sürümü için hatırlatma kapatılmış."),
+            &reset_skip_btn,
+            false,
+        );
+        let skip_s = Rc::clone(&skipped_version_state);
+        reset_skip_btn.connect_clicked(move |btn| {
+            *skip_s.borrow_mut() = None;
+            skip_desc_lbl.set_label("Atlanan sürüm sıfırlandı (kaydedilince uygulanır).");
+            btn.set_sensitive(false);
+        });
+        upd_pref_card.append(&skip_row);
+    }
+    upd_body.append(&upd_pref_card);
+    stack.add_named(&upd_scroll, Some("updates"));
 
     // --- Asenkron sistem keşfi ---
     let (tx, rx) = mpsc::channel::<DiscoveryPayload>();
@@ -1511,6 +2551,11 @@ pub fn show_preferences_dialog(
                 cfg.audio.microphone.source = src.clone();
             }
             cfg.audio.mic_noise_suppression = mic_ns_sw.is_active();
+            cfg.audio.mic_gain_db = mic_gain_state.get().clamp(-12.0, 18.0);
+            cfg.audio.mic_noise_gate_enabled = mic_gate_sw.is_active();
+            cfg.audio.mic_noise_gate_db = mic_gate_db_state.get().clamp(-60.0, -10.0);
+            cfg.audio.mic_ptt_enabled = ptt_sw.is_active();
+            cfg.audio.mic_ptt_hotkey = mic_ptt_hotkey_state.borrow().trim().to_string();
             cfg.audio.desktop_mode = desktop_mode_state.get();
             cfg.audio.desktop_apps = parse_app_list(&desktop_apps_entry.text());
             cfg.audio.app_track.enabled = app_track_sw.is_active();
@@ -1532,10 +2577,15 @@ pub fn show_preferences_dialog(
             cfg.hotkeys.save_clip = save_hotkey_state.borrow().trim().to_string();
             cfg.hotkeys.toggle_replay = toggle_hotkey_state.borrow().trim().to_string();
             cfg.hotkeys.toggle_mic_mute = mute_mic_hotkey_state.borrow().trim().to_string();
+            cfg.hotkeys.toggle_manual_record = manual_hotkey_state.borrow().trim().to_string();
             cfg.general.notifications_enabled = notify_sw.is_active();
             cfg.general.notification_sound_path = sound_path_state.borrow().clone();
             cfg.general.hud_overlay_enabled = hud_sw.is_active();
             cfg.general.hud_position = hud_pos_state.get();
+            cfg.general.hud_opacity = hud_opacity_state.get().clamp(25, 100);
+            cfg.general.hud_duration_ms = hud_duration_ms_state.get().clamp(1000, 10_000);
+            cfg.general.hud_size = hud_size_state.get();
+            cfg.general.hud_show_details = hud_details_sw.is_active();
             cfg.export.discord_target_mb = discord_mb_state.get().clamp(1.0, 10.0);
             cfg.export.discord_audio_kbps =
                 if DISCORD_AUDIO_BITRATES.contains(&discord_kbps_state.get()) {
@@ -1551,8 +2601,11 @@ pub fn show_preferences_dialog(
             } else {
                 "-".to_string()
             };
+            cfg.naming.custom_game_aliases = aliases_state.borrow().clone();
             cfg.general.autostart_replay = autostart_sw.is_active();
             cfg.general.start_menu_shortcut = start_menu_sw.is_active();
+            cfg.updates.auto_check = upd_auto_sw.is_active();
+            cfg.updates.skipped_version = skipped_version_state.borrow().clone();
 
             if let Err(err) = cfg.save_to(&config_path) {
                 toast_overlay_c.add_toast(adw::Toast::new(&format!("Ayarlar kaydedilemedi: {err}")));
@@ -1590,4 +2643,35 @@ pub fn show_preferences_dialog(
     toast_overlay.set_child(Some(&root));
     dialog.set_child(Some(&toast_overlay));
     dialog.present(Some(parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_update_manifest_json_reads_fields_and_skips_nested() {
+        let json = r#"{
+            "version": "0.2.1",
+            "published_at": "2026-12-27T10:00:00Z",
+            "notes": "Hata d\u00fczeltmeleri\n- Yeni \"kesit\" \u00f6zelli\u011fi",
+            "release_url": "https://github.com/trvrgmr/RustRec/releases/tag/v0.2.1",
+            "windows_x64": {
+                "url": "https://example.com/app.zip",
+                "sha256": "deadbeef",
+                "size_bytes": 123456
+            },
+            "tags": ["stable", "linux"]
+        }"#;
+        let manifest = parse_update_manifest_json(json).expect("valid manifest");
+        assert_eq!(manifest.version, "0.2.1");
+        assert_eq!(manifest.published_at.as_deref(), Some("2026-12-27T10:00:00Z"));
+        assert!(manifest.notes.contains("düzeltmeleri"));
+        assert!(manifest.notes.contains("\"kesit\" özelliği"));
+        assert_eq!(
+            manifest.release_url.as_deref(),
+            Some("https://github.com/trvrgmr/RustRec/releases/tag/v0.2.1")
+        );
+        assert!(parse_update_manifest_json(r#"{"notes": "no version"}"#).is_err());
+    }
 }

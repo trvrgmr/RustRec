@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -16,6 +16,15 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use rustrec_core::{default_socket_path, AppConfig, ClipMetadata, RecorderState};
 use rustrec_media::update_clip_metadata;
+
+fn format_elapsed_mmss(started_at: Option<DateTime<Utc>>) -> String {
+    let secs = started_at
+        .map(|s| Utc::now().signed_duration_since(s).num_seconds().max(0))
+        .unwrap_or(0);
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins:02}:{rem:02}")
+}
 
 use crate::editor::build_editor_view;
 use crate::filter::{
@@ -205,6 +214,8 @@ struct AppState {
     selection_mode: Cell<bool>,
     focused_index: Cell<Option<usize>>,
     is_recording: Cell<bool>,
+    is_manual_recording: Cell<bool>,
+    manual_started_at: RefCell<Option<DateTime<Utc>>>,
     is_online: Cell<bool>,
     shared_config: Arc<Mutex<AppConfig>>,
     scan_in_flight: Arc<AtomicBool>,
@@ -224,6 +235,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         config.general.hud_position,
         config.general.hud_opacity,
         config.general.hud_duration_ms,
+        config.general.hud_size,
+        config.general.hud_show_details,
     );
 
     let (bus, rx) = UiBus::new();
@@ -249,6 +262,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         selection_mode: Cell::new(false),
         focused_index: Cell::new(None),
         is_recording: Cell::new(false),
+        is_manual_recording: Cell::new(false),
+        manual_started_at: RefCell::new(None),
         is_online: Cell::new(false),
         shared_config,
         scan_in_flight: Arc::new(AtomicBool::new(false)),
@@ -304,6 +319,12 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         .valign(gtk4::Align::Center)
         .css_classes(["suggested-action"])
         .build();
+    let manual_btn = gtk4::Button::builder()
+        .label("Uzun Kayıt")
+        .tooltip_text("Durdurana kadar kesintisiz oturum kaydı başlat")
+        .valign(gtk4::Align::Center)
+        .css_classes(["manual-rec-btn"])
+        .build();
 
     let left_controls = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
@@ -314,6 +335,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     left_controls.append(&status_pill);
     left_controls.append(&toggle_btn);
     left_controls.append(&save_btn);
+    left_controls.append(&manual_btn);
     header_bar.pack_start(&left_controls);
 
     let prefs_btn = gtk4::Button::builder()
@@ -1369,6 +1391,59 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     }
 
     {
+        let state = Rc::clone(&state);
+        manual_btn.connect_clicked(move |_| {
+            let bus = state.bus.clone();
+            let sock = state.socket_path.clone();
+            let poller = state.poller.clone();
+            let is_online = state.is_online.get();
+            let is_manual = state.is_manual_recording.get();
+
+            thread::spawn(move || {
+                if !is_online {
+                    if let Err(err) = ipc_client::spawn_daemon_background() {
+                        bus.send(UiMsg::ActionError(err));
+                        return;
+                    }
+                    for _ in 0..20 {
+                        thread::sleep(Duration::from_millis(100));
+                        if matches!(
+                            ipc_client::fetch_status(&sock),
+                            DaemonStatusSnapshot::Online { .. }
+                        ) {
+                            break;
+                        }
+                    }
+                    match ipc_client::start_manual_record(&sock) {
+                        Ok(()) => bus.send(UiMsg::Toast("Uzun kayıt başlatıldı".to_string())),
+                        Err(err) => bus.send(UiMsg::ActionError(err)),
+                    }
+                } else if is_manual {
+                    match ipc_client::stop_manual_record(&sock) {
+                        Ok(Some(clip)) => {
+                            poller.suppress_next_hud_flash();
+                            bus.send(UiMsg::ClipSaved(Box::new(clip)));
+                        }
+                        Ok(None) => {
+                            bus.send(UiMsg::Toast("Uzun kayıt durduruldu".to_string()));
+                            bus.send(UiMsg::LibraryChanged {
+                                new_clip_added: false,
+                            });
+                        }
+                        Err(err) => bus.send(UiMsg::ActionError(err)),
+                    }
+                } else {
+                    match ipc_client::start_manual_record(&sock) {
+                        Ok(()) => bus.send(UiMsg::Toast("Uzun kayıt başlatıldı".to_string())),
+                        Err(err) => bus.send(UiMsg::ActionError(err)),
+                    }
+                }
+                bus.send(UiMsg::StatusUpdated(ipc_client::fetch_status(&sock)));
+            });
+        });
+    }
+
+    {
         let window_clone = window.clone();
         let state = Rc::clone(&state);
         let toast_overlay = toast_overlay.clone();
@@ -1376,17 +1451,20 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         prefs_btn.connect_clicked(move |_| {
             let state_saved = Rc::clone(&state);
             let toast_overlay = toast_overlay.clone();
-            let hud = hud.clone();
+            let hud_saved = hud.clone();
             show_preferences_dialog(
                 &window_clone,
                 state.config_path.clone(),
                 state.socket_path.clone(),
+                hud.clone(),
                 Rc::new(move |updated_cfg| {
-                    hud.update_config(
+                    hud_saved.update_config(
                         updated_cfg.general.hud_overlay_enabled,
                         updated_cfg.general.hud_position,
                         updated_cfg.general.hud_opacity,
                         updated_cfg.general.hud_duration_ms,
+                        updated_cfg.general.hud_size,
+                        updated_cfg.general.hud_show_details,
                     );
                     state_saved
                         .poller
@@ -1412,6 +1490,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let status_label = status_label.clone();
         let toggle_btn = toggle_btn.clone();
         let save_btn = save_btn.clone();
+        let manual_btn = manual_btn.clone();
+        let manual_timer_active = Rc::new(Cell::new(false));
         let toast_overlay = toast_overlay.clone();
         let hud = hud.clone();
         let scheduled = Arc::clone(&state.bus.scheduled);
@@ -1445,21 +1525,69 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             DaemonStatusSnapshot::Offline => {
                                 state.is_online.set(false);
                                 state.is_recording.set(false);
+                                state.is_manual_recording.set(false);
+                                *state.manual_started_at.borrow_mut() = None;
                                 status_dot.add_css_class("offline");
                                 status_label.set_label("Servis kapalı");
                                 toggle_btn.set_label("Başlat");
                                 save_btn.set_sensitive(false);
+                                manual_btn.set_label("Uzun Kayıt");
+                                manual_btn.remove_css_class("recording");
                             }
                             DaemonStatusSnapshot::Online {
                                 state: rec_state,
                                 replay_seconds,
+                                manual_recording,
+                                manual_started_at,
                             } => {
                                 state.is_online.set(true);
+                                state.is_manual_recording.set(manual_recording);
+                                *state.manual_started_at.borrow_mut() = manual_started_at;
+
+                                if manual_recording {
+                                    let elapsed = format_elapsed_mmss(manual_started_at);
+                                    manual_btn.set_label(&format!("Kaydı Bitir · {elapsed}"));
+                                    manual_btn.add_css_class("recording");
+                                    if !manual_timer_active.replace(true) {
+                                        let state_t = Rc::clone(&state);
+                                        let manual_btn_t = manual_btn.clone();
+                                        let status_lbl_t = status_label.clone();
+                                        let active_flag = Rc::clone(&manual_timer_active);
+                                        glib::timeout_add_local(
+                                            Duration::from_secs(1),
+                                            move || {
+                                                if !state_t.is_manual_recording.get() {
+                                                    active_flag.set(false);
+                                                    return glib::ControlFlow::Break;
+                                                }
+                                                let el = format_elapsed_mmss(
+                                                    *state_t.manual_started_at.borrow(),
+                                                );
+                                                manual_btn_t
+                                                    .set_label(&format!("Kaydı Bitir · {el}"));
+                                                status_lbl_t
+                                                    .set_label(&format!("Uzun Kayıt · {el}"));
+                                                glib::ControlFlow::Continue
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    manual_btn.set_label("Uzun Kayıt");
+                                    manual_btn.remove_css_class("recording");
+                                }
+
                                 match rec_state {
                                     RecorderState::Recording { .. } => {
                                         state.is_recording.set(true);
                                         status_dot.add_css_class("recording");
-                                        status_label.set_label(&format!("Kayıt · {replay_seconds} sn"));
+                                        if manual_recording {
+                                            let elapsed = format_elapsed_mmss(manual_started_at);
+                                            status_label
+                                                .set_label(&format!("Uzun Kayıt · {elapsed}"));
+                                        } else {
+                                            status_label
+                                                .set_label(&format!("Kayıt · {replay_seconds} sn"));
+                                        }
                                         toggle_btn.set_label("Durdur");
                                         save_btn.set_sensitive(true);
                                     }
@@ -1479,8 +1607,15 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                     }
                                     RecorderState::Stopped => {
                                         state.is_recording.set(false);
-                                        status_dot.add_css_class("idle");
-                                        status_label.set_label("Hazır");
+                                        if manual_recording {
+                                            let elapsed = format_elapsed_mmss(manual_started_at);
+                                            status_dot.add_css_class("recording");
+                                            status_label
+                                                .set_label(&format!("Uzun Kayıt · {elapsed}"));
+                                        } else {
+                                            status_dot.add_css_class("idle");
+                                            status_label.set_label("Hazır");
+                                        }
                                         toggle_btn.set_label("Başlat");
                                         save_btn.set_sensitive(false);
                                     }

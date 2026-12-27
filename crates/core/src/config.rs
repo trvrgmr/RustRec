@@ -10,7 +10,7 @@ static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 use crate::error::CoreError;
 use crate::types::{
     AppAudioTrackConfig, AudioTrackConfig, CaptureTarget, ContainerFormat, DesktopAudioMode,
-    HudPosition, HudSize, QualityPreset, ReplayStorage, Resolution, VideoCodec,
+    GameAliasRule, HudPosition, HudSize, QualityPreset, ReplayStorage, Resolution, VideoCodec,
 };
 use crate::APP_NAME;
 
@@ -91,6 +91,10 @@ impl Default for RecorderConfig {
     }
 }
 
+fn default_mic_noise_gate_db() -> f32 {
+    -40.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -100,6 +104,16 @@ pub struct AudioConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default)]
     pub mic_noise_suppression: bool,
+    #[serde(default)]
+    pub mic_gain_db: f32,
+    #[serde(default)]
+    pub mic_noise_gate_enabled: bool,
+    #[serde(default = "default_mic_noise_gate_db")]
+    pub mic_noise_gate_db: f32,
+    #[serde(default)]
+    pub mic_ptt_enabled: bool,
+    #[serde(default)]
+    pub mic_ptt_hotkey: String,
     #[serde(default)]
     pub desktop_mode: DesktopAudioMode,
     #[serde(default)]
@@ -124,6 +138,11 @@ impl Default for AudioConfig {
             audio_codec: "opus".to_string(),
             audio_bitrate_kbps: 128,
             mic_noise_suppression: false,
+            mic_gain_db: 0.0,
+            mic_noise_gate_enabled: false,
+            mic_noise_gate_db: default_mic_noise_gate_db(),
+            mic_ptt_enabled: false,
+            mic_ptt_hotkey: String::new(),
             desktop_mode: DesktopAudioMode::AllDesktop,
             desktop_apps: Vec::new(),
             app_track: AppAudioTrackConfig::default(),
@@ -138,6 +157,8 @@ pub struct HotkeyConfig {
     pub toggle_replay: String,
     #[serde(default)]
     pub toggle_mic_mute: String,
+    #[serde(default)]
+    pub toggle_manual_record: String,
 }
 
 impl Default for HotkeyConfig {
@@ -146,6 +167,7 @@ impl Default for HotkeyConfig {
             save_clip: "Alt+F10".to_string(),
             toggle_replay: "Alt+F9".to_string(),
             toggle_mic_mute: String::new(),
+            toggle_manual_record: String::new(),
         }
     }
 }
@@ -154,12 +176,15 @@ impl Default for HotkeyConfig {
 #[serde(default)]
 pub struct NamingConfig {
     pub date_separator: String,
+    #[serde(default)]
+    pub custom_game_aliases: Vec<GameAliasRule>,
 }
 
 impl Default for NamingConfig {
     fn default() -> Self {
         Self {
             date_separator: "-".to_string(),
+            custom_game_aliases: Vec::new(),
         }
     }
 }
@@ -264,6 +289,24 @@ impl AppConfig {
             return Err(CoreError::InvalidConfig(format!(
                 "general.hud_duration_ms 1000..=10000 aralığında olmalı (verilen: {})",
                 self.general.hud_duration_ms
+            )));
+        }
+
+        if !self.audio.mic_gain_db.is_finite()
+            || !(-12.0..=18.0).contains(&self.audio.mic_gain_db)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "audio.mic_gain_db -12.0..=18.0 aralığında ve sonlu olmalı (verilen: {})",
+                self.audio.mic_gain_db
+            )));
+        }
+
+        if !self.audio.mic_noise_gate_db.is_finite()
+            || !(-60.0..=-10.0).contains(&self.audio.mic_noise_gate_db)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "audio.mic_noise_gate_db -60.0..=-10.0 aralığında ve sonlu olmalı (verilen: {})",
+                self.audio.mic_noise_gate_db
             )));
         }
 
@@ -709,5 +752,95 @@ audio_bitrate_kbps = 128
             ]),
             vec!["Discord", "Chrome"]
         );
+    }
+
+    #[test]
+    fn legacy_toml_without_mic_processing_manual_hotkey_and_aliases_defaults_and_roundtrips() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy_v2.toml");
+        fs::write(
+            &path,
+            r#"
+[audio]
+audio_codec = "opus"
+audio_bitrate_kbps = 128
+
+[hotkeys]
+save_clip = "Alt+F10"
+toggle_replay = "Alt+F9"
+
+[naming]
+date_separator = "-"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.audio.mic_gain_db, 0.0);
+        assert!(!cfg.audio.mic_noise_gate_enabled);
+        assert_eq!(cfg.audio.mic_noise_gate_db, -40.0);
+        assert!(!cfg.audio.mic_ptt_enabled);
+        assert!(cfg.audio.mic_ptt_hotkey.is_empty());
+        assert!(cfg.hotkeys.toggle_manual_record.is_empty());
+        assert!(cfg.naming.custom_game_aliases.is_empty());
+
+        let mut updated = cfg;
+        updated.audio.mic_gain_db = 6.5;
+        updated.audio.mic_noise_gate_enabled = true;
+        updated.audio.mic_noise_gate_db = -32.0;
+        updated.audio.mic_ptt_enabled = true;
+        updated.audio.mic_ptt_hotkey = "V".to_string();
+        updated.hotkeys.toggle_manual_record = "Alt+F11".to_string();
+        updated.naming.custom_game_aliases = vec![GameAliasRule {
+            pattern: "mygame.exe".to_string(),
+            display_name: "My Awesome Game".to_string(),
+        }];
+        updated.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.audio.mic_gain_db, 6.5);
+        assert!(reloaded.audio.mic_noise_gate_enabled);
+        assert_eq!(reloaded.audio.mic_noise_gate_db, -32.0);
+        assert!(reloaded.audio.mic_ptt_enabled);
+        assert_eq!(reloaded.audio.mic_ptt_hotkey, "V");
+        assert_eq!(reloaded.hotkeys.toggle_manual_record, "Alt+F11");
+        assert_eq!(
+            reloaded.naming.custom_game_aliases,
+            vec![GameAliasRule {
+                pattern: "mygame.exe".to_string(),
+                display_name: "My Awesome Game".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn validate_mic_gain_and_noise_gate_ranges() {
+        for valid_gain in [-12.0_f32, 0.0, 18.0] {
+            let mut cfg = AppConfig::default();
+            cfg.audio.mic_gain_db = valid_gain;
+            assert!(cfg.validate().is_ok(), "gain {valid_gain} should be valid");
+        }
+        for invalid_gain in [-12.1_f32, 18.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = AppConfig::default();
+            cfg.audio.mic_gain_db = invalid_gain;
+            assert!(
+                cfg.validate().is_err(),
+                "gain {invalid_gain} should be invalid"
+            );
+        }
+
+        for valid_gate in [-60.0_f32, -40.0, -10.0] {
+            let mut cfg = AppConfig::default();
+            cfg.audio.mic_noise_gate_db = valid_gate;
+            assert!(cfg.validate().is_ok(), "gate {valid_gate} should be valid");
+        }
+        for invalid_gate in [-60.1_f32, -9.9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = AppConfig::default();
+            cfg.audio.mic_noise_gate_db = invalid_gate;
+            assert!(
+                cfg.validate().is_err(),
+                "gate {invalid_gate} should be invalid"
+            );
+        }
     }
 }

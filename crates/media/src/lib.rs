@@ -33,14 +33,16 @@ pub use thumbnail::{
     DEFAULT_THUMB_WIDTH,
 };
 pub use trim::{
-    build_mixed_audio_filter, build_trim_args, editable_audio_indices, is_combined_audio_track,
-    suggest_trimmed_output_path, trim_video, validate_trim_range, AspectCrop, AudioChannelMix,
-    AudioExportMode, ExportContainer, ExportFps, ExportQuality, ExportResolution, TrimMode,
-    TrimRequest, VideoEditOptions, COMBINED_AUDIO_TRACK_TITLE,
+    build_mixed_audio_filter, build_trim_args, compute_kept_segments, editable_audio_indices,
+    effective_output_duration, is_combined_audio_track, suggest_trimmed_output_path, trim_video,
+    validate_trim_range, AspectCrop, AudioChannelMix, AudioExportMode, AudioMuteRange, CutRange,
+    ExportContainer, ExportFps, ExportQuality, ExportResolution, TrimMode, TrimRequest,
+    VideoEditOptions, COMBINED_AUDIO_TRACK_TITLE,
 };
 pub use waveform::{
-    compute_peaks_from_pcm_s16le, extract_filmstrip_frames, extract_filmstrip_sprite,
-    extract_waveform_peaks, filmstrip_cache_dir, sprite_path_for, waveform_cache_dir,
-    SpriteSheetInfo, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_HOVER_FRAMES, DEFAULT_SPRITE_FRAME_HEIGHT,
+    compute_peaks_from_pcm_s16le, extract_editable_track_waveforms, extract_filmstrip_frames,
+    extract_filmstrip_sprite, extract_track_waveform_peaks, extract_waveform_peaks,
+    filmstrip_cache_dir, sprite_path_for, waveform_cache_dir, SpriteSheetInfo,
+    DEFAULT_FILMSTRIP_FRAMES, DEFAULT_HOVER_FRAMES, DEFAULT_SPRITE_FRAME_HEIGHT,
     DEFAULT_SPRITE_FRAME_WIDTH, DEFAULT_WAVEFORM_BUCKETS,
 };

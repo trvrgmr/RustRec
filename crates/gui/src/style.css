@@ -207,6 +207,34 @@ window.hud-window {
     padding: 5px 12px;
 }
 
+.hud-pill.hud-compact {
+    padding: 3px 9px;
+}
+
+.hud-pill.hud-compact .hud-label {
+    font-size: 11px;
+}
+
+.hud-pill.hud-compact .hud-detail {
+    font-size: 9.5px;
+}
+
+.hud-pill.hud-normal {
+    padding: 5px 12px;
+}
+
+.hud-pill.hud-large {
+    padding: 8px 16px;
+}
+
+.hud-pill.hud-large .hud-label {
+    font-size: 14px;
+}
+
+.hud-pill.hud-large .hud-detail {
+    font-size: 11.5px;
+}
+
 .hud-dot {
     min-width: 8px;
     min-height: 8px;
@@ -222,6 +250,25 @@ window.hud-window {
     font-size: 12px;
     font-weight: 700;
     letter-spacing: 0.4px;
+}
+
+.hud-detail {
+    color: rgba(241, 245, 249, 0.74);
+    font-size: 10.5px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+.manual-rec-btn.recording {
+    background-color: rgba(224, 79, 79, 0.18);
+    border: 1px solid rgba(224, 79, 79, 0.70);
+    color: #ff9a9a;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.manual-rec-btn.recording:hover {
+    background-color: rgba(224, 79, 79, 0.28);
 }
 
 /* Kütüphane temasıyla uyumlu kategorize Ayarlar penceresi */
@@ -414,4 +461,39 @@ window.hud-window {
     font-family: monospace;
     font-size: 11.5px;
     color: alpha(currentColor, 0.80);
+}
+
+.settings-alias-row {
+    padding: 8px 18px;
+    border-top: 1px solid alpha(currentColor, 0.06);
+}
+
+.settings-vu-box {
+    background-color: var(--view-bg-color);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+
+.settings-vu-db {
+    font-family: monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: alpha(currentColor, 0.82);
+    font-variant-numeric: tabular-nums;
+    min-width: 64px;
+}
+
+.settings-update-note {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 8%, alpha(currentColor, 0.02));
+    border: 1px solid alpha(currentColor, 0.08);
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 12px;
+    color: alpha(currentColor, 0.82);
+}
+
+.settings-update-error {
+    color: #e04f4f;
+    font-size: 12px;
 }

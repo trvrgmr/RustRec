@@ -35,8 +35,16 @@ use crate::updater::{
     UpdateUiState,
 };
 
+#[derive(Clone, PartialEq, Eq)]
+struct DaemonStatusInfo {
+    state: RecorderState,
+    replay_seconds: u32,
+    manual_recording: bool,
+    manual_started_at: Option<chrono::DateTime<Utc>>,
+}
+
 enum BgMsg {
-    Status(Option<(RecorderState, u32)>),
+    Status(Option<DaemonStatusInfo>),
     Library(Vec<ClipMetadata>),
     Toast(String),
     UpdateCheckDone {
@@ -74,7 +82,7 @@ fn spawn_poller(
             let mut config = initial_config;
             let mut paused = false;
             let mut force_scan = true;
-            let mut last_status: Option<Option<(RecorderState, u32)>> = None;
+            let mut last_status: Option<Option<DaemonStatusInfo>> = None;
             let mut last_fp: Option<ClipsDirFingerprint> = None;
 
             loop {
@@ -89,9 +97,16 @@ fn spawn_poller(
                                 IpcData::Status {
                                     state,
                                     replay_seconds,
+                                    manual_recording,
+                                    manual_started_at,
                                     ..
                                 },
-                        }) => Some((state, replay_seconds)),
+                        }) => Some(DaemonStatusInfo {
+                            state,
+                            replay_seconds,
+                            manual_recording,
+                            manual_started_at,
+                        }),
                         _ => None,
                     };
                     if last_status.as_ref() != Some(&status) {
@@ -170,7 +185,7 @@ pub struct RustRecWinApp {
     selected_ids: HashSet<String>,
     pinned_unfavorited_ids: HashSet<String>,
     focused_index: Option<usize>,
-    daemon_state: Option<(RecorderState, u32)>,
+    daemon_state: Option<DaemonStatusInfo>,
     gallery_cache: GalleryCache,
     editor: Option<EditorView>,
     prefs: Option<PreferencesModal>,
@@ -346,6 +361,58 @@ impl RustRecWinApp {
         } else {
             self.visible_clips = filter_and_sort_clips(&self.clips, &self.filter);
         }
+    }
+
+    fn send_toggle_manual_record(&self, was_recording: bool) {
+        let sock = self.socket_path.clone();
+        let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let poller_tx = self.poller_tx.clone();
+        thread::spawn(move || {
+            if !was_recording {
+                let alive =
+                    client::send_request(&sock, &IpcRequest::Ping, Duration::from_millis(300))
+                        .is_ok();
+                if !alive {
+                    let bin = resolve_bundled_binary("rustrec");
+                    let mut cmd = Command::new(&bin);
+                    configure_background_command(&mut cmd);
+                    if let Err(e) = cmd.arg("daemon").spawn() {
+                        let _ = tx.send(BgMsg::Toast(format!("Servis başlatılamadı: {e}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    for _ in 0..20 {
+                        thread::sleep(Duration::from_millis(120));
+                        if client::send_request(&sock, &IpcRequest::Ping, Duration::from_millis(250))
+                            .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            match client::toggle_manual_record(&sock, Duration::from_secs(20)) {
+                Ok(IpcResponse::Ok { .. }) => {
+                    let _ = poller_tx.send(PollerCmd::ForceScan);
+                    let msg = if was_recording {
+                        "Uzun kayıt durduruldu"
+                    } else {
+                        "Uzun kayıt başlatıldı"
+                    };
+                    let _ = tx.send(BgMsg::Toast(msg.into()));
+                    ctx.request_repaint();
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    let _ = tx.send(BgMsg::Toast(format!("Hata: {message}")));
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMsg::Toast(format!("Servis hatası: {e}")));
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn send_daemon_action(&self, req: IpcRequest, spawn_if_offline: bool) {
@@ -524,33 +591,48 @@ impl eframe::App for RustRecWinApp {
             return;
         }
 
-        let (dot_color, status_text, is_rec, daemon_error) = match &self.daemon_state {
-            Some((RecorderState::Recording { .. }, secs)) => {
-                (ACCENT_RED, format!("Kayıt · {secs} sn"), true, None)
-            }
-            Some((RecorderState::Starting, _)) => {
-                (ACCENT_STAR, "Başlatılıyor…".to_string(), false, None)
-            }
-            Some((RecorderState::Error { message }, _)) => (
-                ACCENT_RED,
-                "Hata".to_string(),
-                false,
-                Some(message.clone()),
-            ),
-            Some((RecorderState::Stopped, _)) => (ACCENT_TEAL, "Hazır".to_string(), false, None),
-            None => (TEXT_MUTED, "Servis kapalı".to_string(), false, None),
-        };
+        let (dot_color, status_text, is_rec, daemon_error, is_manual, manual_started_at) =
+            match &self.daemon_state {
+                Some(info) => {
+                    let (dc, st, rec, err) = match &info.state {
+                        RecorderState::Recording { .. } => (
+                            ACCENT_RED,
+                            format!("Kayıt · {} sn", info.replay_seconds),
+                            true,
+                            None,
+                        ),
+                        RecorderState::Starting => {
+                            (ACCENT_STAR, "Başlatılıyor…".to_string(), false, None)
+                        }
+                        RecorderState::Error { message } => (
+                            ACCENT_RED,
+                            "Hata".to_string(),
+                            false,
+                            Some(message.clone()),
+                        ),
+                        RecorderState::Stopped => {
+                            (ACCENT_TEAL, "Hazır".to_string(), false, None)
+                        }
+                    };
+                    (dc, st, rec, err, info.manual_recording, info.manual_started_at)
+                }
+                None => (TEXT_MUTED, "Servis kapalı".to_string(), false, None, false, None),
+            };
+        if is_manual {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         // Üst kompakt araç çubuğu (sol yan çubuk yok)
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(BG_DECK)
-                    .inner_margin(Margin::symmetric(16, 10))
+                    .inner_margin(Margin::symmetric(12, 10))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     // Marka
                     let (logo_rect, _) =
                         ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -630,6 +712,51 @@ impl eframe::App for RustRecWinApp {
                         self.send_daemon_action(IpcRequest::SaveClip { seconds: None }, false);
                     }
 
+                    let manual_btn_label = if is_manual {
+                        let elapsed_secs = manual_started_at
+                            .map(|st| (Utc::now() - st).num_seconds().max(0) as u64)
+                            .unwrap_or(0);
+                        let mm = elapsed_secs / 60;
+                        let ss = elapsed_secs % 60;
+                        format!("   Kaydı Bitir · {mm:02}:{ss:02}")
+                    } else {
+                        "Uzun Kayıt".to_string()
+                    };
+                    let manual_btn = egui::Button::new(
+                        RichText::new(&manual_btn_label)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(if is_manual {
+                        Color32::from_rgba_unmultiplied(0xe0, 0x4f, 0x4f, 0x26)
+                    } else {
+                        BG_CARD
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_manual {
+                            ACCENT_RED
+                        } else {
+                            BORDER_STRONG
+                        },
+                    ));
+                    if is_manual {
+                        let resp = ui.add(manual_btn);
+                        let dot_pos = egui::pos2(resp.rect.left() + 13.0, resp.rect.center().y);
+                        if resp.rect.width() > 30.0 {
+                            ui.painter().circle_filled(dot_pos, 3.0, ACCENT_RED);
+                        }
+                        if resp.on_hover_text("Uzun kaydı durdur ve kütüphaneye kaydet").clicked() {
+                            self.send_toggle_manual_record(true);
+                        }
+                    } else if ui
+                        .add(manual_btn)
+                        .on_hover_text("Tam oturum (uzun) video kaydını başlat")
+                        .clicked()
+                    {
+                        self.send_toggle_manual_record(false);
+                    }
+
                     ui.separator();
 
                     // Oyun / Favori filtresi
@@ -644,7 +771,7 @@ impl eframe::App for RustRecWinApp {
                         format!("Tüm Oyunlar ({total_count})")
                     };
                     egui::ComboBox::from_id_salt("game_dd")
-                        .width(156.0)
+                        .width(126.0)
                         .selected_text(cur_game)
                         .show_ui(ui, |ui| {
                             let all_sel =
@@ -681,7 +808,7 @@ impl eframe::App for RustRecWinApp {
                         });
 
                     // Arama (dar pencerelerde sağdaki kontrollerle çakışmaması için esnek genişlik)
-                    let search_w = (ui.available_width() - 250.0).clamp(110.0, 185.0);
+                    let search_w = (ui.available_width() - 230.0).clamp(76.0, 170.0);
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.filter.query)
                             .hint_text(RichText::new("Oyun, klip veya etiket ara…").color(TEXT_MUTED))
@@ -693,7 +820,7 @@ impl eframe::App for RustRecWinApp {
 
                     // Sıralama
                     egui::ComboBox::from_id_salt("sort_dd")
-                        .width(96.0)
+                        .width(84.0)
                         .selected_text(self.filter.sort.label())
                         .show_ui(ui, |ui| {
                             for s in [
@@ -742,7 +869,7 @@ impl eframe::App for RustRecWinApp {
                         if ui.add(prefs_btn).clicked() {
                             self.prefs = Some(PreferencesModal::new(self.config.clone()));
                         }
-                        if ui.available_width() >= 130.0 {
+                        if ui.available_width() >= 145.0 {
                             let total = total_library_size_bytes(&self.clips);
                             ui.label(
                                 RichText::new(format!(

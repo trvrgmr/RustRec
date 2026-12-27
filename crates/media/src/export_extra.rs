@@ -7,8 +7,10 @@ use crate::error::MediaError;
 use crate::progress::{ffmpeg_path_arg, run_ffmpeg_with_progress};
 use crate::trim::{
     append_post_filters_to_graph, build_amix_filter, build_audio_post_filters,
-    build_mixed_audio_filter, clamp_speed, editable_audio_indices, suggest_suffixed_path,
-    validate_trim_range, AspectCrop, AudioChannelMix,
+    build_mixed_audio_filter_with_mutes, build_segmented_mixed_audio_filter,
+    build_video_concat_filter, clamp_speed, compute_kept_segments, editable_audio_indices,
+    merged_mute_ranges_for_stream, suggest_suffixed_path, validate_trim_range, AspectCrop,
+    AudioChannelMix, AudioMuteRange, CutRange,
 };
 
 const FFMPEG_BIN: &str = "ffmpeg";
@@ -24,6 +26,7 @@ pub struct GifExportRequest {
     pub fps: u32,
     pub speed: f64,
     pub aspect_crop: AspectCrop,
+    pub cut_ranges: Vec<CutRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,6 +58,8 @@ pub struct AudioOnlyExportRequest {
     pub fade_in_secs: f64,
     pub fade_out_secs: f64,
     pub normalize_audio: bool,
+    pub cut_ranges: Vec<CutRange>,
+    pub mute_ranges: Vec<AudioMuteRange>,
 }
 
 pub fn suggest_export_path(original: &Path, suffix: &str, ext: &str) -> PathBuf {
@@ -115,6 +120,31 @@ pub fn build_gif_args(req: &GifExportRequest, tmp_output: &Path) -> Result<Vec<S
         pre.push(format!("setpts=PTS/{speed:.4}"));
     }
 
+    if !req.cut_ranges.is_empty() {
+        let segments = compute_kept_segments(req.start_secs, req.end_secs, &req.cut_ranges);
+        if segments.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        let v_concat = build_video_concat_filter(&segments);
+        let filter = format!(
+            "{v_concat};[vcat]{},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer[vout]",
+            pre.join(",")
+        );
+        return Ok(vec![
+            "-y".to_string(),
+            "-i".to_string(),
+            ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned(),
+            "-filter_complex".to_string(),
+            filter,
+            "-map".to_string(),
+            "[vout]".to_string(),
+            "-an".to_string(),
+            ffmpeg_path_arg(tmp_output).to_string_lossy().into_owned(),
+        ]);
+    }
+
     let filter = format!(
         "[0:v:0]{},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer[vout]",
         pre.join(",")
@@ -146,7 +176,18 @@ pub fn export_gif(
         return Err(MediaError::Cancelled);
     }
 
-    let input_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let input_duration = if req.cut_ranges.is_empty() {
+        validate_trim_range(req.start_secs, req.end_secs)?
+    } else {
+        validate_trim_range(req.start_secs, req.end_secs)?;
+        let segs = compute_kept_segments(req.start_secs, req.end_secs, &req.cut_ranges);
+        if segs.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        segs.iter().map(|(s, e)| e - s).sum()
+    };
     let output_duration = input_duration / clamp_speed(req.speed);
     let tmp_path = prepare_tmp_path(&req.output_path, "gif")?;
     let args = build_gif_args(req, &tmp_path)?;
@@ -164,7 +205,24 @@ pub fn build_audio_only_args(
     req: &AudioOnlyExportRequest,
     tmp_output: &Path,
 ) -> Result<Vec<String>, MediaError> {
-    let input_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let raw_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let has_cuts = !req.cut_ranges.is_empty();
+    let segments = if has_cuts {
+        let segs = compute_kept_segments(req.start_secs, req.end_secs, &req.cut_ranges);
+        if segs.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        segs
+    } else {
+        Vec::new()
+    };
+    let input_duration = if has_cuts {
+        segments.iter().map(|(s, e)| e - s).sum()
+    } else {
+        raw_duration
+    };
     let output_duration = input_duration / clamp_speed(req.speed);
     let post_filters = build_audio_post_filters(
         req.speed,
@@ -174,26 +232,34 @@ pub fn build_audio_only_args(
         output_duration,
     );
 
-    let mut args = vec![
-        "-y".to_string(),
-        "-ss".to_string(),
-        format!("{:.3}", req.start_secs),
-        "-t".to_string(),
-        format!("{:.3}", input_duration),
+    let mut args = vec!["-y".to_string()];
+    if !has_cuts {
+        args.extend([
+            "-ss".to_string(),
+            format!("{:.3}", req.start_secs),
+            "-t".to_string(),
+            format!("{:.3}", input_duration),
+        ]);
+    }
+    args.extend([
         "-i".to_string(),
         ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned(),
         "-vn".to_string(),
-    ];
+    ]);
 
-    let mix_filter_opt = if !req.audio_mixes.is_empty() {
-        build_mixed_audio_filter(req.audio_stream_count, &req.audio_mixes)
-    } else if req.audio_stream_count >= 2 {
-        Some(build_amix_filter(req.audio_stream_count))
-    } else {
-        None
-    };
-
-    if let Some(mix_filter) = mix_filter_opt {
+    if has_cuts {
+        let Some(mix_filter) = build_segmented_mixed_audio_filter(
+            req.audio_stream_count,
+            &req.audio_mixes,
+            &segments,
+            &req.mute_ranges,
+            req.start_secs,
+            req.end_secs,
+        ) else {
+            return Err(MediaError::InvalidRange(
+                "dışa aktarılacak aktif ses kanalı bulunamadı".to_string(),
+            ));
+        };
         let graph = append_post_filters_to_graph(&mix_filter, &post_filters);
         args.extend([
             "-filter_complex".to_string(),
@@ -201,15 +267,52 @@ pub fn build_audio_only_args(
             "-map".to_string(),
             "[aout]".to_string(),
         ]);
-    } else if req.audio_stream_count == 1 && req.audio_mixes.is_empty() {
-        args.extend(["-map".to_string(), "0:a:0".to_string()]);
-        if !post_filters.is_empty() {
-            args.extend(["-af".to_string(), post_filters.join(",")]);
-        }
     } else {
-        return Err(MediaError::InvalidRange(
-            "dışa aktarılacak aktif ses kanalı bulunamadı".to_string(),
-        ));
+        let any_stream_has_mute = !req.mute_ranges.is_empty()
+            && (0..req.audio_stream_count).any(|idx| {
+                !merged_mute_ranges_for_stream(
+                    idx,
+                    &req.mute_ranges,
+                    req.start_secs,
+                    req.end_secs,
+                    req.start_secs,
+                )
+                .is_empty()
+            });
+
+        let mix_filter_opt = if !req.audio_mixes.is_empty() || any_stream_has_mute {
+            build_mixed_audio_filter_with_mutes(
+                req.audio_stream_count,
+                &req.audio_mixes,
+                &req.mute_ranges,
+                req.start_secs,
+                req.end_secs,
+                req.start_secs,
+            )
+        } else if req.audio_stream_count >= 2 {
+            Some(build_amix_filter(req.audio_stream_count))
+        } else {
+            None
+        };
+
+        if let Some(mix_filter) = mix_filter_opt {
+            let graph = append_post_filters_to_graph(&mix_filter, &post_filters);
+            args.extend([
+                "-filter_complex".to_string(),
+                graph,
+                "-map".to_string(),
+                "[aout]".to_string(),
+            ]);
+        } else if req.audio_stream_count == 1 && req.audio_mixes.is_empty() {
+            args.extend(["-map".to_string(), "0:a:0".to_string()]);
+            if !post_filters.is_empty() {
+                args.extend(["-af".to_string(), post_filters.join(",")]);
+            }
+        } else {
+            return Err(MediaError::InvalidRange(
+                "dışa aktarılacak aktif ses kanalı bulunamadı".to_string(),
+            ));
+        }
     }
 
     match req.format {
@@ -248,7 +351,18 @@ pub fn export_audio_only(
         return Err(MediaError::Cancelled);
     }
 
-    let input_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let raw_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let input_duration = if req.cut_ranges.is_empty() {
+        raw_duration
+    } else {
+        let segs = compute_kept_segments(req.start_secs, req.end_secs, &req.cut_ranges);
+        if segs.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        segs.iter().map(|(s, e)| e - s).sum()
+    };
     let output_duration = input_duration / clamp_speed(req.speed);
     let tmp_path = prepare_tmp_path(&req.output_path, req.format.extension())?;
 
@@ -401,6 +515,7 @@ mod tests {
             fps: 12,
             speed: 1.5,
             aspect_crop: AspectCrop::Square1x1,
+            cut_ranges: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         export_gif(&req, &cancel, |_| {}).unwrap();
@@ -433,6 +548,8 @@ mod tests {
             fade_in_secs: 0.4,
             fade_out_secs: 0.4,
             normalize_audio: true,
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
         export_audio_only(&req_mp3, &cancel, |_| {}).unwrap();
         let p_mp3 = probe_video(&out_mp3).unwrap();
@@ -467,6 +584,8 @@ mod tests {
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             normalize_audio: false,
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
         assert!(build_audio_only_args(&req, Path::new("/tmp.mp3")).is_err());
 

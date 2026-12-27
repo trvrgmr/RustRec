@@ -158,6 +158,19 @@ pub enum ExportQuality {
     Compact,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CutRange {
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioMuteRange {
+    pub stream_index: usize,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoEditOptions {
     pub speed: f64,
@@ -169,6 +182,8 @@ pub struct VideoEditOptions {
     pub resolution: ExportResolution,
     pub fps: ExportFps,
     pub quality: ExportQuality,
+    pub cut_ranges: Vec<CutRange>,
+    pub mute_ranges: Vec<AudioMuteRange>,
 }
 
 impl Default for VideoEditOptions {
@@ -183,6 +198,8 @@ impl Default for VideoEditOptions {
             resolution: ExportResolution::Original,
             fps: ExportFps::Original,
             quality: ExportQuality::High,
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         }
     }
 }
@@ -237,7 +254,8 @@ impl VideoEditOptions {
     }
 
     pub fn has_video_filters(&self) -> bool {
-        self.aspect_crop != AspectCrop::Original
+        !self.cut_ranges.is_empty()
+            || self.aspect_crop != AspectCrop::Original
             || self.resolution != ExportResolution::Original
             || self.fps != ExportFps::Original
             || (self.clamped_speed() - 1.0).abs() > 0.001
@@ -246,7 +264,8 @@ impl VideoEditOptions {
     }
 
     pub fn has_audio_filters(&self) -> bool {
-        self.normalize_audio
+        !self.mute_ranges.is_empty()
+            || self.normalize_audio
             || (self.clamped_speed() - 1.0).abs() > 0.001
             || (self.fade_in_secs.is_finite() && self.fade_in_secs > 0.005)
             || (self.fade_out_secs.is_finite() && self.fade_out_secs > 0.005)
@@ -258,6 +277,80 @@ impl VideoEditOptions {
             || self.container == ExportContainer::WebM
             || self.quality != ExportQuality::High
     }
+
+    pub fn is_identity(&self) -> bool {
+        !self.requires_reencode()
+            && self.container == ExportContainer::Mp4
+            && self.cut_ranges.is_empty()
+            && self.mute_ranges.is_empty()
+    }
+}
+
+const MIN_KEPT_SEGMENT_SECS: f64 = 0.05;
+
+/// `[trim_start, trim_end]` aralığından `cut_ranges` çıkarıldıktan sonra kalan
+/// geçerli (en az `0.05s`) segmentleri sıralı biçimde döndürür.
+pub fn compute_kept_segments(
+    trim_start: f64,
+    trim_end: f64,
+    cut_ranges: &[CutRange],
+) -> Vec<(f64, f64)> {
+    if !trim_start.is_finite() || !trim_end.is_finite() {
+        return Vec::new();
+    }
+    let start = trim_start.max(0.0);
+    if trim_end - start < MIN_KEPT_SEGMENT_SECS {
+        return Vec::new();
+    }
+
+    let mut cuts: Vec<(f64, f64)> = cut_ranges
+        .iter()
+        .filter(|c| c.start_secs.is_finite() && c.end_secs.is_finite())
+        .map(|c| (c.start_secs.clamp(start, trim_end), c.end_secs.clamp(start, trim_end)))
+        .filter(|&(s, e)| e - s > 0.001)
+        .collect();
+
+    if cuts.is_empty() {
+        return vec![(start, trim_end)];
+    }
+
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(cuts.len());
+    for (cs, ce) in cuts {
+        if let Some(last) = merged.last_mut() {
+            if cs <= last.1 + 1e-6 {
+                if ce > last.1 {
+                    last.1 = ce;
+                }
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+
+    let mut kept = Vec::new();
+    let mut cursor = start;
+    for (cs, ce) in merged {
+        if cs - cursor >= MIN_KEPT_SEGMENT_SECS {
+            kept.push((cursor, cs));
+        }
+        cursor = cursor.max(ce);
+    }
+    if trim_end - cursor >= MIN_KEPT_SEGMENT_SECS {
+        kept.push((cursor, trim_end));
+    }
+
+    kept
+}
+
+/// Kırpma + ara kesimler sonrası etkin çıktı süresini (hız bölümü dahil) hesaplar.
+pub fn effective_output_duration(trim_start: f64, trim_end: f64, edit: &VideoEditOptions) -> f64 {
+    let kept: f64 = compute_kept_segments(trim_start, trim_end, &edit.cut_ranges)
+        .into_iter()
+        .map(|(s, e)| (e - s).max(0.0))
+        .sum();
+    kept / edit.clamped_speed()
 }
 
 #[derive(Debug, Clone)]
@@ -327,14 +420,14 @@ pub(crate) fn build_amix_filter(audio_count: usize) -> String {
     format!("{inputs}amix=inputs={audio_count}:duration=longest:normalize=0[aout]")
 }
 
-/// Kanal bazlı ses düzeyi ve susturma ayarlarından ffmpeg `-filter_complex`
-/// ifadesi üretir. Tüm kanallar sessizse veya ses yoksa `None` döner.
-pub fn build_mixed_audio_filter(audio_count: usize, mixes: &[AudioChannelMix]) -> Option<String> {
+pub(crate) fn resolve_active_audio(
+    audio_count: usize,
+    mixes: &[AudioChannelMix],
+) -> Vec<(usize, f64)> {
     if audio_count == 0 {
-        return None;
+        return Vec::new();
     }
-
-    let active: Vec<(usize, f64)> = if mixes.is_empty() {
+    if mixes.is_empty() {
         (0..audio_count).map(|i| (i, 1.0)).collect()
     } else {
         let mut seen = HashSet::new();
@@ -349,21 +442,109 @@ pub fn build_mixed_audio_filter(audio_count: usize, mixes: &[AudioChannelMix]) -
             })
             .map(|m| (m.stream_index, m.volume.clamp(0.0, 2.0)))
             .collect()
-    };
+    }
+}
 
+/// Belirtilen `stream_index` için geçerli, `[window_start, window_end]` aralığına kırpılmış,
+/// birleştirilmiş ve `time_offset` kadar kaydırılmış susturma aralıklarını döndürür.
+/// Kaynak zamanında çalışan `filter_complex` için `time_offset = 0.0`, giriş `-ss trim_start`
+/// kullanıldığında `time_offset = trim_start` verilmelidir.
+pub(crate) fn merged_mute_ranges_for_stream(
+    stream_index: usize,
+    mute_ranges: &[AudioMuteRange],
+    window_start: f64,
+    window_end: f64,
+    time_offset: f64,
+) -> Vec<(f64, f64)> {
+    if !window_start.is_finite() || !window_end.is_finite() || window_end <= window_start {
+        return Vec::new();
+    }
+    let offset = if time_offset.is_finite() {
+        time_offset
+    } else {
+        0.0
+    };
+    let mut ranges: Vec<(f64, f64)> = mute_ranges
+        .iter()
+        .filter(|m| m.stream_index == stream_index && m.start_secs.is_finite() && m.end_secs.is_finite())
+        .map(|m| {
+            (
+                m.start_secs.clamp(window_start, window_end),
+                m.end_secs.clamp(window_start, window_end),
+            )
+        })
+        .filter(|&(s, e)| e - s > 0.001)
+        .collect();
+
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1e-6 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    merged
+        .into_iter()
+        .map(|(s, e)| ((s - offset).max(0.0), (e - offset).max(0.0)))
+        .filter(|&(s, e)| e - s > 0.001)
+        .collect()
+}
+
+pub(crate) fn build_mute_filter_chain(
+    stream_index: usize,
+    mute_ranges: &[AudioMuteRange],
+    window_start: f64,
+    window_end: f64,
+    time_offset: f64,
+) -> Vec<String> {
+    merged_mute_ranges_for_stream(stream_index, mute_ranges, window_start, window_end, time_offset)
+        .into_iter()
+        .map(|(s, e)| format!("volume=enable='between(t,{s:.3},{e:.3})':volume=0"))
+        .collect()
+}
+
+/// Kanal bazlı ses düzeyi, bölgesel susturma ve susturma ayarlarından ffmpeg `-filter_complex`
+/// ifadesi üretir. Tüm kanallar sessizse veya ses yoksa `None` döner.
+pub(crate) fn build_mixed_audio_filter_with_mutes(
+    audio_count: usize,
+    mixes: &[AudioChannelMix],
+    mute_ranges: &[AudioMuteRange],
+    window_start: f64,
+    window_end: f64,
+    time_offset: f64,
+) -> Option<String> {
+    let active = resolve_active_audio(audio_count, mixes);
     if active.is_empty() {
         return None;
     }
 
+    let format_stream = |idx: usize, vol: f64| -> String {
+        let mut filters = build_mute_filter_chain(idx, mute_ranges, window_start, window_end, time_offset);
+        filters.push(format!("volume={vol:.2}"));
+        format!("[0:a:{idx}]{}", filters.join(","))
+    };
+
     if active.len() == 1 {
         let (idx, vol) = active[0];
-        return Some(format!("[0:a:{idx}]volume={vol:.2}[aout]"));
+        return Some(format!("{}[aout]", format_stream(idx, vol)));
     }
 
     let mut parts = Vec::with_capacity(active.len());
     let mut labels = String::new();
-    for (pos, (idx, vol)) in active.iter().enumerate() {
-        parts.push(format!("[0:a:{idx}]volume={vol:.2}[a{pos}]"));
+    for (pos, &(idx, vol)) in active.iter().enumerate() {
+        parts.push(format!("{}[a{pos}]", format_stream(idx, vol)));
         labels.push_str(&format!("[a{pos}]"));
     }
     Some(format!(
@@ -371,6 +552,131 @@ pub fn build_mixed_audio_filter(audio_count: usize, mixes: &[AudioChannelMix]) -
         parts.join(";"),
         active.len()
     ))
+}
+
+/// Kanal bazlı ses düzeyi ve susturma ayarlarından ffmpeg `-filter_complex`
+/// ifadesi üretir. Tüm kanallar sessizse veya ses yoksa `None` döner.
+pub fn build_mixed_audio_filter(audio_count: usize, mixes: &[AudioChannelMix]) -> Option<String> {
+    build_mixed_audio_filter_with_mutes(audio_count, mixes, &[], 0.0, 0.0, 0.0)
+}
+
+/// Kaynak zamanında `segments` dilimlerini kesip birleştiren video filtre grafiğini üretir (`[vcat]`).
+pub(crate) fn build_video_concat_filter(segments: &[(f64, f64)]) -> String {
+    if segments.len() == 1 {
+        let (s, e) = segments[0];
+        return format!("[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vcat]");
+    }
+    let k = segments.len();
+    let mut parts = Vec::with_capacity(k + 2);
+    let split_labels: Vec<String> = (0..k).map(|i| format!("vsrc_{i}")).collect();
+    let split_outs: String = split_labels.iter().map(|l| format!("[{l}]")).collect();
+    parts.push(format!("[0:v:0]split={k}{split_outs}"));
+    let mut seg_labels = String::new();
+    for (i, (s, e)) in segments.iter().enumerate() {
+        let seg_lbl = format!("vseg_{i}");
+        parts.push(format!(
+            "[{}]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[{seg_lbl}]",
+            split_labels[i]
+        ));
+        seg_labels.push_str(&format!("[{seg_lbl}]"));
+    }
+    parts.push(format!("{seg_labels}concat=n={k}:v=1:a=0[vcat]"));
+    parts.join(";")
+}
+
+/// Tek bir ses izi için kaynak zamanında bölgesel susturma uygular, ardından `segments`
+/// dilimlerini `atrim`/`asetpts` ile kesip `concat` eder (`[{out_label}]`).
+pub(crate) fn build_audio_track_concat_filter(
+    stream_index: usize,
+    segments: &[(f64, f64)],
+    mute_ranges: &[AudioMuteRange],
+    window_start: f64,
+    window_end: f64,
+    out_label: &str,
+) -> String {
+    let mutes = build_mute_filter_chain(stream_index, mute_ranges, window_start, window_end, 0.0);
+    if segments.len() == 1 {
+        let (s, e) = segments[0];
+        let mut chain = mutes;
+        chain.push(format!("atrim=start={s:.3}:end={e:.3}"));
+        chain.push("asetpts=PTS-STARTPTS".to_string());
+        return format!("[0:a:{stream_index}]{}[{out_label}]", chain.join(","));
+    }
+    let k = segments.len();
+    let mut parts = Vec::with_capacity(k + 2);
+    let split_labels: Vec<String> = (0..k)
+        .map(|i| format!("asrc_{stream_index}_{i}"))
+        .collect();
+    let split_outs: String = split_labels.iter().map(|l| format!("[{l}]")).collect();
+    if mutes.is_empty() {
+        parts.push(format!("[0:a:{stream_index}]asplit={k}{split_outs}"));
+    } else {
+        parts.push(format!(
+            "[0:a:{stream_index}]{},asplit={k}{split_outs}",
+            mutes.join(",")
+        ));
+    }
+    let mut seg_labels = String::new();
+    for (i, (s, e)) in segments.iter().enumerate() {
+        let seg_lbl = format!("aseg_{stream_index}_{i}");
+        parts.push(format!(
+            "[{}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[{seg_lbl}]",
+            split_labels[i]
+        ));
+        seg_labels.push_str(&format!("[{seg_lbl}]"));
+    }
+    parts.push(format!("{seg_labels}concat=n={k}:v=0:a=1[{out_label}]"));
+    parts.join(";")
+}
+
+/// Çoklu segmentte aktif ses izlerini kaynak zamanında susturur, keser, birleştirir ve tek
+/// `[aout]` miksine dönüştürür. Aktif ses kanalı yoksa `None` döner.
+pub(crate) fn build_segmented_mixed_audio_filter(
+    audio_count: usize,
+    mixes: &[AudioChannelMix],
+    segments: &[(f64, f64)],
+    mute_ranges: &[AudioMuteRange],
+    window_start: f64,
+    window_end: f64,
+) -> Option<String> {
+    let active = resolve_active_audio(audio_count, mixes);
+    if active.is_empty() || segments.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut labels = Vec::with_capacity(active.len());
+    for (pos, &(idx, vol)) in active.iter().enumerate() {
+        let track_lbl = format!("a_track_{pos}");
+        parts.push(build_audio_track_concat_filter(
+            idx,
+            segments,
+            mute_ranges,
+            window_start,
+            window_end,
+            &track_lbl,
+        ));
+        if active.len() == 1 {
+            if (vol - 1.0).abs() > 0.005 {
+                parts.push(format!("[{track_lbl}]volume={vol:.2}[aout]"));
+            } else {
+                parts.push(format!("[{track_lbl}]anull[aout]"));
+            }
+            return Some(parts.join(";"));
+        }
+        if (vol - 1.0).abs() > 0.005 {
+            let vol_lbl = format!("a_vol_{pos}");
+            parts.push(format!("[{track_lbl}]volume={vol:.2}[{vol_lbl}]"));
+            labels.push(vol_lbl);
+        } else {
+            labels.push(track_lbl);
+        }
+    }
+    let amix_inputs: String = labels.iter().map(|l| format!("[{l}]")).collect();
+    parts.push(format!(
+        "{amix_inputs}amix=inputs={}:duration=longest:normalize=0[aout]",
+        labels.len()
+    ));
+    Some(parts.join(";"))
 }
 
 fn resolve_container(configured: ExportContainer, output_path: &Path) -> ExportContainer {
@@ -523,6 +829,105 @@ fn push_audio_encode_args(args: &mut Vec<String>, container: ExportContainer, st
 
 pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<String>, MediaError> {
     let input_duration = validate_trim_range(req.start_secs, req.end_secs)?;
+    let has_cuts = !req.edit.cut_ranges.is_empty();
+    let has_mutes = !req.edit.mute_ranges.is_empty();
+    let container = resolve_container(req.edit.container, tmp_output);
+
+    if has_cuts {
+        let segments = compute_kept_segments(req.start_secs, req.end_secs, &req.edit.cut_ranges);
+        if segments.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        let kept_duration: f64 = segments.iter().map(|(s, e)| e - s).sum();
+        let output_duration = kept_duration / req.edit.clamped_speed();
+        let video_filter = build_video_filter_chain(&req.edit, output_duration);
+        let audio_post = build_audio_post_filters(
+            req.edit.speed,
+            req.edit.fade_in_secs,
+            req.edit.fade_out_secs,
+            req.edit.normalize_audio,
+            output_duration,
+        );
+
+        let mut args = vec![
+            "-y".to_string(),
+            "-i".to_string(),
+            ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned(),
+        ];
+
+        let mut graph_parts = vec![build_video_concat_filter(&segments)];
+        let video_map = if let Some(ref vf) = video_filter {
+            graph_parts.push(format!("[vcat]{vf}[vout]"));
+            "[vout]"
+        } else {
+            "[vcat]"
+        };
+
+        let mut audio_maps: Vec<String> = Vec::new();
+        let mut stereo_audio = false;
+        match req.audio_mode {
+            AudioExportMode::KeepSeparateTracks => {
+                for idx in 0..req.audio_stream_count {
+                    let track_lbl = format!("a_track_{idx}");
+                    graph_parts.push(build_audio_track_concat_filter(
+                        idx,
+                        &segments,
+                        &req.edit.mute_ranges,
+                        req.start_secs,
+                        req.end_secs,
+                        &track_lbl,
+                    ));
+                    if audio_post.is_empty() {
+                        audio_maps.push(format!("[{track_lbl}]"));
+                    } else {
+                        let out_lbl = format!("a_out_{idx}");
+                        graph_parts.push(format!("[{track_lbl}]{}[{out_lbl}]", audio_post.join(",")));
+                        audio_maps.push(format!("[{out_lbl}]"));
+                    }
+                }
+            }
+            AudioExportMode::MixToStereo => {
+                stereo_audio = true;
+                if let Some(mix_graph) = build_segmented_mixed_audio_filter(
+                    req.audio_stream_count,
+                    &req.audio_mixes,
+                    &segments,
+                    &req.edit.mute_ranges,
+                    req.start_secs,
+                    req.end_secs,
+                ) {
+                    graph_parts.push(append_post_filters_to_graph(&mix_graph, &audio_post));
+                    audio_maps.push("[aout]".to_string());
+                }
+            }
+        }
+
+        args.extend([
+            "-filter_complex".to_string(),
+            graph_parts.join(";"),
+            "-map".to_string(),
+            video_map.to_string(),
+        ]);
+        if audio_maps.is_empty() {
+            args.push("-an".to_string());
+            push_video_encode_args(&mut args, container, req.edit.quality);
+        } else {
+            for m in &audio_maps {
+                args.extend(["-map".to_string(), m.clone()]);
+            }
+            push_video_encode_args(&mut args, container, req.edit.quality);
+            push_audio_encode_args(&mut args, container, stereo_audio);
+        }
+
+        if container.supports_faststart() {
+            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
+        args.push(ffmpeg_path_arg(tmp_output).to_string_lossy().into_owned());
+        return Ok(args);
+    }
+
     let start_s = format!("{:.3}", req.start_secs);
     let dur_s = format!("{:.3}", input_duration);
 
@@ -531,7 +936,6 @@ pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<Strin
     } else {
         TrimMode::AccurateReencode
     };
-    let container = resolve_container(req.edit.container, tmp_output);
 
     let mut args = vec![
         "-y".to_string(),
@@ -570,27 +974,84 @@ pub fn build_trim_args(req: &TrimRequest, tmp_output: &Path) -> Result<Vec<Strin
                 req.edit.normalize_audio,
                 output_duration,
             );
+            let any_stream_has_mute = has_mutes
+                && (0..req.audio_stream_count).any(|idx| {
+                    !merged_mute_ranges_for_stream(
+                        idx,
+                        &req.edit.mute_ranges,
+                        req.start_secs,
+                        req.end_secs,
+                        req.start_secs,
+                    )
+                    .is_empty()
+                });
 
             match req.audio_mode {
                 AudioExportMode::KeepSeparateTracks => {
-                    args.extend(["-map".to_string(), "0:v:0".to_string()]);
-                    if let Some(ref vf) = video_filter {
-                        args.extend(["-vf".to_string(), vf.clone()]);
-                    }
-                    push_video_encode_args(&mut args, container, req.edit.quality);
-                    if req.audio_stream_count > 0 {
-                        args.extend(["-map".to_string(), "0:a?".to_string()]);
-                        if !audio_post.is_empty() {
-                            args.extend(["-af".to_string(), audio_post.join(",")]);
+                    if any_stream_has_mute && req.audio_stream_count > 0 {
+                        let mut graph_parts = Vec::new();
+                        let video_map = if let Some(ref vf) = video_filter {
+                            graph_parts.push(format!("[0:v:0]{vf}[vout]"));
+                            "[vout]"
+                        } else {
+                            "0:v:0"
+                        };
+                        let mut audio_maps = Vec::with_capacity(req.audio_stream_count);
+                        for idx in 0..req.audio_stream_count {
+                            let mut chain = build_mute_filter_chain(
+                                idx,
+                                &req.edit.mute_ranges,
+                                req.start_secs,
+                                req.end_secs,
+                                req.start_secs,
+                            );
+                            chain.extend(audio_post.iter().cloned());
+                            if chain.is_empty() {
+                                audio_maps.push(format!("0:a:{idx}"));
+                            } else {
+                                let out_lbl = format!("a_out_{idx}");
+                                graph_parts.push(format!("[0:a:{idx}]{}[{out_lbl}]", chain.join(",")));
+                                audio_maps.push(format!("[{out_lbl}]"));
+                            }
                         }
+                        args.extend([
+                            "-filter_complex".to_string(),
+                            graph_parts.join(";"),
+                            "-map".to_string(),
+                            video_map.to_string(),
+                        ]);
+                        for m in &audio_maps {
+                            args.extend(["-map".to_string(), m.clone()]);
+                        }
+                        push_video_encode_args(&mut args, container, req.edit.quality);
                         push_audio_encode_args(&mut args, container, false);
                     } else {
-                        args.push("-an".to_string());
+                        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+                        if let Some(ref vf) = video_filter {
+                            args.extend(["-vf".to_string(), vf.clone()]);
+                        }
+                        push_video_encode_args(&mut args, container, req.edit.quality);
+                        if req.audio_stream_count > 0 {
+                            args.extend(["-map".to_string(), "0:a?".to_string()]);
+                            if !audio_post.is_empty() {
+                                args.extend(["-af".to_string(), audio_post.join(",")]);
+                            }
+                            push_audio_encode_args(&mut args, container, false);
+                        } else {
+                            args.push("-an".to_string());
+                        }
                     }
                 }
                 AudioExportMode::MixToStereo => {
-                    let filter_opt = if !req.audio_mixes.is_empty() {
-                        build_mixed_audio_filter(req.audio_stream_count, &req.audio_mixes)
+                    let filter_opt = if !req.audio_mixes.is_empty() || any_stream_has_mute {
+                        build_mixed_audio_filter_with_mutes(
+                            req.audio_stream_count,
+                            &req.audio_mixes,
+                            &req.edit.mute_ranges,
+                            req.start_secs,
+                            req.end_secs,
+                            req.start_secs,
+                        )
                     } else if req.audio_stream_count >= 2 {
                         Some(build_amix_filter(req.audio_stream_count))
                     } else {
@@ -715,7 +1176,11 @@ pub fn trim_video(
     }
 
     let expected_duration = if will_reencode {
-        effective_req.edit.output_duration_secs(duration)
+        effective_output_duration(
+            effective_req.start_secs,
+            effective_req.end_secs,
+            &effective_req.edit,
+        )
     } else {
         duration
     };
@@ -895,6 +1360,7 @@ mod tests {
             resolution: ExportResolution::P720,
             fps: ExportFps::Fps30,
             quality: ExportQuality::Balanced,
+            ..Default::default()
         };
         assert!(opts.has_video_filters());
         assert!(opts.has_audio_filters());
@@ -961,6 +1427,7 @@ mod tests {
             resolution: ExportResolution::P720,
             fps: ExportFps::Fps30,
             quality: ExportQuality::Balanced,
+            ..Default::default()
         };
 
         let out_mp4 = temp.path().join("edited.mp4");
@@ -1226,5 +1693,240 @@ mod tests {
         assert_eq!(out_probe.audio_streams.len(), 1);
         assert_eq!(out_probe.audio_streams[0].channels, 2);
         assert!(out_probe.duration_secs >= 2.0 && out_probe.duration_secs <= 3.0);
+    }
+
+    #[test]
+    fn compute_kept_segments_and_is_identity_edge_cases() {
+        assert_eq!(compute_kept_segments(1.0, 5.0, &[]), vec![(1.0, 5.0)]);
+        // Overlapping cuts
+        assert_eq!(
+            compute_kept_segments(
+                0.0,
+                5.0,
+                &[
+                    CutRange { start_secs: 1.0, end_secs: 2.5 },
+                    CutRange { start_secs: 2.0, end_secs: 3.5 },
+                ]
+            ),
+            vec![(0.0, 1.0), (3.5, 5.0)]
+        );
+        // Adjacent cuts
+        assert_eq!(
+            compute_kept_segments(
+                0.0,
+                5.0,
+                &[
+                    CutRange { start_secs: 1.0, end_secs: 2.0 },
+                    CutRange { start_secs: 2.0, end_secs: 3.0 },
+                ]
+            ),
+            vec![(0.0, 1.0), (3.0, 5.0)]
+        );
+        // Out-of-range cuts
+        assert_eq!(
+            compute_kept_segments(
+                1.0,
+                5.0,
+                &[
+                    CutRange { start_secs: -2.0, end_secs: 1.5 },
+                    CutRange { start_secs: 4.5, end_secs: 10.0 },
+                    CutRange { start_secs: 7.0, end_secs: 9.0 },
+                ]
+            ),
+            vec![(1.5, 4.5)]
+        );
+        // Full cut returns empty
+        assert!(compute_kept_segments(
+            0.0,
+            5.0,
+            &[CutRange { start_secs: 0.0, end_secs: 5.0 }]
+        )
+        .is_empty());
+        // Invalid / tiny / NaN cuts ignored
+        assert_eq!(
+            compute_kept_segments(
+                0.0,
+                5.0,
+                &[
+                    CutRange { start_secs: 3.0, end_secs: 1.0 },
+                    CutRange { start_secs: f64::NAN, end_secs: 2.0 },
+                    CutRange { start_secs: 1.0, end_secs: 1.0005 },
+                ]
+            ),
+            vec![(0.0, 5.0)]
+        );
+
+        let default_opts = VideoEditOptions::default();
+        assert!(default_opts.is_identity());
+        let with_cut = VideoEditOptions {
+            cut_ranges: vec![CutRange { start_secs: 1.0, end_secs: 2.0 }],
+            ..Default::default()
+        };
+        assert!(!with_cut.is_identity());
+        assert!(with_cut.requires_reencode());
+        assert!((effective_output_duration(0.0, 5.0, &with_cut) - 4.0).abs() < 1e-6);
+        let with_speed_and_cut = VideoEditOptions {
+            speed: 2.0,
+            ..with_cut
+        };
+        assert!((effective_output_duration(0.0, 5.0, &with_speed_and_cut) - 2.0).abs() < 1e-6);
+
+        let with_mute = VideoEditOptions {
+            mute_ranges: vec![AudioMuteRange {
+                stream_index: 0,
+                start_secs: 1.0,
+                end_secs: 2.0,
+            }],
+            ..Default::default()
+        };
+        assert!(!with_mute.is_identity());
+        assert!(with_mute.requires_reencode());
+
+        // Full cut must return InvalidRange from build_trim_args
+        let full_cut_req = TrimRequest {
+            input_path: PathBuf::from("/in.mp4"),
+            output_path: PathBuf::from("/out.mp4"),
+            start_secs: 0.0,
+            end_secs: 5.0,
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::MixToStereo,
+            audio_stream_count: 1,
+            audio_mixes: Vec::new(),
+            edit: VideoEditOptions {
+                cut_ranges: vec![CutRange { start_secs: 0.0, end_secs: 5.0 }],
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            build_trim_args(&full_cut_req, Path::new("/tmp.mp4")),
+            Err(MediaError::InvalidRange(_))
+        ));
+    }
+
+    #[test]
+    fn trim_video_middle_cut_and_regional_audio_mute_end_to_end() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("cut_mute_src.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=320x180:d=5:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=5",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-t",
+                "5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(ffmpeg_path_arg(&src))
+            .status()
+            .expect("ffmpeg çalışmalı");
+        assert!(status.success());
+
+        let cancel = AtomicBool::new(false);
+
+        // 1) Middle cut: 5s clip with [1.5, 3.5] cut -> ~3.0s output (even when FastCopy requested)
+        let cut_out = temp.path().join("cut_middle.mp4");
+        let cut_req = TrimRequest {
+            input_path: src.clone(),
+            output_path: cut_out.clone(),
+            start_secs: 0.0,
+            end_secs: 5.0,
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::KeepSeparateTracks,
+            audio_stream_count: 2,
+            audio_mixes: Vec::new(),
+            edit: VideoEditOptions {
+                cut_ranges: vec![CutRange { start_secs: 1.5, end_secs: 3.5 }],
+                ..Default::default()
+            },
+        };
+        let cut_args = build_trim_args(&cut_req, &cut_out).unwrap();
+        assert!(!cut_args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
+        assert!(!cut_args.contains(&"-ss".to_string()));
+        assert!(cut_args.contains(&"-filter_complex".to_string()));
+
+        trim_video(&cut_req, &cancel, |_| {}).unwrap();
+        let cut_probe = probe_video(&cut_out).unwrap();
+        assert_eq!(cut_probe.audio_streams.len(), 2);
+        assert!(
+            cut_probe.duration_secs >= 2.7 && cut_probe.duration_secs <= 3.3,
+            "beklenen ~3.0s, gelen {}",
+            cut_probe.duration_secs
+        );
+
+        // 2) Regional AudioMuteRange on track 1 (second track) in [1.5, 3.5] while track 0 stays audible
+        let mute_out = temp.path().join("mute_track2.mp4");
+        let mute_req = TrimRequest {
+            input_path: src,
+            output_path: mute_out.clone(),
+            start_secs: 0.0,
+            end_secs: 5.0,
+            mode: TrimMode::FastCopy,
+            audio_mode: AudioExportMode::KeepSeparateTracks,
+            audio_stream_count: 2,
+            audio_mixes: Vec::new(),
+            edit: VideoEditOptions {
+                mute_ranges: vec![AudioMuteRange {
+                    stream_index: 1,
+                    start_secs: 1.5,
+                    end_secs: 3.5,
+                }],
+                ..Default::default()
+            },
+        };
+        trim_video(&mute_req, &cancel, |_| {}).unwrap();
+        let mute_probe = probe_video(&mute_out).unwrap();
+        assert_eq!(mute_probe.audio_streams.len(), 2);
+        assert!(
+            mute_probe.duration_secs >= 4.7 && mute_probe.duration_secs <= 5.3,
+            "beklenen ~5.0s, gelen {}",
+            mute_probe.duration_secs
+        );
+
+        let wf_dir = temp.path().join("wf");
+        let t0_peaks =
+            crate::waveform::extract_track_waveform_peaks(&mute_out, &wf_dir, "m", 0, 50).unwrap();
+        let t1_peaks =
+            crate::waveform::extract_track_waveform_peaks(&mute_out, &wf_dir, "m", 1, 50).unwrap();
+        // Middle buckets (2.0s..3.0s -> indices 20..30)
+        let t0_mid_max = t0_peaks[20..30].iter().copied().fold(0.0f32, f32::max);
+        let t1_mid_max = t1_peaks[20..30].iter().copied().fold(0.0f32, f32::max);
+        let t1_start_max = t1_peaks[2..10].iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            t0_mid_max > 0.5,
+            "track 0 orta bölgede duyulabilir olmalı: {t0_mid_max}"
+        );
+        assert!(
+            t1_mid_max < 0.05,
+            "track 1 orta bölgede susturulmuş olmalı: {t1_mid_max}"
+        );
+        assert!(
+            t1_start_max > 0.5,
+            "track 1 başlangıçta duyulabilir olmalı: {t1_start_max}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustrec_core::{
     normalize_app_match_key, sanitize_app_list, AppConfig, AudioConfig, CaptureTarget,
@@ -204,6 +204,70 @@ pub fn build_replay_args(
     Ok(args)
 }
 
+/// Tam oturum / uzun manuel kayıt için `gpu-screen-recorder` komut satırı argümanlarını üretir.
+/// Replay bayrakları (`-r`, `-replay-storage`, `-restart-replay-on-save`, `-ipc`, `-sc`) eklenmez.
+pub fn build_manual_record_args(
+    config: &AppConfig,
+    output_file: &Path,
+    portal_token_path: Option<&Path>,
+) -> Result<Vec<String>, RecorderError> {
+    config.validate()?;
+
+    let mut args = Vec::new();
+
+    args.push("-w".to_string());
+    args.push(config.recorder.capture_target.as_gsr_arg().to_string());
+
+    if matches!(config.recorder.capture_target, CaptureTarget::Portal) {
+        if let Some(token_path) = portal_token_path {
+            args.push("-restore-portal-session".to_string());
+            args.push("yes".to_string());
+            args.push("-portal-session-token-filepath".to_string());
+            args.push(token_path.to_string_lossy().into_owned());
+        }
+    }
+
+    args.push("-c".to_string());
+    args.push(config.recorder.container.as_str().to_string());
+
+    args.push("-f".to_string());
+    args.push(config.recorder.fps.to_string());
+
+    let res = config.recorder.resolution;
+    if res.width > 0 && res.height > 0 {
+        args.push("-s".to_string());
+        args.push(res.as_gsr_arg());
+    }
+
+    args.push("-k".to_string());
+    args.push(config.recorder.codec.as_gsr_arg().to_string());
+
+    args.push("-q".to_string());
+    args.push(config.recorder.quality.as_gsr_arg().to_string());
+
+    args.push("-cursor".to_string());
+    args.push(yes_no(config.recorder.record_cursor).to_string());
+
+    let audio_tracks = resolve_linux_audio_tracks(&config.audio);
+    let has_audio = !audio_tracks.is_empty();
+    for formatted in audio_tracks {
+        args.push("-a".to_string());
+        args.push(formatted);
+    }
+
+    if has_audio {
+        args.push("-ac".to_string());
+        args.push(config.audio.audio_codec.clone());
+        args.push("-ab".to_string());
+        args.push(config.audio.audio_bitrate_kbps.to_string());
+    }
+
+    args.push("-o".to_string());
+    args.push(output_file.to_string_lossy().into_owned());
+
+    Ok(args)
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value {
         "yes"
@@ -384,5 +448,51 @@ mod tests {
             build_replay_args(&cfg, &opts),
             Err(RecorderError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn build_manual_record_args_omits_replay_flags_and_sets_output_file() {
+        let mut cfg = AppConfig::default();
+        cfg.recorder.capture_target = CaptureTarget::Portal;
+        cfg.recorder.resolution = Resolution {
+            width: 1920,
+            height: 1080,
+        };
+        cfg.audio.desktop_mode = DesktopAudioMode::ExcludeApps;
+        cfg.audio.desktop_apps = vec!["Spotify".to_string()];
+
+        let out = Path::new("/tmp/rustrec/manual_2026.mp4");
+        let token = Path::new("/tmp/rustrec/portal.token");
+        let args = build_manual_record_args(&cfg, out, Some(token)).unwrap();
+
+        assert_eq!(flag_values(&args, "-w"), vec!["portal"]);
+        assert_eq!(flag_values(&args, "-c"), vec!["mp4"]);
+        assert_eq!(flag_values(&args, "-f"), vec!["60"]);
+        assert_eq!(flag_values(&args, "-s"), vec!["1920x1080"]);
+        assert_eq!(flag_values(&args, "-restore-portal-session"), vec!["yes"]);
+        assert_eq!(
+            flag_values(&args, "-portal-session-token-filepath"),
+            vec!["/tmp/rustrec/portal.token"]
+        );
+        assert_eq!(
+            flag_values(&args, "-a"),
+            vec!["app-inverse:spotify", "default_input"]
+        );
+        assert_eq!(flag_values(&args, "-ac"), vec!["opus"]);
+        assert_eq!(flag_values(&args, "-ab"), vec!["128"]);
+        assert_eq!(flag_values(&args, "-o"), vec!["/tmp/rustrec/manual_2026.mp4"]);
+
+        for forbidden in [
+            "-r",
+            "-replay-storage",
+            "-restart-replay-on-save",
+            "-ipc",
+            "-sc",
+        ] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "manuel kayıt {forbidden} bayrağını içermemeli: {args:?}"
+            );
+        }
     }
 }

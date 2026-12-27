@@ -23,9 +23,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use crate::args::LaunchOptions;
 use crate::discover::{MonitorInfo, SystemCapabilities};
 use crate::error::RecorderError;
+use crate::mic_monitor::MicDspSettings;
 use crate::windows_audio::{
-    spawn_audio_pipe_for_target, AudioCaptureHandle, WindowsAudioCaptureTarget, CAPTURE_CHANNELS,
-    CAPTURE_SAMPLE_RATE,
+    spawn_audio_pipe_for_target_with_dsp, AudioCaptureHandle, WindowsAudioCaptureTarget,
+    CAPTURE_CHANNELS, CAPTURE_SAMPLE_RATE,
 };
 
 const MAX_STDERR_LINES: usize = 40;
@@ -668,6 +669,7 @@ pub struct ReplayRecorder {
     audio_handles: Vec<AudioCaptureHandle>,
     audio_track_labels: Vec<String>,
     mic_muted: Arc<AtomicBool>,
+    ptt_held: Arc<AtomicBool>,
     ram_ring: Option<Arc<Mutex<RamRingBuffer>>>,
     ram_reader_join: Option<JoinHandle<()>>,
     started_at: Option<DateTime<Utc>>,
@@ -696,6 +698,7 @@ impl ReplayRecorder {
             audio_handles: Vec::new(),
             audio_track_labels: Vec::new(),
             mic_muted: Arc::new(AtomicBool::new(false)),
+            ptt_held: Arc::new(AtomicBool::new(false)),
             ram_ring: None,
             ram_reader_join: None,
             started_at: None,
@@ -716,6 +719,14 @@ impl ReplayRecorder {
 
     pub fn is_mic_muted(&self) -> bool {
         self.mic_muted.load(Ordering::Acquire)
+    }
+
+    pub fn set_ptt_active(&self, active: bool) {
+        self.ptt_held.store(active, Ordering::Release);
+    }
+
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_held.load(Ordering::Acquire)
     }
 
     pub fn stderr_logs(&self) -> Vec<String> {
@@ -801,13 +812,22 @@ impl ReplayRecorder {
         let mut raw_roles: Vec<&'static str> = Vec::new();
         let mut mic_pos: Option<usize> = None;
 
+        let mic_dsp = MicDspSettings::from_audio_config(&config.audio);
         for spec in resolve_windows_audio_plan(&config.audio) {
             let muted_flag = if spec.is_mic {
                 Arc::clone(&self.mic_muted)
             } else {
                 Arc::new(AtomicBool::new(false))
             };
-            match spawn_audio_pipe_for_target(spec.role, spec.target, muted_flag) {
+            let dsp_opt = spec.is_mic.then_some(mic_dsp);
+            let ptt_opt = spec.is_mic.then(|| Arc::clone(&self.ptt_held));
+            match spawn_audio_pipe_for_target_with_dsp(
+                spec.role,
+                spec.target,
+                muted_flag,
+                dsp_opt,
+                ptt_opt,
+            ) {
                 Ok(h) => {
                     if spec.is_mic {
                         mic_pos = Some(audio_handles.len());
@@ -1652,6 +1672,604 @@ impl ReplayRecorder {
 impl Drop for ReplayRecorder {
     fn drop(&mut self) {
         let _ = self.stop(Duration::from_secs(2));
+    }
+}
+
+/// Windows FFmpeg DXGI/GDI + WASAPI ile tam oturum / uzun manuel kayıt yöneticisi.
+pub struct ManualRecorder {
+    binary: PathBuf,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    audio_handles: Vec<AudioCaptureHandle>,
+    mic_muted: Arc<AtomicBool>,
+    ptt_held: Arc<AtomicBool>,
+    started_at: Option<DateTime<Utc>>,
+    output_file: Option<PathBuf>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Default for ManualRecorder {
+    fn default() -> Self {
+        Self::new(resolve_bundled_binary("ffmpeg"))
+    }
+}
+
+impl ManualRecorder {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            child: None,
+            stdin: None,
+            audio_handles: Vec::new(),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            ptt_held: Arc::new(AtomicBool::new(false)),
+            started_at: None,
+            output_file: None,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
+        }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Acquire)
+    }
+
+    pub fn set_ptt_active(&self, active: bool) {
+        self.ptt_held.store(active, Ordering::Release);
+    }
+
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_held.load(Ordering::Acquire)
+    }
+
+    fn stderr_summary(&self) -> String {
+        let logs = self
+            .stderr_tail
+            .lock()
+            .map(|buf| buf.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if logs.is_empty() {
+            "çıktı yok".to_string()
+        } else {
+            logs.join(" | ")
+        }
+    }
+
+    fn poll_child_exit(&mut self) {
+        let exited = match self.child.as_mut() {
+            Some(child) => child.try_wait().ok().flatten(),
+            None => return,
+        };
+        if exited.is_some() {
+            self.child = None;
+            self.stdin = None;
+            for handle in self.audio_handles.drain(..) {
+                handle.stop();
+            }
+            self.started_at = None;
+        }
+    }
+
+    pub fn is_recording(&mut self) -> bool {
+        self.poll_child_exit();
+        self.child.is_some()
+    }
+
+    pub fn started_at(&mut self) -> Option<DateTime<Utc>> {
+        self.poll_child_exit();
+        if self.child.is_some() {
+            self.started_at
+        } else {
+            None
+        }
+    }
+
+    fn launch_ffmpeg_manual(
+        &mut self,
+        config: &AppConfig,
+        output_file: &Path,
+        mode: CaptureMode,
+        encoder: &str,
+    ) -> Result<u32, RecorderError> {
+        if let Ok(mut buf) = self.stderr_tail.lock() {
+            buf.clear();
+        }
+        let _ = fs::remove_file(output_file);
+
+        let mut audio_handles = Vec::new();
+        let mut raw_audio_labels: Vec<String> = Vec::new();
+        let mut raw_roles: Vec<&'static str> = Vec::new();
+        let mut mic_pos: Option<usize> = None;
+
+        let mic_dsp = MicDspSettings::from_audio_config(&config.audio);
+        for spec in resolve_windows_audio_plan(&config.audio) {
+            let muted_flag = if spec.is_mic {
+                Arc::clone(&self.mic_muted)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
+            let dsp_opt = spec.is_mic.then_some(mic_dsp);
+            let ptt_opt = spec.is_mic.then(|| Arc::clone(&self.ptt_held));
+            match spawn_audio_pipe_for_target_with_dsp(
+                spec.role,
+                spec.target,
+                muted_flag,
+                dsp_opt,
+                ptt_opt,
+            ) {
+                Ok(h) => {
+                    if spec.is_mic {
+                        mic_pos = Some(audio_handles.len());
+                    }
+                    audio_handles.push(h);
+                    raw_audio_labels.push(spec.label);
+                    raw_roles.push(spec.role);
+                }
+                Err(e) => {
+                    tracing::warn!(role = spec.role, error = %e, "WASAPI ses kanalı başlatılamadı (manuel kayıt)");
+                }
+            }
+        }
+
+        let fps = config.recorder.fps;
+        let out_idx = monitor_output_idx(&config.recorder.capture_target);
+        let draw_mouse = if config.recorder.record_cursor { 1 } else { 0 };
+        let cq = quality_cq(config.recorder.quality);
+        let maxrate_m = max_bitrate_mbps(config);
+        let maxrate = format!("{maxrate_m}M");
+        let bufsize = format!("{}M", maxrate_m * 2);
+
+        let mut cmd = Command::new(&self.binary);
+        configure_background_command(&mut cmd);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+
+        match mode {
+            CaptureMode::DdagrabD3d11 => {
+                cmd.args(["-filter_threads", "1", "-f", "lavfi", "-i"]);
+                let res = config.recorder.resolution;
+                let native_res = list_windows_monitor_entries()
+                    .get(out_idx)
+                    .map(|m| (m.info.width, m.info.height));
+                let scale_d3d11 = if res.width > 0 && res.height > 0 {
+                    let w = (res.width / 2 * 2).max(2);
+                    let h = (res.height / 2 * 2).max(2);
+                    let matches_native = native_res.is_some_and(|(nw, nh)| {
+                        (nw / 2 * 2).max(2) == w && (nh / 2 * 2).max(2) == h
+                    });
+                    if matches_native {
+                        String::new()
+                    } else {
+                        format!(",scale_d3d11=width={w}:height={h}:format=nv12")
+                    }
+                } else {
+                    String::new()
+                };
+                cmd.arg(format!(
+                    "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse}:output_fmt=8bit:dup_frames=1{scale_d3d11}"
+                ));
+            }
+            CaptureMode::DdagrabCpu => {
+                cmd.args(["-filter_threads", "1", "-threads", "2", "-f", "lavfi", "-i"]);
+                let res = config.recorder.resolution;
+                let scale_tail = if res.width > 0 && res.height > 0 {
+                    format!(",scale={}:{}", res.width, res.height)
+                } else {
+                    String::new()
+                };
+                cmd.arg(format!(
+                    "ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse={draw_mouse}:output_fmt=8bit:dup_frames=1,hwdownload,format=bgra{scale_tail}"
+                ));
+            }
+            CaptureMode::Gdigrab => {
+                let entries = list_windows_monitor_entries();
+                let mon = match &config.recorder.capture_target {
+                    CaptureTarget::Monitor(_) => entries.get(out_idx).or_else(|| entries.first()),
+                    _ => entries
+                        .iter()
+                        .find(|m| m.left == 0 && m.top == 0)
+                        .or_else(|| entries.first()),
+                };
+                cmd.args([
+                    "-threads",
+                    "2",
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &fps.to_string(),
+                    "-draw_mouse",
+                    &draw_mouse.to_string(),
+                ]);
+                if let Some(m) = mon {
+                    cmd.args([
+                        "-offset_x",
+                        &m.left.to_string(),
+                        "-offset_y",
+                        &m.top.to_string(),
+                        "-video_size",
+                        &format!("{}x{}", m.info.width, m.info.height),
+                    ]);
+                }
+                cmd.args(["-i", "desktop"]);
+            }
+        }
+
+        for handle in &audio_handles {
+            cmd.args([
+                "-f",
+                "s16le",
+                "-ar",
+                &CAPTURE_SAMPLE_RATE.to_string(),
+                "-ac",
+                &CAPTURE_CHANNELS.to_string(),
+                "-i",
+                &handle.pipe_name,
+            ]);
+        }
+
+        let audio_filter = build_audio_filter_graph(
+            audio_handles.len(),
+            mic_pos,
+            config.audio.mic_noise_suppression,
+        );
+        let planned_track_labels = if let Some((filter, maps)) = audio_filter {
+            cmd.args(["-filter_complex", &filter, "-map", "0:v:0"]);
+            for m in &maps {
+                cmd.args(["-map", m]);
+            }
+            if audio_handles.len() >= 2 {
+                let combined_label = if raw_roles.len() == 2
+                    && raw_roles[0] == "desktop"
+                    && raw_roles[1] == "mic"
+                {
+                    "Birleşik (Oyun + Mikrofon)".to_string()
+                } else {
+                    format!("Birleşik ({})", raw_audio_labels.join(" + "))
+                };
+                let mut labels = Vec::with_capacity(raw_audio_labels.len() + 1);
+                labels.push(combined_label);
+                labels.extend(raw_audio_labels);
+                labels
+            } else {
+                raw_audio_labels
+            }
+        } else {
+            cmd.args(["-map", "0:v:0"]);
+            for i in 0..audio_handles.len() {
+                cmd.args(["-map", &format!("{}:a:0", i + 1)]);
+            }
+            raw_audio_labels
+        };
+
+        if mode == CaptureMode::Gdigrab {
+            let res = config.recorder.resolution;
+            if res.width > 0 && res.height > 0 {
+                cmd.args(["-vf", &format!("scale={}:{}", res.width, res.height)]);
+            }
+        }
+
+        let gop = (fps.max(15) * 2).to_string();
+        cmd.args(["-fps_mode", "cfr", "-c:v", encoder, "-g", &gop]);
+
+        if encoder.ends_with("_nvenc") {
+            cmd.args([
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-bf",
+                "0",
+                "-rc",
+                "vbr",
+                "-cq",
+                &cq.to_string(),
+                "-b:v",
+                "0",
+                "-spatial-aq",
+                "1",
+                "-temporal-aq",
+                "1",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
+        } else if encoder.ends_with("_amf") {
+            cmd.args([
+                "-quality",
+                "quality",
+                "-rc",
+                "qvbr",
+                "-qvbr_quality_level",
+                &cq.to_string(),
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
+        } else if encoder.ends_with("_qsv") {
+            cmd.args([
+                "-preset",
+                "faster",
+                "-global_quality",
+                &cq.to_string(),
+                "-look_ahead",
+                "0",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
+        } else {
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-bf",
+                "0",
+                "-crf",
+                &cq.to_string(),
+                "-sc_threshold",
+                "0",
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+            ]);
+        }
+
+        if mode != CaptureMode::DdagrabD3d11 {
+            let pix_fmt = if encoder.ends_with("_qsv") {
+                "nv12"
+            } else {
+                "yuv420p"
+            };
+            cmd.args(["-pix_fmt", pix_fmt]);
+        }
+
+        if !audio_handles.is_empty() {
+            let bitrate = format!("{}k", config.audio.audio_bitrate_kbps.max(64));
+            cmd.args(["-c:a", "aac", "-b:a", &bitrate]);
+        }
+
+        apply_container_mux_flags(&mut cmd, config.recorder.container);
+        apply_audio_track_metadata(&mut cmd, &planned_track_labels);
+        cmd.arg(output_file);
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    RecorderError::BinaryNotFound(self.binary.display().to_string())
+                } else {
+                    RecorderError::Io(e)
+                }
+            })?;
+
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stderr_join = child.stderr.take().map(|stderr| {
+            let tail = Arc::clone(&self.stderr_tail);
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Ok(mut buf) = tail.lock() {
+                        if buf.len() >= MAX_STDERR_LINES {
+                            buf.pop_front();
+                        }
+                        buf.push_back(line);
+                    }
+                }
+            })
+        });
+
+        let mut ready = false;
+        let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                drop(audio_handles);
+                if let Some(join) = stderr_join {
+                    let _ = join.join();
+                }
+                return Err(RecorderError::ProcessExitedEarly {
+                    code: status.code(),
+                    stderr: self.stderr_summary(),
+                });
+            }
+            if output_file
+                .metadata()
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(audio_handles);
+            if let Some(join) = stderr_join {
+                let _ = join.join();
+            }
+            return Err(RecorderError::ProcessExitedEarly {
+                code: None,
+                stderr: format!("manuel kayıt dosyası zamanında oluşturulamadı ({})", self.stderr_summary()),
+            });
+        }
+
+        self.child = Some(child);
+        self.stdin = stdin;
+        self.audio_handles = audio_handles;
+        self.started_at = Some(Utc::now());
+        self.output_file = Some(output_file.to_path_buf());
+        Ok(pid)
+    }
+
+    pub fn start(
+        &mut self,
+        config: &AppConfig,
+        output_file: PathBuf,
+        _portal_token_path: Option<PathBuf>,
+    ) -> Result<u32, RecorderError> {
+        config.validate()?;
+        self.poll_child_exit();
+        if let Some(child) = &self.child {
+            return Err(RecorderError::AlreadyRunning { pid: child.id() });
+        }
+
+        if let Some(parent) = output_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+
+        let encoders = query_ffmpeg_encoders();
+        let candidates = candidate_encoders(config.recorder.codec, &encoders);
+
+        let cache_path = encoder_cache_path(config);
+        let cache_key = encoder_cache_key(
+            config.recorder.codec,
+            &config.recorder.capture_target,
+            config.recorder.resolution,
+        );
+        let mut cache = load_encoder_cache(&cache_path);
+        let cached_pair: Option<(CaptureMode, &'static str)> =
+            cache.entries.get(&cache_key).and_then(|entry| {
+                let mode = CaptureMode::from_cache_str(&entry.mode)?;
+                let enc = candidates
+                    .iter()
+                    .copied()
+                    .find(|c| *c == entry.encoder.as_str())?;
+                if mode == CaptureMode::DdagrabD3d11 && !supports_d3d11_input(enc) {
+                    return None;
+                }
+                Some((mode, enc))
+            });
+
+        let mut last_err: Option<RecorderError> = None;
+        if let Some((cached_mode, cached_encoder)) = cached_pair {
+            match self.launch_ffmpeg_manual(config, &output_file, cached_mode, cached_encoder) {
+                Ok(pid) => {
+                    tracing::info!(
+                        ?cached_mode,
+                        encoder = cached_encoder,
+                        pid,
+                        output = %output_file.display(),
+                        "Windows manuel kayıt motoru önbellekten başlatıldı"
+                    );
+                    return Ok(pid);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?cached_mode,
+                        encoder = cached_encoder,
+                        error = %err,
+                        "Önbellekteki encoder manuel kayıtta başlatılamadı; yeniden deneniyor"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        for mode in [
+            CaptureMode::DdagrabD3d11,
+            CaptureMode::DdagrabCpu,
+            CaptureMode::Gdigrab,
+        ] {
+            for &encoder in &candidates {
+                if mode == CaptureMode::DdagrabD3d11 && !supports_d3d11_input(encoder) {
+                    continue;
+                }
+                if cached_pair == Some((mode, encoder)) {
+                    continue;
+                }
+                match self.launch_ffmpeg_manual(config, &output_file, mode, encoder) {
+                    Ok(pid) => {
+                        let new_entry = CachedEncoderEntry {
+                            mode: mode.as_cache_str().to_string(),
+                            encoder: encoder.to_string(),
+                        };
+                        if cache.entries.get(&cache_key) != Some(&new_entry) {
+                            cache.entries.insert(cache_key, new_entry);
+                            save_encoder_cache(&cache_path, &cache);
+                        }
+                        tracing::info!(
+                            ?mode,
+                            encoder,
+                            pid,
+                            output = %output_file.display(),
+                            "Windows manuel kayıt motoru başlatıldı"
+                        );
+                        return Ok(pid);
+                    }
+                    Err(err) => {
+                        let scale_d3d11_failed = mode == CaptureMode::DdagrabD3d11
+                            && err
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("scale_d3d11");
+                        let ddag_failed = matches!(
+                            mode,
+                            CaptureMode::DdagrabD3d11 | CaptureMode::DdagrabCpu
+                        ) && is_ddagrab_failure(&err);
+                        tracing::warn!(
+                            ?mode,
+                            encoder,
+                            error = %err,
+                            "FFmpeg manuel kayıt başlatılamadı; sonraki seçenek deneniyor"
+                        );
+                        last_err = Some(err);
+                        if ddag_failed || scale_d3d11_failed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            RecorderError::IpcError(
+                "Manuel kayıt için hiçbir video/encoder kombinasyonu başlatılamadı".to_string(),
+            )
+        }))
+    }
+
+    pub fn stop(&mut self, timeout: Duration) -> Result<Option<PathBuf>, RecorderError> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            if child.try_wait()?.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        for handle in self.audio_handles.drain(..) {
+            handle.stop();
+        }
+        self.started_at = None;
+        let saved = self.output_file.take().filter(|p| {
+            fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        });
+        Ok(saved)
+    }
+}
+
+impl Drop for ManualRecorder {
+    fn drop(&mut self) {
+        let _ = self.stop(Duration::from_secs(3));
     }
 }
 

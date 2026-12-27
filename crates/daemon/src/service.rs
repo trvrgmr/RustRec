@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, Utc};
 use rustrec_core::{AppConfig, ClipMetadata, GameInfo, RecorderState};
-use rustrec_recorder::{LaunchOptions, ReplayRecorder};
+use rustrec_recorder::{LaunchOptions, ManualRecorder, ReplayRecorder};
 use tokio::sync::watch;
 
 use crate::error::DaemonError;
@@ -22,12 +22,14 @@ pub struct DaemonService {
     config: Mutex<AppConfig>,
     config_tx: watch::Sender<AppConfig>,
     recorder: Mutex<ReplayRecorder>,
+    manual_recorder: Mutex<ManualRecorder>,
     gsr_ipc_socket: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     tray_notifier: Mutex<Option<TrayNotifier>>,
     send_notifications: bool,
     notification_sink: NotificationSink,
     mic_muted: AtomicBool,
+    ptt_active: AtomicBool,
 }
 
 impl DaemonService {
@@ -55,13 +57,20 @@ impl DaemonService {
             config: Mutex::new(config),
             config_tx,
             recorder: Mutex::new(recorder),
+            manual_recorder: Mutex::new(ManualRecorder::default()),
             gsr_ipc_socket,
             shutdown_tx,
             tray_notifier: Mutex::new(None),
             send_notifications,
             notification_sink: Arc::new(notify::send_clip_saved_notification),
             mic_muted: AtomicBool::new(false),
+            ptt_active: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_manual_recorder(mut self, manual_recorder: ManualRecorder) -> Self {
+        self.manual_recorder = Mutex::new(manual_recorder);
+        self
     }
 
     pub fn with_notification_sink(mut self, sink: NotificationSink) -> Self {
@@ -139,6 +148,10 @@ impl DaemonService {
                     .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?;
                 let next = !rec.is_mic_muted();
                 rec.set_mic_muted(next);
+                drop(rec);
+                if let Ok(manual) = self.manual_recorder.lock() {
+                    manual.set_mic_muted(next);
+                }
                 self.mic_muted.store(next, Ordering::Release);
                 next
             }
@@ -266,11 +279,136 @@ impl DaemonService {
         Ok(state)
     }
 
+    pub fn set_ptt_active(&self, active: bool) {
+        let prev = self.ptt_active.swap(active, Ordering::AcqRel);
+        #[cfg(windows)]
+        {
+            let _ = prev;
+            if let Ok(rec) = self.recorder.lock() {
+                rec.set_ptt_active(active);
+            }
+            if let Ok(manual) = self.manual_recorder.lock() {
+                manual.set_ptt_active(active);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if prev == active {
+                return;
+            }
+            let cfg = self.config_snapshot();
+            if cfg.audio.mic_ptt_enabled {
+                let mute_arg = if active { "0" } else { "1" };
+                let _ = thread::Builder::new()
+                    .name("linux-ptt-mute".to_string())
+                    .spawn(move || {
+                        let _ = Command::new("pactl")
+                            .env("LC_ALL", "C")
+                            .args(["set-source-mute", "@DEFAULT_SOURCE@", mute_arg])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    });
+            }
+        }
+    }
+
+    pub fn manual_status(&self) -> (bool, Option<DateTime<Utc>>) {
+        self.manual_recorder
+            .lock()
+            .map(|mut mr| (mr.is_recording(), mr.started_at()))
+            .unwrap_or((false, None))
+    }
+
+    pub fn start_manual_record(&self) -> Result<(), DaemonError> {
+        let cfg = self.config_snapshot();
+        {
+            let mut mr = self
+                .manual_recorder
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("manual_recorder lock zehirlendi".to_string()))?;
+            if mr.is_recording() {
+                return Err(DaemonError::IpcProtocol(
+                    "Uzun kayıt zaten devam ediyor".to_string(),
+                ));
+            }
+        }
+
+        // GPU/mikrofon çakışmasını önlemek için aktif replay kaydı varsa önce temizce durdur.
+        {
+            let mut rec = self
+                .recorder
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("recorder lock zehirlendi".to_string()))?;
+            if rec.pid().is_some() {
+                tracing::info!("Uzun kayıt başlatılırken aktif replay durduruluyor");
+                rec.stop(Duration::from_secs(5))?;
+            }
+        }
+
+        let portal_token_path = cfg
+            .general
+            .thumbnail_cache_dir
+            .parent()
+            .map(|p| p.join("portal.token"));
+        let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
+        let ext = cfg.recorder.container.extension();
+        let output_file = cfg.general.temp_dir.join(format!("manual_{stamp}.{ext}"));
+
+        {
+            let mut mr = self
+                .manual_recorder
+                .lock()
+                .map_err(|_| DaemonError::IpcProtocol("manual_recorder lock zehirlendi".to_string()))?;
+            mr.set_mic_muted(self.mic_muted.load(Ordering::Acquire));
+            mr.set_ptt_active(self.ptt_active.load(Ordering::Acquire));
+            mr.start(&cfg, output_file, portal_token_path)?;
+        }
+
+        self.notify_tray();
+        Ok(())
+    }
+
+    pub fn stop_manual_record(&self) -> Result<Option<ClipMetadata>, DaemonError> {
+        let cfg = self.config_snapshot();
+        let saved_opt = self
+            .manual_recorder
+            .lock()
+            .map_err(|_| DaemonError::IpcProtocol("manual_recorder lock zehirlendi".to_string()))?
+            .stop(Duration::from_secs(10))?;
+
+        let Some(raw_path) = saved_opt else {
+            self.notify_tray();
+            return Ok(None);
+        };
+
+        let game = rustrec_game_detect::detect_current_game_with_aliases(
+            &cfg.naming.custom_game_aliases,
+        );
+        let timestamp = Local::now();
+        let clip = self.finalize_saved_clip(&raw_path, game, &cfg, timestamp)?;
+        Ok(Some(clip))
+    }
+
+    pub fn toggle_manual_record(&self) -> Result<bool, DaemonError> {
+        let (is_recording, _) = self.manual_status();
+        if is_recording {
+            self.stop_manual_record()?;
+            Ok(false)
+        } else {
+            self.start_manual_record()?;
+            Ok(true)
+        }
+    }
+
     pub fn save_clip(&self, seconds: Option<u32>) -> Result<ClipMetadata, DaemonError> {
         // Kısayol basıldığında hemen aktif pencereyi ve zaman damgasını yakala.
-        let game = rustrec_game_detect::detect_current_game();
-        let timestamp = Local::now();
         let cfg = self.config_snapshot();
+        let game = rustrec_game_detect::detect_current_game_with_aliases(
+            &cfg.naming.custom_game_aliases,
+        );
+        let timestamp = Local::now();
         let before = SystemTime::now();
 
         #[cfg(windows)]
@@ -302,9 +440,11 @@ impl DaemonService {
         raw_path: PathBuf,
         _save_type: String,
     ) -> Result<ClipMetadata, DaemonError> {
-        let game = rustrec_game_detect::detect_current_game();
-        let timestamp = Local::now();
         let cfg = self.config_snapshot();
+        let game = rustrec_game_detect::detect_current_game_with_aliases(
+            &cfg.naming.custom_game_aliases,
+        );
+        let timestamp = Local::now();
 
         self.finalize_saved_clip(&raw_path, game, &cfg, timestamp)
     }
@@ -445,7 +585,10 @@ impl DaemonService {
 
     pub fn request_shutdown(&self) {
         if let Err(err) = self.stop_replay() {
-            tracing::warn!(error = %err, "Kapanışta kayıt durdurulurken hata oluştu");
+            tracing::warn!(error = %err, "Kapanışta replay kaydı durdurulurken hata oluştu");
+        }
+        if let Err(err) = self.stop_manual_record() {
+            tracing::warn!(error = %err, "Kapanışta uzun kayıt durdurulurken hata oluştu");
         }
         let _ = self.shutdown_tx.send(true);
     }

@@ -400,6 +400,69 @@
     font-size: 10px;
 }
 
+.editor-cut-btn {
+    background-color: alpha(currentColor, 0.06);
+    color: var(--window-fg-color);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 6px;
+    min-height: 28px;
+    padding: 0 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.editor-cut-btn:hover {
+    background-color: alpha(currentColor, 0.12);
+}
+
+.editor-cut-btn.active {
+    background-color: rgba(224, 79, 79, 0.22);
+    border-color: rgba(224, 79, 79, 0.78);
+    color: #ffb3b3;
+}
+
+.editor-chip-bar {
+    padding-top: 2px;
+}
+
+.editor-cut-chip {
+    background-color: rgba(224, 79, 79, 0.16);
+    border: 1px solid rgba(224, 79, 79, 0.48);
+    border-radius: 999px;
+    padding: 2px 4px 2px 9px;
+    color: #fecaca;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.editor-mute-chip {
+    background-color: rgba(245, 185, 66, 0.14);
+    border: 1px solid rgba(245, 185, 66, 0.45);
+    border-radius: 999px;
+    padding: 2px 4px 2px 9px;
+    color: #fde68a;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.editor-chip-remove {
+    background-color: transparent;
+    border: none;
+    border-radius: 999px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0;
+    color: inherit;
+    opacity: 0.78;
+}
+
+.editor-chip-remove:hover {
+    opacity: 1.0;
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
 /* İnce Geri Al / Sıfırla düğmeleri */
 .editor-subtle-btn {
     background-color: alpha(currentColor, 0.05);

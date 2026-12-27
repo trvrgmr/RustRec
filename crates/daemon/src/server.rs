@@ -193,30 +193,31 @@ where
     Ok(())
 }
 
+fn build_status_data(
+    service: &DaemonService,
+    state_override: Option<rustrec_core::RecorderState>,
+) -> IpcData {
+    let (state, replay_seconds, clips_dir) = service.status();
+    let mic_muted = service.is_mic_muted();
+    let (manual_recording, manual_started_at) = service.manual_status();
+    IpcData::Status {
+        state: state_override.unwrap_or(state),
+        replay_seconds,
+        clips_dir,
+        mic_muted,
+        manual_recording,
+        manual_started_at,
+    }
+}
+
 async fn dispatch_request(req: IpcRequest, service: Arc<DaemonService>) -> IpcResponse {
     let result = tokio::task::spawn_blocking(move || -> Result<IpcData, DaemonError> {
         match req {
             IpcRequest::Ping => Ok(IpcData::Pong),
-            IpcRequest::GetStatus => {
-                let (state, replay_seconds, clips_dir) = service.status();
-                let mic_muted = service.is_mic_muted();
-                Ok(IpcData::Status {
-                    state,
-                    replay_seconds,
-                    clips_dir,
-                    mic_muted,
-                })
-            }
+            IpcRequest::GetStatus => Ok(build_status_data(&service, None)),
             IpcRequest::StartReplay => {
                 service.start_replay()?;
-                let (state, replay_seconds, clips_dir) = service.status();
-                let mic_muted = service.is_mic_muted();
-                Ok(IpcData::Status {
-                    state,
-                    replay_seconds,
-                    clips_dir,
-                    mic_muted,
-                })
+                Ok(build_status_data(&service, None))
             }
             IpcRequest::StopReplay => {
                 service.stop_replay()?;
@@ -224,14 +225,21 @@ async fn dispatch_request(req: IpcRequest, service: Arc<DaemonService>) -> IpcRe
             }
             IpcRequest::ToggleReplay => {
                 let state = service.toggle_replay()?;
-                let cfg = service.config_snapshot();
-                let mic_muted = service.is_mic_muted();
-                Ok(IpcData::Status {
-                    state,
-                    replay_seconds: cfg.recorder.replay_seconds,
-                    clips_dir: cfg.general.clips_dir,
-                    mic_muted,
-                })
+                Ok(build_status_data(&service, Some(state)))
+            }
+            IpcRequest::StartManualRecord => {
+                service.start_manual_record()?;
+                Ok(build_status_data(&service, None))
+            }
+            IpcRequest::StopManualRecord => match service.stop_manual_record()? {
+                Some(clip) => Ok(IpcData::ClipSaved {
+                    clip: Box::new(clip),
+                }),
+                None => Ok(IpcData::Ack),
+            },
+            IpcRequest::ToggleManualRecord => {
+                service.toggle_manual_record()?;
+                Ok(build_status_data(&service, None))
             }
             IpcRequest::ToggleMicMute => {
                 let muted = service.toggle_mic_mute()?;
@@ -439,5 +447,153 @@ mod tests {
 
         server_task.await.unwrap().unwrap();
         assert!(!sock.exists(), "Kapanışta soket dosyası silinmeli");
+    }
+
+    #[tokio::test]
+    async fn ipc_server_manual_record_lifecycle() {
+        use rustrec_recorder::ManualRecorder;
+
+        let temp = TempDir::new().unwrap();
+        let sock = temp.path().join("daemon.sock");
+        let gsr_sock = temp.path().join("gsr.sock");
+        let cfg_path = temp.path().join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.general.clips_dir = temp.path().join("Videos");
+        cfg.general.thumbnail_cache_dir = temp.path().join("cache").join("thumbnails");
+        cfg.general.temp_dir = temp.path().join("tmp");
+        cfg.general.notifications_enabled = false;
+        cfg.save_to(&cfg_path).unwrap();
+
+        let fixture = temp.path().join("fixture.mp4");
+        create_test_mp4(&fixture);
+        let mock_replay = write_mock_gsr(&temp);
+
+        let mock_manual = temp.path().join("mock_manual.sh");
+        fs::write(
+            &mock_manual,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 OUT=\"\"\n\
+                 while [[ $# -gt 0 ]]; do\n\
+                   if [[ \"$1\" == \"-o\" ]]; then OUT=\"$2\"; shift 2; else shift; fi\n\
+                 done\n\
+                 trap 'if [[ -n \"$OUT\" ]]; then cp \"{}\" \"$OUT\"; fi; exit 0' INT TERM\n\
+                 while true; do sleep 0.05; done\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_manual).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_manual, perms).unwrap();
+
+        let service = Arc::new(
+            DaemonService::with_recorder(
+                cfg_path,
+                cfg.clone(),
+                gsr_sock,
+                ReplayRecorder::new(mock_replay),
+                false,
+            )
+            .with_manual_recorder(ManualRecorder::new(mock_manual)),
+        );
+
+        let server_svc = Arc::clone(&service);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { run_ipc_server(server_sock, server_svc).await });
+
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sock.exists());
+
+        let timeout = Duration::from_secs(10);
+
+        // Başlangıçta replay başlat, ardından uzun kayıt başlatınca replay otomatik durmalı.
+        let s = sock.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            client::send_request(&s, &IpcRequest::StartReplay, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let s = sock.clone();
+        let start_resp = tokio::task::spawn_blocking(move || {
+            client::start_manual_record(&s, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            start_resp,
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    state: RecorderState::Stopped,
+                    manual_recording: true,
+                    manual_started_at: Some(_),
+                    ..
+                }
+            }
+        ));
+
+        let s = sock.clone();
+        let stop_resp = tokio::task::spawn_blocking(move || {
+            client::stop_manual_record(&s, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+        match stop_resp {
+            IpcResponse::Ok {
+                data: IpcData::ClipSaved { clip },
+            } => {
+                assert!(clip.file_path.exists());
+                assert!(clip.file_path.starts_with(&cfg.general.clips_dir));
+            }
+            other => panic!("ClipSaved beklendi, gelen: {other:?}"),
+        }
+
+        let s = sock.clone();
+        let toggle_on = tokio::task::spawn_blocking(move || {
+            client::toggle_manual_record(&s, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            toggle_on,
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    manual_recording: true,
+                    ..
+                }
+            }
+        ));
+
+        let s = sock.clone();
+        let toggle_off = tokio::task::spawn_blocking(move || {
+            client::toggle_manual_record(&s, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            toggle_off,
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    manual_recording: false,
+                    manual_started_at: None,
+                    ..
+                }
+            }
+        ));
+
+        let s = sock.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            client::send_request(&s, &IpcRequest::Shutdown, timeout).unwrap()
+        })
+        .await
+        .unwrap();
+        server_task.await.unwrap().unwrap();
     }
 }

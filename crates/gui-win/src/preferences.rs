@@ -1,21 +1,24 @@
 use std::path::Path;
 use std::thread;
+use std::time::Duration;
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use rustrec_core::updater::RELEASES_PAGE_URL;
 use rustrec_core::{
     normalize_app_match_key, parse_app_list, AppConfig, CaptureTarget, ContainerFormat,
-    DesktopAudioMode, HudPosition, HudSize, QualityPreset, ReplayStorage, Resolution, VideoCodec,
+    DesktopAudioMode, GameAliasRule, HudPosition, HudSize, QualityPreset, ReplayStorage,
+    Resolution, VideoCodec,
 };
 use rustrec_daemon::notify;
 use rustrec_recorder::discover::{self, AudioDeviceInfo, MonitorInfo};
+use rustrec_recorder::MicLevelMonitor;
 
 use crate::startup;
 use crate::theme::{
     keycap_badge, segmented_pill_row, setting_row, settings_card, settings_section_label,
-    settings_tab_banner, tab_pill_button, toggle_switch, ACCENT_PRIMARY, ACCENT_RED,
-    BG_CARD_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_PRIMARY,
-    TEXT_PRIMARY,
+    settings_tab_banner, tab_pill_button, toggle_switch, ACCENT_PRIMARY, ACCENT_RED, ACCENT_STAR,
+    ACCENT_TEAL, BG_CARD_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED,
+    TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
 use crate::updater::UpdateUiState;
 
@@ -76,8 +79,20 @@ pub struct PreferencesModal {
     capturing_save_key: bool,
     capturing_toggle_key: bool,
     capturing_mic_mute_key: bool,
+    capturing_manual_key: bool,
+    capturing_ptt_key: bool,
+    mic_monitor: Option<MicLevelMonitor>,
+    mic_monitor_source: Option<String>,
+    new_alias_pattern: String,
+    new_alias_display_name: String,
     windows_startup: bool,
     error: Option<String>,
+}
+
+impl Drop for PreferencesModal {
+    fn drop(&mut self) {
+        self.stop_mic_monitor();
+    }
 }
 
 impl PreferencesModal {
@@ -98,9 +113,30 @@ impl PreferencesModal {
             capturing_save_key: false,
             capturing_toggle_key: false,
             capturing_mic_mute_key: false,
+            capturing_manual_key: false,
+            capturing_ptt_key: false,
+            mic_monitor: None,
+            mic_monitor_source: None,
+            new_alias_pattern: String::new(),
+            new_alias_display_name: String::new(),
             windows_startup: startup::is_windows_startup_enabled(),
             error: None,
         }
+    }
+
+    fn stop_mic_monitor(&mut self) {
+        if let Some(mut mon) = self.mic_monitor.take() {
+            mon.stop();
+        }
+        self.mic_monitor_source = None;
+    }
+
+    fn clear_key_captures(&mut self) {
+        self.capturing_save_key = false;
+        self.capturing_toggle_key = false;
+        self.capturing_mic_mute_key = false;
+        self.capturing_manual_key = false;
+        self.capturing_ptt_key = false;
     }
 
     fn toggle_app_in_text(text: &mut String, app_name: &str) {
@@ -260,7 +296,22 @@ impl PreferencesModal {
                     self.draft.hotkeys.toggle_mic_mute = k;
                 }
             }
+        } else if self.capturing_manual_key {
+            if let Some(res) = Self::capture_hotkey(ctx) {
+                self.capturing_manual_key = false;
+                if let Ok(k) = res {
+                    self.draft.hotkeys.toggle_manual_record = k;
+                }
+            }
+        } else if self.capturing_ptt_key {
+            if let Some(res) = Self::capture_hotkey(ctx) {
+                self.capturing_ptt_key = false;
+                if let Ok(k) = res {
+                    self.draft.audio.mic_ptt_hotkey = k;
+                }
+            }
         } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.stop_mic_monitor();
             return (PrefsOutcome::Cancelled, PrefsAction::None);
         }
 
@@ -349,6 +400,7 @@ impl PreferencesModal {
                                                     self.error = Some(e);
                                                 } else {
                                                     self.error = None;
+                                                    self.stop_mic_monitor();
                                                     outcome =
                                                         PrefsOutcome::Saved(self.draft.clone());
                                                 }
@@ -367,6 +419,7 @@ impl PreferencesModal {
                                     .corner_radius(CornerRadius::same(18))
                                     .min_size(Vec2::new(82.0, 34.0));
                                     if ui.add(cancel_btn).clicked() {
+                                        self.stop_mic_monitor();
                                         outcome = PrefsOutcome::Cancelled;
                                     }
                                 },
@@ -389,10 +442,12 @@ impl PreferencesModal {
                                 if tab_pill_button(ui, tab.label(), self.active_tab == tab)
                                     .clicked()
                                 {
+                                    if self.active_tab == PrefsTab::Audio && tab != PrefsTab::Audio
+                                    {
+                                        self.stop_mic_monitor();
+                                    }
                                     self.active_tab = tab;
-                                    self.capturing_save_key = false;
-                                    self.capturing_toggle_key = false;
-                                    self.capturing_mic_mute_key = false;
+                                    self.clear_key_captures();
                                 }
                             }
                         });
@@ -439,6 +494,10 @@ impl PreferencesModal {
                             });
                     });
             });
+
+        if matches!(outcome, PrefsOutcome::Cancelled | PrefsOutcome::Saved(_)) {
+            self.stop_mic_monitor();
+        }
 
         (outcome, action)
     }
@@ -745,6 +804,233 @@ impl PreferencesModal {
         });
 
         ui.add_space(14.0);
+        settings_section_label(ui, "Mikrofon İşleme ve Test");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+            // Seçili mikrofon değiştiyse aktif testi yeni cihaza taşı
+            if self.mic_monitor.is_some()
+                && self.mic_monitor_source.as_deref()
+                    != Some(self.draft.audio.microphone.source.as_str())
+            {
+                let src = self.draft.audio.microphone.source.clone();
+                self.stop_mic_monitor();
+                self.mic_monitor = Some(MicLevelMonitor::start(src.clone()));
+                self.mic_monitor_source = Some(src);
+            }
+
+            let is_testing = self.mic_monitor.is_some();
+            let (_peak, dbfs) = if let Some(mon) = &self.mic_monitor {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+                mon.level()
+            } else {
+                (0.0, -60.0)
+            };
+
+            setting_row(
+                ui,
+                "Canlı Mikrofon Testi",
+                "Mikrofon seviyesini anlık olarak ölçer. Sekmeden çıkınca veya pencere kapanınca otomatik durur.",
+                true,
+                |ui| {
+                    let test_lbl = if is_testing {
+                        "Testi Durdur"
+                    } else {
+                        "Testi Başlat"
+                    };
+                    let test_btn = egui::Button::new(
+                        RichText::new(test_lbl).size(12.0).color(if is_testing {
+                            ACCENT_RED
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    )
+                    .fill(if is_testing {
+                        Color32::from_rgba_unmultiplied(0xe0, 0x4f, 0x4f, 0x24)
+                    } else {
+                        BG_CARD_HOVER
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_testing { ACCENT_RED } else { BORDER_STRONG },
+                    ));
+                    if ui.add(test_btn).clicked() {
+                        if is_testing {
+                            self.stop_mic_monitor();
+                        } else {
+                            let src = self.draft.audio.microphone.source.clone();
+                            self.mic_monitor = Some(MicLevelMonitor::start(src.clone()));
+                            self.mic_monitor_source = Some(src);
+                        }
+                    }
+
+                    let db_text = if !is_testing || dbfs <= -59.5 {
+                        "-∞ dBFS".to_string()
+                    } else {
+                        format!("{dbfs:.1} dBFS")
+                    };
+                    ui.label(
+                        RichText::new(db_text)
+                            .monospace()
+                            .size(11.5)
+                            .color(if is_testing { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    );
+                },
+            );
+
+            egui::Frame::NONE
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    let bar_w = ui.available_width().max(120.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 12.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(bar_rect, CornerRadius::same(6), BG_INPUT);
+                    painter.rect_stroke(
+                        bar_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    if is_testing {
+                        let norm = ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
+                        if norm > 0.005 {
+                            let fill_w = (bar_rect.width() * norm).max(2.0);
+                            let fill_rect = Rect::from_min_max(
+                                bar_rect.min,
+                                Pos2::new(bar_rect.left() + fill_w, bar_rect.bottom()),
+                            );
+                            let fill_color = if dbfs >= -3.0 {
+                                ACCENT_RED
+                            } else if dbfs >= -12.0 {
+                                ACCENT_STAR
+                            } else {
+                                ACCENT_TEAL
+                            };
+                            painter.rect_filled(fill_rect, CornerRadius::same(6), fill_color);
+                        }
+                    }
+
+                    if self.draft.audio.mic_noise_gate_enabled {
+                        let gate_norm =
+                            ((self.draft.audio.mic_noise_gate_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                        let gx = bar_rect.left() + bar_rect.width() * gate_norm;
+                        painter.line_segment(
+                            [
+                                Pos2::new(gx, bar_rect.top() - 2.0),
+                                Pos2::new(gx, bar_rect.bottom() + 2.0),
+                            ],
+                            Stroke::new(2.0_f32, Color32::WHITE),
+                        );
+                    }
+                });
+
+            setting_row(
+                ui,
+                "Mikrofon Kazancı",
+                "Kayıt sırasında mikrofon ses seviyesini artırır veya azaltır (-12 ile +18 dB).",
+                false,
+                |ui| {
+                    if (self.draft.audio.mic_gain_db).abs() > 0.05
+                        && ui.button("0 dB").clicked()
+                    {
+                        self.draft.audio.mic_gain_db = 0.0;
+                    }
+                    ui.add(
+                        egui::Slider::new(&mut self.draft.audio.mic_gain_db, -12.0..=18.0)
+                            .fixed_decimals(1)
+                            .suffix(" dB"),
+                    );
+                },
+            );
+
+            setting_row(
+                ui,
+                "Gürültü Eşiği",
+                "Belirlenen seviyenin altındaki dip gürültüyü otomatik keser.",
+                false,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.audio.mic_noise_gate_enabled);
+                },
+            );
+
+            if self.draft.audio.mic_noise_gate_enabled {
+                setting_row(
+                    ui,
+                    "Gürültü Eşiği Seviyesi",
+                    "Bu değerin altındaki sesler susturulur; üstündekiler kayda alınır.",
+                    false,
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.draft.audio.mic_noise_gate_db, -60.0..=-10.0)
+                                .fixed_decimals(0)
+                                .suffix(" dB"),
+                        );
+                    },
+                );
+            }
+
+            setting_row(
+                ui,
+                "Bas-Konuş (Push-to-Talk)",
+                "Açıkken mikrofon yalnızca atanan tuş basılı tutulduğunda kaydedilir.",
+                false,
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.audio.mic_ptt_enabled);
+                },
+            );
+
+            if self.draft.audio.mic_ptt_enabled {
+                setting_row(
+                    ui,
+                    "Bas-Konuş Tuşu",
+                    "Mikrofonu açık tutmak için basılı tutulacak tuş.",
+                    false,
+                    |ui| {
+                        let lbl = if self.capturing_ptt_key {
+                            "Tuşlara basın… (Esc)"
+                        } else {
+                            "Tuşu Değiştir"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(12.0).color(if self.capturing_ptt_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.capturing_ptt_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                BORDER_STRONG
+                            },
+                        ));
+                        if ui.add(btn).clicked() {
+                            let next = !self.capturing_ptt_key;
+                            self.clear_key_captures();
+                            self.capturing_ptt_key = next;
+                        }
+                        if !self.draft.audio.mic_ptt_hotkey.trim().is_empty()
+                            && ui.button("Temizle").clicked()
+                        {
+                            self.draft.audio.mic_ptt_hotkey.clear();
+                            self.capturing_ptt_key = false;
+                        }
+                        keycap_badge(ui, &self.draft.audio.mic_ptt_hotkey);
+                    },
+                );
+            }
+        });
+
+        ui.add_space(14.0);
         settings_section_label(ui, "Uygulama Bazlı Ses Ayrıştırma");
         ui.add_space(4.0);
         settings_card(ui, |ui| {
@@ -1014,9 +1300,9 @@ impl PreferencesModal {
                             },
                         ));
                         if ui.add(btn).clicked() {
-                            self.capturing_save_key = !self.capturing_save_key;
-                            self.capturing_toggle_key = false;
-                            self.capturing_mic_mute_key = false;
+                            let next = !self.capturing_save_key;
+                            self.clear_key_captures();
+                            self.capturing_save_key = next;
                         }
                         keycap_badge(ui, &self.draft.hotkeys.save_clip);
                     },
@@ -1050,9 +1336,9 @@ impl PreferencesModal {
                             },
                         ));
                         if ui.add(btn).clicked() {
-                            self.capturing_toggle_key = !self.capturing_toggle_key;
-                            self.capturing_save_key = false;
-                            self.capturing_mic_mute_key = false;
+                            let next = !self.capturing_toggle_key;
+                            self.clear_key_captures();
+                            self.capturing_toggle_key = next;
                         }
                         keycap_badge(ui, &self.draft.hotkeys.toggle_replay);
                     },
@@ -1086,9 +1372,9 @@ impl PreferencesModal {
                             },
                         ));
                         if ui.add(btn).clicked() {
-                            self.capturing_mic_mute_key = !self.capturing_mic_mute_key;
-                            self.capturing_save_key = false;
-                            self.capturing_toggle_key = false;
+                            let next = !self.capturing_mic_mute_key;
+                            self.clear_key_captures();
+                            self.capturing_mic_mute_key = next;
                         }
                         if !self.draft.hotkeys.toggle_mic_mute.trim().is_empty()
                             && ui.button("Temizle").clicked()
@@ -1102,6 +1388,48 @@ impl PreferencesModal {
 
                 setting_row(
                     ui,
+                    "Uzun Kaydı Başlat / Durdur",
+                    "Tam oturum (uzun) video kaydını başlatır veya durdurup kütüphaneye kaydeder.",
+                    false,
+                    |ui| {
+                        let lbl = if self.capturing_manual_key {
+                            "Tuşlara basın… (Esc)"
+                        } else {
+                            "Tuşu Değiştir"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(12.0).color(if self.capturing_manual_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.capturing_manual_key {
+                                ACCENT_PRIMARY
+                            } else {
+                                BORDER_STRONG
+                            },
+                        ));
+                        if ui.add(btn).clicked() {
+                            let next = !self.capturing_manual_key;
+                            self.clear_key_captures();
+                            self.capturing_manual_key = next;
+                        }
+                        if !self.draft.hotkeys.toggle_manual_record.trim().is_empty()
+                            && ui.button("Temizle").clicked()
+                        {
+                            self.draft.hotkeys.toggle_manual_record.clear();
+                            self.capturing_manual_key = false;
+                        }
+                        keycap_badge(ui, &self.draft.hotkeys.toggle_manual_record);
+                    },
+                );
+
+                setting_row(
+                    ui,
                     "Varsayılan Kısayollar",
                     "Alt+F10 klibi kaydeder, Alt+F9 kaydı başlatır/durdurur.",
                     false,
@@ -1109,9 +1437,7 @@ impl PreferencesModal {
                         if ui.button("Varsayılana Sıfırla").clicked() {
                             let def = AppConfig::default();
                             self.draft.hotkeys = def.hotkeys;
-                            self.capturing_save_key = false;
-                            self.capturing_toggle_key = false;
-                            self.capturing_mic_mute_key = false;
+                            self.clear_key_captures();
                         }
                     },
                 );
@@ -1398,6 +1724,65 @@ impl PreferencesModal {
                     self.draft.naming.date_separator =
                         if dot_flag { "." } else { "-" }.to_string();
                 });
+        });
+
+        ui.add_space(14.0);
+        settings_section_label(ui, "Özel Oyun Adı Eşlemeleri");
+        ui.add_space(4.0);
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                "Yeni Eşleme",
+                "Pencere başlığı veya işlem adına göre özel oyun adı belirleyin.",
+                true,
+                |ui| {
+                    let can_add = !self.new_alias_pattern.trim().is_empty()
+                        && !self.new_alias_display_name.trim().is_empty();
+                    let add_btn = egui::Button::new(
+                        RichText::new("Ekle").size(12.0).strong().color(if can_add {
+                            TEXT_ON_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        }),
+                    )
+                    .fill(if can_add {
+                        ACCENT_PRIMARY
+                    } else {
+                        BG_CARD_HOVER
+                    });
+                    if ui.add_enabled(can_add, add_btn).clicked() {
+                        self.draft.naming.custom_game_aliases.push(GameAliasRule {
+                            pattern: self.new_alias_pattern.trim().to_string(),
+                            display_name: self.new_alias_display_name.trim().to_string(),
+                        });
+                        self.new_alias_pattern.clear();
+                        self.new_alias_display_name.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_alias_display_name)
+                            .hint_text("Görünecek ad")
+                            .desired_width(135.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_alias_pattern)
+                            .hint_text("Aranacak metin")
+                            .desired_width(135.0),
+                    );
+                },
+            );
+
+            let mut remove_idx: Option<usize> = None;
+            for (idx, rule) in self.draft.naming.custom_game_aliases.iter().enumerate() {
+                setting_row(ui, &rule.display_name, "", false, |ui| {
+                    if ui.button("Kaldır").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                    keycap_badge(ui, &rule.pattern);
+                });
+            }
+            if let Some(idx) = remove_idx {
+                self.draft.naming.custom_game_aliases.remove(idx);
+            }
         });
 
         ui.add_space(14.0);

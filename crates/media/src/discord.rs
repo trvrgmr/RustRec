@@ -9,8 +9,10 @@ use crate::error::MediaError;
 use crate::probe::probe_video;
 use crate::progress::{ffmpeg_path_arg, run_ffmpeg_with_progress};
 use crate::trim::{
-    build_mixed_audio_filter, editable_audio_indices, suggest_suffixed_path, validate_trim_range,
-    AudioChannelMix,
+    build_mixed_audio_filter_with_mutes, build_segmented_mixed_audio_filter,
+    build_video_concat_filter, compute_kept_segments, editable_audio_indices,
+    merged_mute_ranges_for_stream, suggest_suffixed_path, validate_trim_range, AudioChannelMix,
+    AudioMuteRange, CutRange,
 };
 
 const DISCORD_TMP_DIR_NAME: &str = "discord_tmp";
@@ -35,6 +37,8 @@ pub struct DiscordExportRequest {
     pub target_mb: f64,
     pub audio_kbps: u32,
     pub audio_mixes: Vec<AudioChannelMix>,
+    pub cut_ranges: Vec<CutRange>,
+    pub mute_ranges: Vec<AudioMuteRange>,
 }
 
 pub fn suggest_discord_output_path(original: &Path) -> PathBuf {
@@ -265,41 +269,87 @@ pub fn export_for_discord(
         }
     };
 
-    let (trim_start, duration) = match (req.start_secs, req.end_secs) {
+    let (trim_start, win_start, win_end, base_duration) = match (req.start_secs, req.end_secs) {
         (Some(s), Some(e)) => {
-            let dur = validate_trim_range(s, clamped_end(e))?;
-            (Some(s), dur)
+            let end = clamped_end(e);
+            let dur = validate_trim_range(s, end)?;
+            (Some(s), s, end, dur)
         }
         (Some(s), None) => {
             let dur = validate_trim_range(s, probe.duration_secs)?;
-            (Some(s), dur)
+            (Some(s), s, probe.duration_secs, dur)
         }
         (None, Some(e)) => {
-            let dur = validate_trim_range(0.0, clamped_end(e))?;
-            (None, dur)
+            let end = clamped_end(e);
+            let dur = validate_trim_range(0.0, end)?;
+            (None, 0.0, end, dur)
         }
-        (None, None) => (None, probe.duration_secs),
+        (None, None) => (None, 0.0, probe.duration_secs, probe.duration_secs),
+    };
+
+    let has_cuts = !req.cut_ranges.is_empty();
+    let segments = if has_cuts {
+        let segs = compute_kept_segments(win_start, win_end, &req.cut_ranges);
+        if segs.is_empty() {
+            return Err(MediaError::InvalidRange(
+                "kesimler sonrası kalan video süresi en az 0.05 saniye olmalı".to_string(),
+            ));
+        }
+        segs
+    } else {
+        Vec::new()
+    };
+    let duration = if has_cuts {
+        segments.iter().map(|(s, e)| e - s).sum()
+    } else {
+        base_duration
     };
 
     let editable = editable_audio_indices(&probe.audio_streams);
-    let mixed_filter = if !req.audio_mixes.is_empty() {
-        build_mixed_audio_filter(audio_count, &req.audio_mixes)
-    } else if editable.len() >= 2 {
-        let default_mixes: Vec<AudioChannelMix> = editable
+    let effective_mixes: Vec<AudioChannelMix> = if !req.audio_mixes.is_empty() {
+        req.audio_mixes.clone()
+    } else if editable.len() < audio_count {
+        editable
             .iter()
             .map(|&idx| AudioChannelMix {
                 stream_index: idx,
                 volume: 1.0,
                 muted: false,
             })
-            .collect();
-        build_mixed_audio_filter(audio_count, &default_mixes)
-    } else if editable.len() == 1 && audio_count >= 2 {
-        Some(format!("[0:a:{}]volume=1.00[aout]", editable[0]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let time_offset = trim_start.unwrap_or(0.0);
+    let any_stream_has_mute = !req.mute_ranges.is_empty()
+        && (0..audio_count).any(|idx| {
+            !merged_mute_ranges_for_stream(idx, &req.mute_ranges, win_start, win_end, time_offset)
+                .is_empty()
+        });
+
+    let mixed_filter = if has_cuts {
+        build_segmented_mixed_audio_filter(
+            audio_count,
+            &effective_mixes,
+            &segments,
+            &req.mute_ranges,
+            win_start,
+            win_end,
+        )
+    } else if !effective_mixes.is_empty() || any_stream_has_mute || editable.len() >= 2 {
+        build_mixed_audio_filter_with_mutes(
+            audio_count,
+            &effective_mixes,
+            &req.mute_ranges,
+            win_start,
+            win_end,
+            time_offset,
+        )
     } else {
         None
     };
-    let has_output_audio = if !req.audio_mixes.is_empty() {
+    let has_output_audio = if !req.audio_mixes.is_empty() || has_cuts || any_stream_has_mute {
         mixed_filter.is_some()
     } else {
         !editable.is_empty()
@@ -327,25 +377,18 @@ pub fn export_for_discord(
     let maxrate = ((f64::from(plan.video_bitrate_kbps) * 1.25).round() as u32).max(200);
     let bufsize = (plan.video_bitrate_kbps * 2).max(300);
 
-    let mut common_video = Vec::new();
-    common_video.push("-y".to_string());
-    if let Some(start) = trim_start {
-        common_video.push("-ss".to_string());
-        common_video.push(format!("{start:.3}"));
+    let mut input_args = vec!["-y".to_string()];
+    if !has_cuts {
+        if let Some(start) = trim_start {
+            input_args.push("-ss".to_string());
+            input_args.push(format!("{start:.3}"));
+        }
     }
-    common_video.push("-i".to_string());
-    common_video.push(ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned());
-    if trim_start.is_some() || req.end_secs.is_some() {
-        common_video.push("-t".to_string());
-        common_video.push(format!("{duration:.3}"));
-    }
-    if let Some(height) = plan.scale_height {
-        common_video.push("-vf".to_string());
-        common_video.push(format!("scale=-2:{height}"));
-    }
-    if let Some(fps) = plan.target_fps {
-        common_video.push("-r".to_string());
-        common_video.push(fps.to_string());
+    input_args.push("-i".to_string());
+    input_args.push(ffmpeg_path_arg(&req.input_path).to_string_lossy().into_owned());
+    if !has_cuts && (trim_start.is_some() || req.end_secs.is_some()) {
+        input_args.push("-t".to_string());
+        input_args.push(format!("{duration:.3}"));
     }
 
     let video_enc = [
@@ -364,8 +407,32 @@ pub fn export_for_discord(
     ];
 
     // Pass 1
-    let mut pass1_args = common_video.clone();
-    pass1_args.extend(["-map".to_string(), "0:v:0".to_string()]);
+    let mut pass1_args = input_args.clone();
+    if has_cuts {
+        let mut v_graph = build_video_concat_filter(&segments);
+        let v_map = if let Some(height) = plan.scale_height {
+            v_graph.push_str(&format!(";[vcat]scale=-2:{height}[vout]"));
+            "[vout]"
+        } else {
+            "[vcat]"
+        };
+        pass1_args.extend([
+            "-filter_complex".to_string(),
+            v_graph,
+            "-map".to_string(),
+            v_map.to_string(),
+        ]);
+    } else {
+        if let Some(height) = plan.scale_height {
+            pass1_args.push("-vf".to_string());
+            pass1_args.push(format!("scale=-2:{height}"));
+        }
+        pass1_args.extend(["-map".to_string(), "0:v:0".to_string()]);
+    }
+    if let Some(fps) = plan.target_fps {
+        pass1_args.push("-r".to_string());
+        pass1_args.push(fps.to_string());
+    }
     pass1_args.extend(video_enc.iter().cloned());
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     pass1_args.extend([
@@ -390,26 +457,59 @@ pub fn export_for_discord(
     }
 
     // Pass 2
-    let mut pass2_args = common_video;
+    let mut pass2_args = input_args;
 
-    if let Some(filter) = mixed_filter {
-        pass2_args.push("-filter_complex".to_string());
-        pass2_args.push(filter);
+    if has_cuts {
+        let mut graph_parts = vec![build_video_concat_filter(&segments)];
+        let v_map = if let Some(height) = plan.scale_height {
+            graph_parts.push(format!("[vcat]scale=-2:{height}[vout]"));
+            "[vout]"
+        } else {
+            "[vcat]"
+        };
+        let a_map = if let Some(filter) = mixed_filter {
+            graph_parts.push(filter);
+            Some("[aout]")
+        } else {
+            None
+        };
         pass2_args.extend([
+            "-filter_complex".to_string(),
+            graph_parts.join(";"),
             "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "[aout]".to_string(),
+            v_map.to_string(),
         ]);
-    } else if audio_count == 1 && req.audio_mixes.is_empty() {
-        pass2_args.extend([
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "0:a:0".to_string(),
-        ]);
+        if let Some(am) = a_map {
+            pass2_args.extend(["-map".to_string(), am.to_string()]);
+        }
     } else {
-        pass2_args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        if let Some(height) = plan.scale_height {
+            pass2_args.push("-vf".to_string());
+            pass2_args.push(format!("scale=-2:{height}"));
+        }
+        if let Some(filter) = mixed_filter {
+            pass2_args.push("-filter_complex".to_string());
+            pass2_args.push(filter);
+            pass2_args.extend([
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "[aout]".to_string(),
+            ]);
+        } else if audio_count == 1 && req.audio_mixes.is_empty() {
+            pass2_args.extend([
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a:0".to_string(),
+            ]);
+        } else {
+            pass2_args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        }
+    }
+    if let Some(fps) = plan.target_fps {
+        pass2_args.push("-r".to_string());
+        pass2_args.push(fps.to_string());
     }
 
     pass2_args.extend(video_enc);
@@ -549,6 +649,8 @@ mod tests {
             target_mb: 1.5,
             audio_kbps: 96,
             audio_mixes: Vec::new(),
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
 
         export_for_discord(&req, &cancel, |p| {
@@ -595,6 +697,8 @@ mod tests {
             target_mb: 1.5,
             audio_kbps: 96,
             audio_mixes: Vec::new(),
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
         assert!(matches!(
             export_for_discord(&cancel_req, &cancel_flag, |_| {}),
@@ -624,6 +728,8 @@ mod tests {
                     muted: false,
                 },
             ],
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
         export_for_discord(&muted_req, &cancel, |_| {}).unwrap();
         let muted_probe = probe_video(&muted_out).unwrap();
@@ -802,6 +908,8 @@ mod tests {
             target_mb: 2.0,
             audio_kbps: 96,
             audio_mixes: Vec::new(),
+            cut_ranges: Vec::new(),
+            mute_ranges: Vec::new(),
         };
         export_for_discord(&req, &cancel, |_| {}).unwrap();
         let out_probe = probe_video(&out).unwrap();

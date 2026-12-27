@@ -220,6 +220,12 @@ pub fn sanitize_app_list(apps: &[String]) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameAliasRule {
+    pub pattern: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameInfo {
     pub name: String,
     pub folder_name: String,

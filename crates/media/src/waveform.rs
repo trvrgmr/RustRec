@@ -166,6 +166,134 @@ pub fn extract_waveform_peaks(
     Ok(peaks)
 }
 
+/// Video dosyasındaki belirli bir ses izinden (`0:a:{stream_index}`) 8000 Hz mono S16LE
+/// dalga formu tepe değerlerini çıkarır ve `<cache_dir>/<clip_id>_a{stream_index}.json`
+/// olarak atomik biçimde önbellekler.
+pub fn extract_track_waveform_peaks(
+    video_path: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    stream_index: usize,
+    buckets: usize,
+) -> Result<Vec<f32>, MediaError> {
+    if buckets == 0 {
+        return Ok(Vec::new());
+    }
+
+    let cache_path = cache_dir.join(format!("{clip_id}_a{stream_index}.json"));
+
+    if let Ok(content) = fs::read_to_string(&cache_path) {
+        if let Ok(cached) = serde_json::from_str::<Vec<f32>>(&content) {
+            if cached.len() == buckets && cached.iter().all(|v| v.is_finite()) {
+                return Ok(cached);
+            }
+        }
+    }
+
+    if !video_path.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("video dosyası bulunamadı: {}", video_path.display()),
+        )));
+    }
+
+    fs::create_dir_all(cache_dir)?;
+
+    let map_arg = format!("0:a:{stream_index}");
+    let ffmpeg = rustrec_core::resolve_bundled_binary(FFMPEG_BIN);
+    let mut cmd = Command::new(&ffmpeg);
+    rustrec_core::configure_background_command(&mut cmd);
+    let output = cmd
+        .args(["-v", "error", "-threads", "1", "-i"])
+        .arg(ffmpeg_path_arg(video_path))
+        .args([
+            "-map", &map_arg, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::BinaryNotFound(FFMPEG_BIN.to_string())
+            } else {
+                MediaError::Io(e)
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(MediaError::CommandFailed {
+            command: format!(
+                "{FFMPEG_BIN} waveform track {stream_index} {}",
+                video_path.display()
+            ),
+            code: output.status.code(),
+            stderr: if stderr.is_empty() {
+                format!("ses izi {stream_index} dalga formu çıkarılamadı")
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let peaks = if !output.stdout.is_empty() {
+        compute_peaks_from_pcm_s16le(&output.stdout, buckets)
+    } else {
+        vec![0.0; buckets]
+    };
+
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        ".{clip_id}_a{stream_index}.json.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    if let Ok(json) = serde_json::to_string(&peaks) {
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &cache_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+
+    Ok(peaks)
+}
+
+/// Verilen düzenlenebilir ses izi indeksleri için kanal bazlı dalga formlarını çıkarır.
+/// Tek bir iz başarısız olursa diğer izleri döndürmeye devam eder.
+pub fn extract_editable_track_waveforms(
+    video_path: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    editable_indices: &[usize],
+    buckets: usize,
+) -> Vec<(usize, Vec<f32>)> {
+    editable_indices
+        .iter()
+        .copied()
+        .filter_map(|idx| {
+            match extract_track_waveform_peaks(video_path, cache_dir, clip_id, idx, buckets) {
+                Ok(peaks) => Some((idx, peaks)),
+                Err(err) => {
+                    tracing::debug!(
+                        path = %video_path.display(),
+                        stream_index = idx,
+                        error = %err,
+                        "Ses izi dalga formu çıkarılamadı"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 fn list_cached_frames(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -755,5 +883,82 @@ mod tests {
         fs::write(&corrupt, b"").unwrap();
         assert!(extract_filmstrip_sprite(&corrupt, &fs_dir, "badid", 5.0, 6).is_err());
         assert!(!sprite_path_for(&fs_dir, "badid").exists());
+    }
+
+    #[test]
+    fn extract_track_waveform_peaks_two_track_sine_vs_silence_and_cache() {
+        let temp = TempDir::new().unwrap();
+        let video = temp.path().join("two_track_wf.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=320x180:d=3:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(ffmpeg_path_arg(&video))
+            .status()
+            .expect("ffmpeg çalıştırılabilmeli");
+        assert!(status.success());
+
+        let wf_dir = temp.path().join("waveforms");
+        let t0 = extract_track_waveform_peaks(&video, &wf_dir, "trackclip", 0, 64).unwrap();
+        let t1 = extract_track_waveform_peaks(&video, &wf_dir, "trackclip", 1, 64).unwrap();
+
+        assert_eq!(t0.len(), 64);
+        assert_eq!(t1.len(), 64);
+        let t0_max = t0.iter().copied().fold(0.0f32, f32::max);
+        let t1_max = t1.iter().copied().fold(0.0f32, f32::max);
+        assert!(t0_max > 0.5, "track 0 sinüs max > 0.5 olmalı, gelen: {t0_max}");
+        assert!(t1_max < 0.05, "track 1 sessizlik max < 0.05 olmalı, gelen: {t1_max}");
+        assert!(wf_dir.join("trackclip_a0.json").exists());
+        assert!(wf_dir.join("trackclip_a1.json").exists());
+
+        // Önbellekten okuma
+        let t0_cached = extract_track_waveform_peaks(&video, &wf_dir, "trackclip", 0, 64).unwrap();
+        assert_eq!(t0, t0_cached);
+
+        // Toplu çıkarım
+        let all = extract_editable_track_waveforms(&video, &wf_dir, "trackclip", &[0, 1], 64);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, 0);
+        assert_eq!(all[1].0, 1);
+
+        // Eksik ve bozuk dosyalarda önbellek zehirlenmemeli
+        let missing = temp.path().join("missing.mp4");
+        assert!(extract_track_waveform_peaks(&missing, &wf_dir, "miss", 0, 32).is_err());
+        assert!(!wf_dir.join("miss_a0.json").exists());
+
+        let corrupt = temp.path().join("corrupt.mp4");
+        fs::write(&corrupt, b"not a video").unwrap();
+        assert!(extract_track_waveform_peaks(&corrupt, &wf_dir, "bad", 0, 32).is_err());
+        assert!(!wf_dir.join("bad_a0.json").exists());
     }
 }

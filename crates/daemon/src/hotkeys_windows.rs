@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, WH_KEYBOARD_LL,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WM_USER, WNDCLASSW,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 
 use crate::hotkeys::parse_hotkey;
@@ -24,6 +24,7 @@ use crate::service::DaemonService;
 const HOTKEY_ID_SAVE: i32 = 1;
 const HOTKEY_ID_TOGGLE: i32 = 2;
 const HOTKEY_ID_MUTE_MIC: i32 = 3;
+const HOTKEY_ID_MANUAL: i32 = 4;
 const WM_RELOAD_HOTKEYS: u32 = WM_USER + 101;
 const WM_QUIT_HOTKEYS: u32 = WM_USER + 102;
 const DEBOUNCE_MS: u64 = 500;
@@ -44,11 +45,23 @@ struct BoundHotkey {
     super_key: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PttBinding {
+    vk: u32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    super_key: bool,
+}
+
 static HOTKEY_SERVICE: OnceLock<Mutex<Option<Arc<DaemonService>>>> = OnceLock::new();
 static BOUND_HOTKEYS: OnceLock<Mutex<Vec<BoundHotkey>>> = OnceLock::new();
+static PTT_BINDING: OnceLock<Mutex<Option<PttBinding>>> = OnceLock::new();
+static PTT_HELD: AtomicBool = AtomicBool::new(false);
 static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_MUTE_MIC_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_MANUAL_MS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
@@ -78,6 +91,7 @@ fn build_bindings(cfg: &AppConfig) -> Vec<BoundHotkey> {
         (HOTKEY_ID_SAVE, cfg.hotkeys.save_clip.as_str()),
         (HOTKEY_ID_TOGGLE, cfg.hotkeys.toggle_replay.as_str()),
         (HOTKEY_ID_MUTE_MIC, cfg.hotkeys.toggle_mic_mute.as_str()),
+        (HOTKEY_ID_MANUAL, cfg.hotkeys.toggle_manual_record.as_str()),
     ] {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -103,11 +117,43 @@ fn build_bindings(cfg: &AppConfig) -> Vec<BoundHotkey> {
     out
 }
 
+fn build_ptt_binding(cfg: &AppConfig) -> Option<PttBinding> {
+    if !cfg.audio.mic_ptt_enabled {
+        return None;
+    }
+    let trimmed = cfg.audio.mic_ptt_hotkey.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let spec = parse_hotkey(trimmed).ok()?;
+    let (vk, _mods) = spec.win32_vk_and_mods()?;
+    Some(PttBinding {
+        vk,
+        ctrl: spec.ctrl,
+        alt: spec.alt,
+        shift: spec.shift,
+        super_key: spec.super_key,
+    })
+}
+
 fn update_bound_hotkeys(cfg: &AppConfig) {
     let bindings = build_bindings(cfg);
     let slot = BOUND_HOTKEYS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut guard) = slot.lock() {
         *guard = bindings;
+    }
+    let ptt = build_ptt_binding(cfg);
+    let ptt_slot = PTT_BINDING.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = ptt_slot.lock() {
+        *guard = ptt;
+    }
+    if ptt.is_none() && PTT_HELD.swap(false, Ordering::AcqRel) {
+        if let Some(svc) = HOTKEY_SERVICE
+            .get()
+            .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+        {
+            svc.set_ptt_active(false);
+        }
     }
 }
 
@@ -116,12 +162,14 @@ fn register_fallback_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
         UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
         UnregisterHotKey(hwnd, HOTKEY_ID_MUTE_MIC);
+        UnregisterHotKey(hwnd, HOTKEY_ID_MANUAL);
     }
 
     for (id, raw) in [
         (HOTKEY_ID_SAVE, cfg.hotkeys.save_clip.as_str()),
         (HOTKEY_ID_TOGGLE, cfg.hotkeys.toggle_replay.as_str()),
         (HOTKEY_ID_MUTE_MIC, cfg.hotkeys.toggle_mic_mute.as_str()),
+        (HOTKEY_ID_MANUAL, cfg.hotkeys.toggle_manual_record.as_str()),
     ] {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -151,6 +199,7 @@ fn trigger_hotkey_action(id: i32) {
         HOTKEY_ID_SAVE => &LAST_SAVE_MS,
         HOTKEY_ID_TOGGLE => &LAST_TOGGLE_MS,
         HOTKEY_ID_MUTE_MIC => &LAST_MUTE_MIC_MS,
+        HOTKEY_ID_MANUAL => &LAST_MANUAL_MS,
         _ => return,
     };
     if !should_fire(gate) {
@@ -198,6 +247,18 @@ fn trigger_hotkey_action(id: i32) {
                     }
                 });
             }
+            HOTKEY_ID_MANUAL => {
+                thread::spawn(move || {
+                    if let Err(err) = svc.toggle_manual_record() {
+                        tracing::error!(error = %err, "Kısayolla uzun kayıt değiştirilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Uzun kayıt durumu değiştirilemedi: {err}"),
+                            None,
+                        );
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -208,29 +269,64 @@ unsafe fn is_key_down(vk: i32) -> bool {
 }
 
 unsafe extern "system" fn ll_keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if ncode >= 0 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
-        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0 || is_key_down(VK_MENU);
-        let ctrl_down = is_key_down(VK_CONTROL);
-        let shift_down = is_key_down(VK_SHIFT);
-        let win_down = is_key_down(VK_LWIN) || is_key_down(VK_RWIN);
+    if ncode >= 0 {
+        let msg = wparam as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        let matched = BOUND_HOTKEYS.get().and_then(|slot| {
-            slot.lock().ok().and_then(|list| {
-                list.iter()
-                    .find(|b| {
-                        b.vk == kb.vkCode
-                            && b.alt == alt_down
-                            && b.ctrl == ctrl_down
-                            && b.shift == shift_down
-                            && b.super_key == win_down
+        if is_down || is_up {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0 || is_key_down(VK_MENU);
+            let ctrl_down = is_key_down(VK_CONTROL);
+            let shift_down = is_key_down(VK_SHIFT);
+            let win_down = is_key_down(VK_LWIN) || is_key_down(VK_RWIN);
+
+            // Bas-konuş (PTT): tuş asla tüketilmez (her zaman CallNextHookEx çağrılır).
+            if let Some(ptt) = PTT_BINDING.get().and_then(|s| s.lock().ok().and_then(|g| *g)) {
+                if kb.vkCode == ptt.vk {
+                    if is_down {
+                        let mods_ok = (!ptt.alt || alt_down)
+                            && (!ptt.ctrl || ctrl_down)
+                            && (!ptt.shift || shift_down)
+                            && (!ptt.super_key || win_down);
+                        if mods_ok && !PTT_HELD.swap(true, Ordering::AcqRel) {
+                            if let Some(svc) = HOTKEY_SERVICE
+                                .get()
+                                .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+                            {
+                                svc.set_ptt_active(true);
+                            }
+                        }
+                    } else if is_up && PTT_HELD.swap(false, Ordering::AcqRel) {
+                        if let Some(svc) = HOTKEY_SERVICE
+                            .get()
+                            .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+                        {
+                            svc.set_ptt_active(false);
+                        }
+                    }
+                }
+            }
+
+            if is_down {
+                let matched = BOUND_HOTKEYS.get().and_then(|slot| {
+                    slot.lock().ok().and_then(|list| {
+                        list.iter()
+                            .find(|b| {
+                                b.vk == kb.vkCode
+                                    && b.alt == alt_down
+                                    && b.ctrl == ctrl_down
+                                    && b.shift == shift_down
+                                    && b.super_key == win_down
+                            })
+                            .map(|b| b.id)
                     })
-                    .map(|b| b.id)
-            })
-        });
+                });
 
-        if let Some(id) = matched {
-            trigger_hotkey_action(id);
+                if let Some(id) = matched {
+                    trigger_hotkey_action(id);
+                }
+            }
         }
     }
     CallNextHookEx(ptr::null_mut(), ncode, wparam, lparam)
@@ -262,6 +358,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
             UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
             UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
             UnregisterHotKey(hwnd, HOTKEY_ID_MUTE_MIC);
+            UnregisterHotKey(hwnd, HOTKEY_ID_MANUAL);
             DestroyWindow(hwnd);
             0
         }
@@ -297,7 +394,12 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
             let hwnd = hwnd_raw as HWND;
             let mut config_rx = watch_service.subscribe_config();
             let shutdown_rx = watch_service.subscribe_shutdown();
-            let mut last_hotkeys = watch_service.config_snapshot().hotkeys;
+            let initial_snap = watch_service.config_snapshot();
+            let mut last_hotkeys = initial_snap.hotkeys;
+            let mut last_ptt = (
+                initial_snap.audio.mic_ptt_enabled,
+                initial_snap.audio.mic_ptt_hotkey,
+            );
 
             loop {
                 if *shutdown_rx.borrow() {
@@ -306,8 +408,10 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
                 }
                 if config_rx.has_changed().unwrap_or(false) {
                     let updated = config_rx.borrow_and_update().clone();
-                    if updated.hotkeys != last_hotkeys {
+                    let next_ptt = (updated.audio.mic_ptt_enabled, updated.audio.mic_ptt_hotkey);
+                    if updated.hotkeys != last_hotkeys || next_ptt != last_ptt {
                         last_hotkeys = updated.hotkeys;
+                        last_ptt = next_ptt;
                         unsafe { PostMessageW(hwnd, WM_RELOAD_HOTKEYS, 0, 0) };
                     }
                 }
@@ -367,6 +471,7 @@ pub fn spawn_windows_hotkeys(service: Arc<DaemonService>) {
                     save = %initial_cfg.hotkeys.save_clip,
                     toggle = %initial_cfg.hotkeys.toggle_replay,
                     mute_mic = %initial_cfg.hotkeys.toggle_mic_mute,
+                    manual = %initial_cfg.hotkeys.toggle_manual_record,
                     "Windows WH_KEYBOARD_LL ve RegisterHotKey birlikte etkinleştiriliyor"
                 );
             } else {

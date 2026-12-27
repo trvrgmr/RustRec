@@ -141,7 +141,7 @@ pub fn pick_program_name(window: &ActiveWindow) -> String {
     "Desktop".to_string()
 }
 
-fn simplify_class_name(class: &str) -> String {
+pub(crate) fn simplify_class_name(class: &str) -> String {
     let base = if class.matches('.').count() >= 2 {
         class.rsplit('.').next().unwrap_or(class)
     } else {

@@ -18,6 +18,7 @@ enum X11Action {
     SaveClip,
     ToggleReplay,
     ToggleMicMute,
+    ToggleManualRecord,
 }
 
 /// X11 oturumlarında `x11rb` `GrabKey` ile global kısayol dinleyicisi başlatır.
@@ -81,6 +82,7 @@ fn grab_hotkeys<C: Connection>(
         (&hotkeys.save_clip, X11Action::SaveClip),
         (&hotkeys.toggle_replay, X11Action::ToggleReplay),
         (&hotkeys.toggle_mic_mute, X11Action::ToggleMicMute),
+        (&hotkeys.toggle_manual_record, X11Action::ToggleManualRecord),
     ];
 
     for (raw, action) in bindings {
@@ -211,6 +213,11 @@ fn run_x11_hotkey_loop(service: Arc<DaemonService>) -> Result<(), String> {
                             X11Action::ToggleMicMute => {
                                 if let Err(err) = svc.toggle_mic_mute() {
                                     tracing::error!(error = %err, "X11 kısayoluyla mikrofon durumu değiştirilemedi");
+                                }
+                            }
+                            X11Action::ToggleManualRecord => {
+                                if let Err(err) = svc.toggle_manual_record() {
+                                    tracing::error!(error = %err, "X11 kısayoluyla uzun kayıt değiştirilemedi");
                                 }
                             }
                         });

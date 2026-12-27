@@ -65,19 +65,25 @@ impl Tray for RustRecTray {
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         let (state, _, _) = self.service.status();
-        let recording = matches!(state, RecorderState::Recording { .. });
+        let (manual_recording, _) = self.service.manual_status();
+        let recording = matches!(state, RecorderState::Recording { .. }) || manual_recording;
         vec![build_tray_icon(recording)]
     }
 
     fn tool_tip(&self) -> ToolTip {
         let (state, replay_seconds, _) = self.service.status();
-        let description = match state {
-            RecorderState::Recording { .. } => {
-                format!("Kayıt Aktif — son {replay_seconds} saniye hazır")
+        let (manual_recording, _) = self.service.manual_status();
+        let description = if manual_recording {
+            "Uzun Kayıt Aktif".to_string()
+        } else {
+            match state {
+                RecorderState::Recording { .. } => {
+                    format!("Kayıt Aktif — son {replay_seconds} saniye hazır")
+                }
+                RecorderState::Starting => "Kayıt başlatılıyor…".to_string(),
+                RecorderState::Error { message } => format!("Hata: {message}"),
+                RecorderState::Stopped => "Hazır (kayıt durduruldu)".to_string(),
             }
-            RecorderState::Starting => "Kayıt başlatılıyor…".to_string(),
-            RecorderState::Error { message } => format!("Hata: {message}"),
-            RecorderState::Stopped => "Hazır (kayıt durduruldu)".to_string(),
         };
         ToolTip {
             title: rustrec_core::APP_DISPLAY_NAME.to_string(),
@@ -88,19 +94,32 @@ impl Tray for RustRecTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let (state, replay_seconds, _) = self.service.status();
+        let (manual_recording, _) = self.service.manual_status();
         let is_recording = matches!(state, RecorderState::Recording { .. });
 
-        let status_label = match state {
-            RecorderState::Recording { .. } => format!("Durum: Kayıt Aktif ({replay_seconds} sn)"),
-            RecorderState::Starting => "Durum: Başlatılıyor…".to_string(),
-            RecorderState::Error { .. } => "Durum: Hata".to_string(),
-            RecorderState::Stopped => "Durum: Durduruldu".to_string(),
+        let status_label = if manual_recording {
+            "Durum: Uzun Kayıt Aktif".to_string()
+        } else {
+            match state {
+                RecorderState::Recording { .. } => {
+                    format!("Durum: Kayıt Aktif ({replay_seconds} sn)")
+                }
+                RecorderState::Starting => "Durum: Başlatılıyor…".to_string(),
+                RecorderState::Error { .. } => "Durum: Hata".to_string(),
+                RecorderState::Stopped => "Durum: Durduruldu".to_string(),
+            }
         };
 
         let toggle_label = if is_recording {
             "Kaydı Durdur".to_string()
         } else {
             "Kaydı Başlat".to_string()
+        };
+
+        let manual_label = if manual_recording {
+            "Uzun Kaydı Bitir".to_string()
+        } else {
+            "Uzun Kaydı Başlat".to_string()
         };
 
         vec![
@@ -132,6 +151,19 @@ impl Tray for RustRecTray {
                     thread::spawn(move || {
                         if let Err(err) = svc.toggle_replay() {
                             tracing::error!(error = %err, "Tepsiden kayıt durumu değiştirilemedi");
+                        }
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: manual_label,
+                activate: Box::new(|tray: &mut Self| {
+                    let svc = Arc::clone(&tray.service);
+                    thread::spawn(move || {
+                        if let Err(err) = svc.toggle_manual_record() {
+                            tracing::error!(error = %err, "Tepsiden uzun kayıt durumu değiştirilemedi");
                         }
                     });
                 }),

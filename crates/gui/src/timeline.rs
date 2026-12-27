@@ -6,17 +6,150 @@ use std::time::{Duration, Instant};
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::prelude::*;
+use rustrec_media::{AudioMuteRange, CutRange};
 
 const PAD_X: f64 = 10.0;
 const TRACK_HEIGHT: f64 = 48.0;
+const MULTI_VIDEO_HEIGHT: f64 = 38.0;
+const AUDIO_LANE_HEIGHT: f64 = 22.0;
+const AUDIO_LANE_GAP: f64 = 3.0;
+const TRACK_PAD_Y: f64 = 8.0;
 const TRACK_RADIUS: f64 = 6.0;
 const HANDLE_WIDTH: f64 = 6.0;
 const HANDLE_HIT_PX: f64 = 14.0;
 const MIN_RANGE_GAP_SECS: f64 = 0.25;
+const MIN_CUT_SPAN_SECS: f64 = 0.1;
 const SEEK_THROTTLE_INTERVAL: Duration = Duration::from_millis(35);
 const MAX_FILMSTRIP_FRAMES: usize = 32;
 const MAX_FRAME_DIM: i32 = 512;
 pub const MAX_TRIM_UNDO_STEPS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct TrackWaveform {
+    pub stream_index: usize,
+    pub label: String,
+    pub peaks: Vec<f32>,
+    pub is_mic: bool,
+}
+
+/// Verilen kesit aralıklarını kırpar, geçersiz/çok kısa olanları eler, sıralar ve çakışan/bitişik olanları birleştirir.
+pub fn normalize_and_merge_cuts(cuts: &[CutRange], duration: f64) -> Vec<CutRange> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return Vec::new();
+    }
+    let mut valid: Vec<CutRange> = cuts
+        .iter()
+        .filter_map(|c| {
+            if !c.start_secs.is_finite() || !c.end_secs.is_finite() {
+                return None;
+            }
+            let (raw_s, raw_e) = if c.start_secs <= c.end_secs {
+                (c.start_secs, c.end_secs)
+            } else {
+                (c.end_secs, c.start_secs)
+            };
+            let s = raw_s.clamp(0.0, duration);
+            let e = raw_e.clamp(0.0, duration);
+            if e - s < MIN_CUT_SPAN_SECS {
+                None
+            } else {
+                Some(CutRange {
+                    start_secs: s,
+                    end_secs: e,
+                })
+            }
+        })
+        .collect();
+    valid.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+
+    let mut merged: Vec<CutRange> = Vec::with_capacity(valid.len());
+    for c in valid {
+        if let Some(last) = merged.last_mut() {
+            if c.start_secs <= last.end_secs + 0.02 {
+                last.end_secs = last.end_secs.max(c.end_secs);
+                continue;
+            }
+        }
+        merged.push(c);
+    }
+    merged
+}
+
+/// Aynı ses kanalına ait bölgesel susturma aralıklarını temizler, sıralar ve birleştirir.
+pub fn normalize_and_merge_mutes(mutes: &[AudioMuteRange], duration: f64) -> Vec<AudioMuteRange> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return Vec::new();
+    }
+    let mut valid: Vec<AudioMuteRange> = mutes
+        .iter()
+        .filter_map(|m| {
+            if !m.start_secs.is_finite() || !m.end_secs.is_finite() {
+                return None;
+            }
+            let (raw_s, raw_e) = if m.start_secs <= m.end_secs {
+                (m.start_secs, m.end_secs)
+            } else {
+                (m.end_secs, m.start_secs)
+            };
+            let s = raw_s.clamp(0.0, duration);
+            let e = raw_e.clamp(0.0, duration);
+            if e - s < MIN_CUT_SPAN_SECS {
+                None
+            } else {
+                Some(AudioMuteRange {
+                    stream_index: m.stream_index,
+                    start_secs: s,
+                    end_secs: e,
+                })
+            }
+        })
+        .collect();
+    valid.sort_by(|a, b| {
+        a.stream_index
+            .cmp(&b.stream_index)
+            .then_with(|| a.start_secs.total_cmp(&b.start_secs))
+    });
+
+    let mut merged: Vec<AudioMuteRange> = Vec::with_capacity(valid.len());
+    for m in valid {
+        if let Some(last) = merged.last_mut() {
+            if last.stream_index == m.stream_index && m.start_secs <= last.end_secs + 0.02 {
+                last.end_secs = last.end_secs.max(m.end_secs);
+                continue;
+            }
+        }
+        merged.push(m);
+    }
+    merged
+}
+
+/// Oynatma sırasında konum bir kesit (`CutRange`) içine girdiyse atlanacak hedefi `(target_secs, pause_at_end)` döndürür.
+pub fn cut_skip_target(
+    pos: f64,
+    paused: bool,
+    trim_end: f64,
+    cuts: &[CutRange],
+) -> Option<(f64, bool)> {
+    if paused || !pos.is_finite() || !trim_end.is_finite() || cuts.is_empty() {
+        return None;
+    }
+    let eps = 0.02;
+    for cut in cuts {
+        if !cut.start_secs.is_finite() || !cut.end_secs.is_finite() {
+            continue;
+        }
+        if cut.end_secs <= cut.start_secs + eps {
+            continue;
+        }
+        if pos >= cut.start_secs && pos < cut.end_secs - eps {
+            if cut.end_secs >= trim_end - 0.05 {
+                return Some((trim_end, true));
+            }
+            return Some((cut.end_secs, false));
+        }
+    }
+    None
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct TrimUndoStack {
@@ -102,10 +235,16 @@ struct TimelineState {
     hover: HoverTarget,
     undo: TrimUndoStack,
     pending_drag_snapshot: Option<(f64, f64)>,
+    cut_ranges: Vec<CutRange>,
+    cut_undo: Vec<Vec<CutRange>>,
+    pending_cut_start: Option<f64>,
+    mute_ranges: Vec<AudioMuteRange>,
+    pending_mute_start: Option<(usize, f64)>,
     waveform: Vec<f32>,
+    track_waveforms: Vec<TrackWaveform>,
     filmstrip: Vec<cairo::ImageSurface>,
-    /// Genişlik (tam piksel `track_w`) bazlı önbelleğe alınmış iz arka planı + filmstrip yüzeyi.
-    backdrop_cache: Option<(i32, cairo::ImageSurface)>,
+    /// Genişlik + yükseklik (tam piksel `track_w`, `track_h`) bazlı önbelleğe alınmış iz arka planı + filmstrip yüzeyi.
+    backdrop_cache: Option<(i32, i32, cairo::ImageSurface)>,
 }
 
 impl TimelineState {
@@ -151,12 +290,16 @@ impl TimelineState {
         }
     }
 
-    fn ensure_backdrop_surface(&mut self, track_w: f64) -> Option<&cairo::ImageSurface> {
+    fn ensure_backdrop_surface(
+        &mut self,
+        track_w: f64,
+        track_h: f64,
+    ) -> Option<&cairo::ImageSurface> {
         let w_px = track_w.round().clamp(1.0, 8192.0) as i32;
-        let h_px = TRACK_HEIGHT.round() as i32;
+        let h_px = track_h.round().clamp(1.0, 512.0) as i32;
 
         let needs_rebuild = match self.backdrop_cache.as_ref() {
-            Some((cached_w, _)) => *cached_w != w_px,
+            Some((cached_w, cached_h, _)) => *cached_w != w_px || *cached_h != h_px,
             None => true,
         };
 
@@ -219,15 +362,34 @@ impl TimelineState {
             }
 
             // İnce iç kenarlık
-            rounded_rect(&cr, 0.5, 0.5, (tw - 1.0).max(1.0), (th - 1.0).max(1.0), TRACK_RADIUS);
+            rounded_rect(
+                &cr,
+                0.5,
+                0.5,
+                (tw - 1.0).max(1.0),
+                (th - 1.0).max(1.0),
+                TRACK_RADIUS,
+            );
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
             cr.set_line_width(1.0);
             let _ = cr.stroke();
 
-            self.backdrop_cache = Some((w_px, surface));
+            self.backdrop_cache = Some((w_px, h_px, surface));
         }
 
-        self.backdrop_cache.as_ref().map(|(_, s)| s)
+        self.backdrop_cache.as_ref().map(|(_, _, s)| s)
+    }
+
+    fn desired_height(&self) -> i32 {
+        if self.track_waveforms.len() >= 2 {
+            let lanes = self.track_waveforms.len() as f64;
+            let total = TRACK_PAD_Y * 2.0
+                + MULTI_VIDEO_HEIGHT
+                + lanes * (AUDIO_LANE_GAP + AUDIO_LANE_HEIGHT);
+            total.ceil() as i32
+        } else {
+            (TRACK_HEIGHT + TRACK_PAD_Y * 2.0).ceil() as i32
+        }
     }
 }
 
@@ -240,6 +402,68 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.arc(x + r, y + h - r, r, 90.0 * deg, 180.0 * deg);
     cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
     cr.close_path();
+}
+
+struct HatchBandStyle {
+    fill_rgba: (f64, f64, f64, f64),
+    hatch_rgba: (f64, f64, f64, f64),
+    border_rgba: (f64, f64, f64, f64),
+    spacing: f64,
+}
+
+fn draw_hatched_band(
+    cr: &cairo::Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    style: HatchBandStyle,
+) {
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let _ = cr.save();
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+
+    cr.set_source_rgba(
+        style.fill_rgba.0,
+        style.fill_rgba.1,
+        style.fill_rgba.2,
+        style.fill_rgba.3,
+    );
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(
+        style.hatch_rgba.0,
+        style.hatch_rgba.1,
+        style.hatch_rgba.2,
+        style.hatch_rgba.3,
+    );
+    cr.set_line_width(1.2);
+    let step = style.spacing.max(4.0);
+    let mut offset = -h;
+    while offset < w + h {
+        cr.move_to(x + offset, y + h);
+        cr.line_to(x + offset + h, y);
+        offset += step;
+    }
+    let _ = cr.stroke();
+    let _ = cr.restore();
+
+    cr.set_source_rgba(
+        style.border_rgba.0,
+        style.border_rgba.1,
+        style.border_rgba.2,
+        style.border_rgba.3,
+    );
+    cr.set_line_width(1.4);
+    cr.move_to(x, y);
+    cr.line_to(x, y + h);
+    cr.move_to(x + w, y);
+    cr.line_to(x + w, y + h);
+    let _ = cr.stroke();
 }
 
 #[derive(Clone)]
@@ -264,7 +488,13 @@ impl TrimTimeline {
             hover: HoverTarget::None,
             undo: TrimUndoStack::new(),
             pending_drag_snapshot: None,
+            cut_ranges: Vec::new(),
+            cut_undo: Vec::new(),
+            pending_cut_start: None,
+            mute_ranges: Vec::new(),
+            pending_mute_start: None,
             waveform: Vec::new(),
+            track_waveforms: Vec::new(),
             filmstrip: Vec::new(),
             backdrop_cache: None,
         }));
@@ -282,20 +512,36 @@ impl TrimTimeline {
                 }
                 let w = f64::from(width);
                 let h = f64::from(height);
-                let cy = h / 2.0;
 
                 let track_x = PAD_X;
                 let track_w = (w - PAD_X * 2.0).max(1.0);
-                let track_y = cy - TRACK_HEIGHT / 2.0;
 
                 let mut st = state.borrow_mut();
+                let multi_track = st.track_waveforms.len() >= 2;
+                let video_h = if multi_track {
+                    MULTI_VIDEO_HEIGHT
+                } else {
+                    TRACK_HEIGHT
+                };
+                let track_y = if multi_track {
+                    TRACK_PAD_Y
+                } else {
+                    (h - video_h) / 2.0
+                };
+                let video_cy = track_y + video_h / 2.0;
+                let total_stack_bottom = if multi_track {
+                    let lanes = st.track_waveforms.len() as f64;
+                    track_y + video_h + lanes * (AUDIO_LANE_GAP + AUDIO_LANE_HEIGHT)
+                } else {
+                    track_y + video_h
+                };
 
                 // 1. Önbelleğe alınmış arka plan + filmstrip yüzeyini tek hamlede çiz
-                if let Some(backdrop) = st.ensure_backdrop_surface(track_w) {
+                if let Some(backdrop) = st.ensure_backdrop_surface(track_w, video_h) {
                     let _ = cr.set_source_surface(backdrop, track_x, track_y);
                     let _ = cr.paint();
                 } else {
-                    rounded_rect(cr, track_x, track_y, track_w, TRACK_HEIGHT, TRACK_RADIUS);
+                    rounded_rect(cr, track_x, track_y, track_w, video_h, TRACK_RADIUS);
                     cr.set_source_rgb(0.137, 0.153, 0.188);
                     let _ = cr.fill();
                 }
@@ -304,16 +550,16 @@ impl TrimTimeline {
                 let x_end = st.time_to_x(st.end, w);
                 let sel_w = (x_end - x_start).max(1.0);
 
-                // 2. Kırpılmış iz alanı: toplu waveform + seçim dışı karartma + teal tonu
+                // 2. Kırpılmış video izi: tek kanalsa waveform + seçim dışı karartma + teal tonu + kesitler
                 let _ = cr.save();
-                rounded_rect(cr, track_x, track_y, track_w, TRACK_HEIGHT, TRACK_RADIUS);
+                rounded_rect(cr, track_x, track_y, track_w, video_h, TRACK_RADIUS);
                 cr.clip();
 
-                if !st.waveform.is_empty() && track_w >= 8.0 {
+                if !multi_track && !st.waveform.is_empty() && track_w >= 8.0 {
                     let n = st.waveform.len();
                     let step = track_w / n as f64;
                     let bar_w = (step * 0.62).clamp(1.0, 3.0);
-                    let max_amp = TRACK_HEIGHT * 0.40;
+                    let max_amp = video_h * 0.40;
 
                     // Seçim içi çubuklar (tek fill çağrısı)
                     cr.set_source_rgba(0.176, 0.831, 0.749, 0.72);
@@ -321,7 +567,7 @@ impl TrimTimeline {
                         let bx = track_x + (idx as f64 + 0.5) * step - bar_w / 2.0;
                         if bx >= x_start && bx <= x_end {
                             let bh = (f64::from(peak.clamp(0.0, 1.0)) * max_amp).max(1.2);
-                            cr.rectangle(bx, cy - bh, bar_w, bh * 2.0);
+                            cr.rectangle(bx, video_cy - bh, bar_w, bh * 2.0);
                         }
                     }
                     let _ = cr.fill();
@@ -332,7 +578,7 @@ impl TrimTimeline {
                         let bx = track_x + (idx as f64 + 0.5) * step - bar_w / 2.0;
                         if bx < x_start || bx > x_end {
                             let bh = (f64::from(peak.clamp(0.0, 1.0)) * max_amp).max(1.2);
-                            cr.rectangle(bx, cy - bh, bar_w, bh * 2.0);
+                            cr.rectangle(bx, video_cy - bh, bar_w, bh * 2.0);
                         }
                     }
                     let _ = cr.fill();
@@ -341,32 +587,248 @@ impl TrimTimeline {
                 // Seçim dışındaki kırpılacak bölgeleri karart
                 cr.set_source_rgba(0.05, 0.06, 0.08, 0.52);
                 if x_start > track_x {
-                    cr.rectangle(track_x, track_y, x_start - track_x, TRACK_HEIGHT);
+                    cr.rectangle(track_x, track_y, x_start - track_x, video_h);
                     let _ = cr.fill();
                 }
                 if x_end < track_x + track_w {
-                    cr.rectangle(x_end, track_y, track_x + track_w - x_end, TRACK_HEIGHT);
+                    cr.rectangle(x_end, track_y, track_x + track_w - x_end, video_h);
                     let _ = cr.fill();
                 }
 
                 // Seçili kırpma penceresi çok hafif teal tonu
                 cr.set_source_rgba(0.122, 0.616, 0.545, 0.14);
-                cr.rectangle(x_start, track_y, sel_w, TRACK_HEIGHT);
+                cr.rectangle(x_start, track_y, sel_w, video_h);
                 let _ = cr.fill();
+
+                // Kesit aralıkları: yarı saydam kırmızı taralı bantlar
+                for cut in &st.cut_ranges {
+                    let cx0 = st.time_to_x(cut.start_secs, w);
+                    let cx1 = st.time_to_x(cut.end_secs, w);
+                    draw_hatched_band(
+                        cr,
+                        cx0,
+                        track_y,
+                        (cx1 - cx0).max(2.0),
+                        video_h,
+                        HatchBandStyle {
+                            fill_rgba: (0.878, 0.310, 0.310, 0.30),
+                            hatch_rgba: (0.878, 0.310, 0.310, 0.62),
+                            border_rgba: (0.950, 0.380, 0.380, 0.90),
+                            spacing: 8.0,
+                        },
+                    );
+                }
+
+                // Tek kanallı modda bölgesel susturma aralığını ana şeritte de göster
+                if !multi_track {
+                    for m in &st.mute_ranges {
+                        let mx0 = st.time_to_x(m.start_secs, w);
+                        let mx1 = st.time_to_x(m.end_secs, w);
+                        draw_hatched_band(
+                            cr,
+                            mx0,
+                            track_y + video_h * 0.60,
+                            (mx1 - mx0).max(2.0),
+                            video_h * 0.40,
+                            HatchBandStyle {
+                                fill_rgba: (0.961, 0.725, 0.259, 0.22),
+                                hatch_rgba: (0.961, 0.725, 0.259, 0.55),
+                                border_rgba: (0.961, 0.725, 0.259, 0.85),
+                                spacing: 7.0,
+                            },
+                        );
+                    }
+                }
+
                 let _ = cr.restore();
+
+                // 3. Çok kanallı ses izleri (her biri kompakt ayrı şerit)
+                if multi_track {
+                    for (lane_idx, track) in st.track_waveforms.iter().enumerate() {
+                        let ly = track_y
+                            + video_h
+                            + AUDIO_LANE_GAP
+                            + lane_idx as f64 * (AUDIO_LANE_HEIGHT + AUDIO_LANE_GAP);
+                        let lcy = ly + AUDIO_LANE_HEIGHT / 2.0;
+
+                        let _ = cr.save();
+                        rounded_rect(cr, track_x, ly, track_w, AUDIO_LANE_HEIGHT, 4.0);
+                        cr.set_source_rgb(0.118, 0.133, 0.165);
+                        let _ = cr.fill();
+
+                        rounded_rect(cr, track_x, ly, track_w, AUDIO_LANE_HEIGHT, 4.0);
+                        cr.clip();
+
+                        // Kanal rengi: Oyun teal, Mikrofon sıcak kehribar, 3. kanal (Discord/Sohbet) indigo
+                        let active_rgb = if track.is_mic {
+                            (0.961, 0.725, 0.259)
+                        } else if lane_idx == 0 {
+                            (0.176, 0.831, 0.749)
+                        } else {
+                            (0.506, 0.549, 0.973)
+                        };
+
+                        if !track.peaks.is_empty() && track_w >= 8.0 {
+                            let n = track.peaks.len();
+                            let step = track_w / n as f64;
+                            let bar_w = (step * 0.62).clamp(1.0, 2.6);
+                            let max_amp = AUDIO_LANE_HEIGHT * 0.42;
+
+                            // Seçim içi ve susturulmamış çubuklar
+                            cr.set_source_rgba(active_rgb.0, active_rgb.1, active_rgb.2, 0.74);
+                            for (idx, &peak) in track.peaks.iter().enumerate() {
+                                let bx = track_x + (idx as f64 + 0.5) * step - bar_w / 2.0;
+                                if bx >= x_start && bx <= x_end {
+                                    let bh = (f64::from(peak.clamp(0.0, 1.0)) * max_amp).max(0.9);
+                                    cr.rectangle(bx, lcy - bh, bar_w, bh * 2.0);
+                                }
+                            }
+                            let _ = cr.fill();
+
+                            // Seçim dışı çubuklar
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+                            for (idx, &peak) in track.peaks.iter().enumerate() {
+                                let bx = track_x + (idx as f64 + 0.5) * step - bar_w / 2.0;
+                                if bx < x_start || bx > x_end {
+                                    let bh = (f64::from(peak.clamp(0.0, 1.0)) * max_amp).max(0.9);
+                                    cr.rectangle(bx, lcy - bh, bar_w, bh * 2.0);
+                                }
+                            }
+                            let _ = cr.fill();
+                        }
+
+                        // Seçim dışı karartma
+                        cr.set_source_rgba(0.05, 0.06, 0.08, 0.52);
+                        if x_start > track_x {
+                            cr.rectangle(track_x, ly, x_start - track_x, AUDIO_LANE_HEIGHT);
+                            let _ = cr.fill();
+                        }
+                        if x_end < track_x + track_w {
+                            cr.rectangle(
+                                x_end,
+                                ly,
+                                track_x + track_w - x_end,
+                                AUDIO_LANE_HEIGHT,
+                            );
+                            let _ = cr.fill();
+                        }
+
+                        // Kesit aralıkları ses kanallarında da soluk kırmızı olarak görünür
+                        for cut in &st.cut_ranges {
+                            let cx0 = st.time_to_x(cut.start_secs, w);
+                            let cx1 = st.time_to_x(cut.end_secs, w);
+                            draw_hatched_band(
+                                cr,
+                                cx0,
+                                ly,
+                                (cx1 - cx0).max(2.0),
+                                AUDIO_LANE_HEIGHT,
+                                HatchBandStyle {
+                                    fill_rgba: (0.878, 0.310, 0.310, 0.24),
+                                    hatch_rgba: (0.878, 0.310, 0.310, 0.42),
+                                    border_rgba: (0.950, 0.380, 0.380, 0.68),
+                                    spacing: 7.0,
+                                },
+                            );
+                        }
+
+                        // Bu kanala ait bölgesel susturma aralıkları
+                        for m in &st.mute_ranges {
+                            if m.stream_index != track.stream_index {
+                                continue;
+                            }
+                            let mx0 = st.time_to_x(m.start_secs, w);
+                            let mx1 = st.time_to_x(m.end_secs, w);
+                            draw_hatched_band(
+                                cr,
+                                mx0,
+                                ly,
+                                (mx1 - mx0).max(2.0),
+                                AUDIO_LANE_HEIGHT,
+                                HatchBandStyle {
+                                    fill_rgba: (0.08, 0.07, 0.06, 0.58),
+                                    hatch_rgba: (0.961, 0.725, 0.259, 0.62),
+                                    border_rgba: (0.961, 0.725, 0.259, 0.90),
+                                    spacing: 6.0,
+                                },
+                            );
+                        }
+
+                        // Bekleyen mikrofon susturma başlangıç işareti
+                        if let Some((m_idx, m_start)) = st.pending_mute_start {
+                            if m_idx == track.stream_index {
+                                let mx = st.time_to_x(m_start, w);
+                                cr.set_source_rgba(0.961, 0.725, 0.259, 0.95);
+                                cr.set_line_width(1.6);
+                                cr.set_dash(&[3.0, 2.0], 0.0);
+                                cr.move_to(mx, ly);
+                                cr.line_to(mx, ly + AUDIO_LANE_HEIGHT);
+                                let _ = cr.stroke();
+                                cr.set_dash(&[], 0.0);
+                            }
+                        }
+
+                        // Sol kenarda küçük iz etiketi
+                        cr.select_font_face(
+                            "Sans",
+                            cairo::FontSlant::Normal,
+                            cairo::FontWeight::Bold,
+                        );
+                        cr.set_font_size(9.5);
+                        if let Ok(ext) = cr.text_extents(&track.label) {
+                            let pill_w = (ext.width() + 9.0).min(110.0);
+                            rounded_rect(cr, track_x + 4.0, ly + 3.0, pill_w, 15.0, 3.5);
+                            cr.set_source_rgba(0.05, 0.06, 0.08, 0.76);
+                            let _ = cr.fill();
+                            cr.set_source_rgba(active_rgb.0, active_rgb.1, active_rgb.2, 0.95);
+                            cr.move_to(track_x + 8.5, ly + 13.8);
+                            let _ = cr.show_text(&track.label);
+                        }
+
+                        let _ = cr.restore();
+
+                        // İnce kenar çizgisi
+                        rounded_rect(
+                            cr,
+                            track_x + 0.5,
+                            ly + 0.5,
+                            (track_w - 1.0).max(1.0),
+                            AUDIO_LANE_HEIGHT - 1.0,
+                            4.0,
+                        );
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.05);
+                        cr.set_line_width(1.0);
+                        let _ = cr.stroke();
+                    }
+                }
+
+                // Bekleyen kesit başlangıç çizgisi (kesikli kırmızı)
+                if let Some(pending_start) = st.pending_cut_start {
+                    let px = st.time_to_x(pending_start, w);
+                    cr.set_source_rgba(0.950, 0.350, 0.350, 0.95);
+                    cr.set_line_width(1.8);
+                    cr.set_dash(&[4.0, 3.0], 0.0);
+                    cr.move_to(px, track_y - 2.0);
+                    cr.line_to(px, total_stack_bottom + 2.0);
+                    let _ = cr.stroke();
+                    cr.set_dash(&[], 0.0);
+                    cr.arc(px, track_y - 2.0, 3.5, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
 
                 // Üst ve alt seçili kenar çizgileri (#1f9d8b / #2dd4bf)
                 cr.set_source_rgb(0.122, 0.616, 0.545);
                 cr.set_line_width(2.0);
                 cr.move_to(x_start, track_y + 1.0);
                 cr.line_to(x_end, track_y + 1.0);
-                cr.move_to(x_start, track_y + TRACK_HEIGHT - 1.0);
-                cr.line_to(x_end, track_y + TRACK_HEIGHT - 1.0);
+                cr.move_to(x_start, total_stack_bottom - 1.0);
+                cr.line_to(x_end, total_stack_bottom - 1.0);
                 let _ = cr.stroke();
 
-                // Başlangıç / bitiş tutamaçları
-                let handle_h = TRACK_HEIGHT + 4.0;
-                let handle_y = cy - handle_h / 2.0;
+                // Başlangıç / bitiş tutamaçları (tüm dikey yığını kapsar)
+                let handle_h = (total_stack_bottom - track_y) + 4.0;
+                let handle_y = track_y - 2.0;
+                let handle_cy = handle_y + handle_h / 2.0;
 
                 for (hx, is_start) in [(x_start, true), (x_end, false)] {
                     let active = matches!(
@@ -396,8 +858,8 @@ impl TrimTimeline {
                     // Tutamaç ortasında ince koyu tutuş çizgisi
                     cr.set_source_rgba(0.06, 0.08, 0.10, 0.55);
                     cr.set_line_width(1.2);
-                    cr.move_to(hx, cy - 5.0);
-                    cr.line_to(hx, cy + 5.0);
+                    cr.move_to(hx, handle_cy - 6.0);
+                    cr.line_to(hx, handle_cy + 6.0);
                     let _ = cr.stroke();
                 }
 
@@ -764,6 +1226,218 @@ impl TrimTimeline {
         self.area.queue_draw();
     }
 
+    pub fn set_track_waveforms(&self, tracks: Vec<TrackWaveform>) {
+        let next_h = {
+            let mut st = self.state.borrow_mut();
+            st.track_waveforms = tracks;
+            st.backdrop_cache = None;
+            st.desired_height()
+        };
+        self.area.set_height_request(next_h);
+        self.area.queue_draw();
+    }
+
+    pub fn cut_ranges(&self) -> Vec<CutRange> {
+        self.state.borrow().cut_ranges.clone()
+    }
+
+    pub fn pending_cut_start(&self) -> Option<f64> {
+        self.state.borrow().pending_cut_start
+    }
+
+    pub fn start_cut(&self, at_secs: f64) {
+        let mut st = self.state.borrow_mut();
+        let dur = st.duration.max(0.0);
+        let t = if at_secs.is_finite() {
+            at_secs.clamp(0.0, dur)
+        } else {
+            0.0
+        };
+        st.pending_cut_start = Some(t);
+        drop(st);
+        self.area.queue_draw();
+    }
+
+    pub fn finish_cut(&self, at_secs: f64) -> Option<CutRange> {
+        let added = {
+            let mut st = self.state.borrow_mut();
+            let start = st.pending_cut_start.take()?;
+            let dur = st.duration.max(0.0);
+            let end = if at_secs.is_finite() {
+                at_secs.clamp(0.0, dur)
+            } else {
+                start
+            };
+            let (raw_s, raw_e) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            if raw_e - raw_s < MIN_CUT_SPAN_SECS {
+                return None;
+            }
+            let prev = st.cut_ranges.clone();
+            if st.cut_undo.len() >= MAX_TRIM_UNDO_STEPS {
+                st.cut_undo.remove(0);
+            }
+            st.cut_undo.push(prev);
+            let candidate = CutRange {
+                start_secs: raw_s,
+                end_secs: raw_e,
+            };
+            st.cut_ranges.push(candidate);
+            st.cut_ranges = normalize_and_merge_cuts(&st.cut_ranges, dur);
+            Some(candidate)
+        };
+        self.area.queue_draw();
+        added
+    }
+
+    #[allow(dead_code)]
+    pub fn cancel_pending_cut(&self) {
+        if self.state.borrow_mut().pending_cut_start.take().is_some() {
+            self.area.queue_draw();
+        }
+    }
+
+    pub fn remove_cut(&self, index: usize) -> bool {
+        let removed = {
+            let mut st = self.state.borrow_mut();
+            if index >= st.cut_ranges.len() {
+                false
+            } else {
+                let prev = st.cut_ranges.clone();
+                if st.cut_undo.len() >= MAX_TRIM_UNDO_STEPS {
+                    st.cut_undo.remove(0);
+                }
+                st.cut_undo.push(prev);
+                st.cut_ranges.remove(index);
+                true
+            }
+        };
+        if removed {
+            self.area.queue_draw();
+        }
+        removed
+    }
+
+    #[allow(dead_code)]
+    pub fn undo_cut(&self) -> bool {
+        let restored = {
+            let mut st = self.state.borrow_mut();
+            let Some(prev) = st.cut_undo.pop() else {
+                return false;
+            };
+            st.cut_ranges = prev;
+            true
+        };
+        if restored {
+            self.area.queue_draw();
+        }
+        restored
+    }
+
+    pub fn clear_cuts(&self) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let had = !st.cut_ranges.is_empty() || st.pending_cut_start.is_some();
+            if had && !st.cut_ranges.is_empty() {
+                let prev = st.cut_ranges.clone();
+                if st.cut_undo.len() >= MAX_TRIM_UNDO_STEPS {
+                    st.cut_undo.remove(0);
+                }
+                st.cut_undo.push(prev);
+            }
+            st.cut_ranges.clear();
+            st.pending_cut_start = None;
+            had
+        };
+        if changed {
+            self.area.queue_draw();
+        }
+    }
+
+    pub fn mute_ranges(&self) -> Vec<AudioMuteRange> {
+        self.state.borrow().mute_ranges.clone()
+    }
+
+    pub fn pending_mute_start(&self) -> Option<(usize, f64)> {
+        self.state.borrow().pending_mute_start
+    }
+
+    pub fn start_mute(&self, stream_index: usize, at_secs: f64) {
+        let mut st = self.state.borrow_mut();
+        let dur = st.duration.max(0.0);
+        let t = if at_secs.is_finite() {
+            at_secs.clamp(0.0, dur)
+        } else {
+            0.0
+        };
+        st.pending_mute_start = Some((stream_index, t));
+        drop(st);
+        self.area.queue_draw();
+    }
+
+    pub fn finish_mute(&self, at_secs: f64) -> Option<AudioMuteRange> {
+        let added = {
+            let mut st = self.state.borrow_mut();
+            let (stream_index, start) = st.pending_mute_start.take()?;
+            let dur = st.duration.max(0.0);
+            let end = if at_secs.is_finite() {
+                at_secs.clamp(0.0, dur)
+            } else {
+                start
+            };
+            let (raw_s, raw_e) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            if raw_e - raw_s < MIN_CUT_SPAN_SECS {
+                return None;
+            }
+            let candidate = AudioMuteRange {
+                stream_index,
+                start_secs: raw_s,
+                end_secs: raw_e,
+            };
+            st.mute_ranges.push(candidate);
+            st.mute_ranges = normalize_and_merge_mutes(&st.mute_ranges, dur);
+            Some(candidate)
+        };
+        self.area.queue_draw();
+        added
+    }
+
+    pub fn remove_mute(&self, index: usize) -> bool {
+        let removed = {
+            let mut st = self.state.borrow_mut();
+            if index >= st.mute_ranges.len() {
+                false
+            } else {
+                st.mute_ranges.remove(index);
+                true
+            }
+        };
+        if removed {
+            self.area.queue_draw();
+        }
+        removed
+    }
+
+    pub fn clear_mutes(&self) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let had = !st.mute_ranges.is_empty() || st.pending_mute_start.is_some();
+            st.mute_ranges.clear();
+            st.pending_mute_start = None;
+            had
+        };
+        if changed {
+            self.area.queue_draw();
+        }
+    }
+
     pub fn set_filmstrip_paths(&self, paths: &[PathBuf]) {
         let limit = paths.len().min(MAX_FILMSTRIP_FRAMES);
         let mut surfaces = Vec::with_capacity(limit);
@@ -785,6 +1459,8 @@ impl TrimTimeline {
         let mut st = self.state.borrow_mut();
         st.waveform.clear();
         st.waveform.shrink_to_fit();
+        st.track_waveforms.clear();
+        st.track_waveforms.shrink_to_fit();
         st.filmstrip.clear();
         st.filmstrip.shrink_to_fit();
         st.backdrop_cache = None;
@@ -819,7 +1495,13 @@ mod tests {
             hover: HoverTarget::None,
             undo: TrimUndoStack::new(),
             pending_drag_snapshot: None,
+            cut_ranges: Vec::new(),
+            cut_undo: Vec::new(),
+            pending_cut_start: None,
+            mute_ranges: Vec::new(),
+            pending_mute_start: None,
             waveform: Vec::new(),
+            track_waveforms: Vec::new(),
             filmstrip: Vec::new(),
             backdrop_cache: None,
         }
@@ -903,5 +1585,80 @@ mod tests {
         assert!(is_range_trimmed(0.5, 60.0, 60.0));
         assert!(is_range_trimmed(0.0, 59.0, 60.0));
         assert!(!is_range_trimmed(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn normalize_and_merge_cuts_and_mutes() {
+        let cuts = vec![
+            CutRange {
+                start_secs: 15.0,
+                end_secs: 10.0,
+            },
+            CutRange {
+                start_secs: 14.99,
+                end_secs: 20.0,
+            },
+            CutRange {
+                start_secs: 25.0,
+                end_secs: 25.05, // too short
+            },
+            CutRange {
+                start_secs: f64::NAN,
+                end_secs: 5.0,
+            },
+            CutRange {
+                start_secs: 55.0,
+                end_secs: 99.0, // clamped to duration
+            },
+        ];
+        let merged = normalize_and_merge_cuts(&cuts, 60.0);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].start_secs - 10.0).abs() < 1e-6);
+        assert!((merged[0].end_secs - 20.0).abs() < 1e-6);
+        assert!((merged[1].start_secs - 55.0).abs() < 1e-6);
+        assert!((merged[1].end_secs - 60.0).abs() < 1e-6);
+
+        let mutes = vec![
+            AudioMuteRange {
+                stream_index: 1,
+                start_secs: 2.0,
+                end_secs: 6.0,
+            },
+            AudioMuteRange {
+                stream_index: 1,
+                start_secs: 5.5,
+                end_secs: 9.0,
+            },
+            AudioMuteRange {
+                stream_index: 0,
+                start_secs: 3.0,
+                end_secs: 7.0,
+            },
+        ];
+        let merged_mutes = normalize_and_merge_mutes(&mutes, 30.0);
+        assert_eq!(merged_mutes.len(), 2);
+        assert_eq!(merged_mutes[0].stream_index, 0);
+        assert_eq!(merged_mutes[1].stream_index, 1);
+        assert!((merged_mutes[1].start_secs - 2.0).abs() < 1e-6);
+        assert!((merged_mutes[1].end_secs - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cut_skip_target_jumps_over_cut_or_pauses_at_trim_end() {
+        let cuts = vec![
+            CutRange {
+                start_secs: 5.0,
+                end_secs: 10.0,
+            },
+            CutRange {
+                start_secs: 18.0,
+                end_secs: 25.0,
+            },
+        ];
+        assert_eq!(cut_skip_target(4.5, false, 20.0, &cuts), None);
+        assert_eq!(cut_skip_target(6.0, true, 20.0, &cuts), None);
+        assert_eq!(cut_skip_target(5.0, false, 20.0, &cuts), Some((10.0, false)));
+        assert_eq!(cut_skip_target(9.99, false, 20.0, &cuts), None);
+        assert_eq!(cut_skip_target(18.5, false, 20.0, &cuts), Some((20.0, true)));
     }
 }

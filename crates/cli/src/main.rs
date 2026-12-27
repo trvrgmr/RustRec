@@ -26,6 +26,16 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RecordAction {
+    /// Uzun (tam oturum) kaydını başlat
+    Start,
+    /// Uzun (tam oturum) kaydını bitir ve kaydet
+    Stop,
+    /// Uzun (tam oturum) kaydını başlat/bitir
+    Toggle,
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Arka plan daemon servisini başlat
     Daemon {
@@ -39,6 +49,11 @@ enum Commands {
     Stop,
     /// Anlık klip kaydını aç/kapat
     Toggle,
+    /// Uzun (tam oturum) manuel kaydını yönet
+    Record {
+        #[command(subcommand)]
+        action: RecordAction,
+    },
     /// Mikrofonu sessize al / aç
     MuteMic,
     /// Anlık klip kaydet (son X saniye veya tüm süre)
@@ -158,6 +173,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             handle_response(resp, false)
         }
+        Commands::Record { action } => {
+            init_tracing(false);
+            let resp = match action {
+                RecordAction::Start => {
+                    client::start_manual_record(&socket, Duration::from_secs(15))
+                }
+                RecordAction::Stop => client::stop_manual_record(&socket, Duration::from_secs(30)),
+                RecordAction::Toggle => {
+                    client::toggle_manual_record(&socket, Duration::from_secs(30))
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            handle_response(resp, false)
+        }
         Commands::MuteMic => {
             init_tracing(false);
             let resp =
@@ -239,18 +268,30 @@ fn handle_response(resp: IpcResponse, json: bool) -> Result<(), String> {
                 replay_seconds,
                 clips_dir,
                 mic_muted,
+                manual_recording,
+                manual_started_at: _,
             } => {
                 let mic_note = if mic_muted { ", mikrofon: sessiz" } else { "" };
+                let manual_note = if manual_recording {
+                    ", uzun kayıt: aktif"
+                } else {
+                    ""
+                };
                 match state {
                     RecorderState::Recording { pid, .. } => {
                         println!(
-                            "Durum: Kayıt aktif (pid: {pid}, süre: {replay_seconds} sn{mic_note}, klasör: {})",
+                            "Durum: Kayıt aktif (pid: {pid}, süre: {replay_seconds} sn{mic_note}{manual_note}, klasör: {})",
                             clips_dir.display()
                         );
                     }
-                    RecorderState::Starting => println!("Durum: Başlatılıyor{mic_note}"),
+                    RecorderState::Starting => {
+                        println!("Durum: Başlatılıyor{mic_note}{manual_note}");
+                    }
                     RecorderState::Stopped => {
-                        println!("Durum: Durduruldu{mic_note} (klasör: {})", clips_dir.display());
+                        println!(
+                            "Durum: Durduruldu{mic_note}{manual_note} (klasör: {})",
+                            clips_dir.display()
+                        );
                     }
                     RecorderState::Error { message } => println!("Durum: Hata — {message}"),
                 }
@@ -293,6 +334,9 @@ mod tests {
         assert!(Cli::try_parse_from(["rustrec", "start"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "stop"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "toggle"]).is_ok());
+        assert!(Cli::try_parse_from(["rustrec", "record", "start"]).is_ok());
+        assert!(Cli::try_parse_from(["rustrec", "record", "stop"]).is_ok());
+        assert!(Cli::try_parse_from(["rustrec", "record", "toggle"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "mute-mic"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "save", "--seconds", "30"]).is_ok());
         assert!(Cli::try_parse_from(["rustrec", "status", "--json"]).is_ok());

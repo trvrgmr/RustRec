@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{ClipMetadata, RecorderState};
@@ -28,6 +29,9 @@ pub enum IpcRequest {
     StartReplay,
     StopReplay,
     ToggleReplay,
+    StartManualRecord,
+    StopManualRecord,
+    ToggleManualRecord,
     SaveClip { seconds: Option<u32> },
     ToggleMicMute,
     PostSaveHook { raw_path: PathBuf, save_type: String },
@@ -76,6 +80,10 @@ pub enum IpcData {
         clips_dir: PathBuf,
         #[serde(default)]
         mic_muted: bool,
+        #[serde(default)]
+        manual_recording: bool,
+        #[serde(default)]
+        manual_started_at: Option<DateTime<Utc>>,
     },
     MicMuteState {
         muted: bool,
@@ -100,6 +108,9 @@ mod tests {
             IpcRequest::StartReplay,
             IpcRequest::StopReplay,
             IpcRequest::ToggleReplay,
+            IpcRequest::StartManualRecord,
+            IpcRequest::StopManualRecord,
+            IpcRequest::ToggleManualRecord,
             IpcRequest::SaveClip { seconds: None },
             IpcRequest::SaveClip { seconds: Some(30) },
             IpcRequest::ToggleMicMute,
@@ -175,6 +186,21 @@ mod tests {
                     replay_seconds: 120,
                     clips_dir: PathBuf::from("/home/yunus/Videos"),
                     mic_muted: true,
+                    manual_recording: false,
+                    manual_started_at: None,
+                },
+            },
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    state: RecorderState::Recording {
+                        started_at: Utc::now(),
+                        pid: 4243,
+                    },
+                    replay_seconds: 120,
+                    clips_dir: PathBuf::from("/home/yunus/Videos"),
+                    mic_muted: false,
+                    manual_recording: true,
+                    manual_started_at: Some(Utc::now()),
                 },
             },
             IpcResponse::Ok {
@@ -214,6 +240,27 @@ mod tests {
                     replay_seconds: 120,
                     clips_dir: PathBuf::from("/home/yunus/Videos"),
                     mic_muted: false,
+                    manual_recording: false,
+                    manual_started_at: None,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_status_json_with_mic_muted_defaults_manual_fields() {
+        let legacy = r#"{"result":"ok","data":{"kind":"status","state":{"state":"stopped"},"replay_seconds":90,"clips_dir":"/home/yunus/Videos","mic_muted":true}}"#;
+        let parsed = IpcResponse::from_json_line(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            IpcResponse::Ok {
+                data: IpcData::Status {
+                    state: RecorderState::Stopped,
+                    replay_seconds: 90,
+                    clips_dir: PathBuf::from("/home/yunus/Videos"),
+                    mic_muted: true,
+                    manual_recording: false,
+                    manual_started_at: None,
                 },
             }
         );

@@ -19,20 +19,22 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use rustrec_core::{AppConfig, ClipMetadata};
 use rustrec_media::{
-    capture_frame_png, cleanup_stale_discord_exports, discord_temp_dir, export_audio_only,
-    export_for_discord, export_gif, extract_filmstrip_frames, extract_waveform_peaks,
-    filmstrip_cache_dir, prepare_one_off_discord_output, remove_one_off_discord_export,
-    rename_clip, suggest_export_path, suggest_trimmed_output_path, trim_video,
-    update_clip_metadata, waveform_cache_dir, AspectCrop, AudioChannelMix, AudioExportMode,
-    AudioOnlyExportRequest, AudioOnlyFormat, DiscordExportRequest, ExportContainer, ExportFps,
-    ExportQuality, ExportResolution, GifExportRequest, TrimMode, TrimRequest, VideoEditOptions,
-    DEFAULT_DISCORD_TEMP_MAX_AGE, DEFAULT_FILMSTRIP_FRAMES, DEFAULT_WAVEFORM_BUCKETS,
+    capture_frame_png, cleanup_stale_discord_exports, discord_temp_dir, effective_output_duration,
+    export_audio_only, export_for_discord, export_gif, extract_editable_track_waveforms,
+    extract_filmstrip_frames, extract_waveform_peaks, filmstrip_cache_dir,
+    prepare_one_off_discord_output, remove_one_off_discord_export, rename_clip,
+    suggest_export_path, suggest_trimmed_output_path, trim_video, update_clip_metadata,
+    waveform_cache_dir, AspectCrop, AudioChannelMix, AudioExportMode, AudioMuteRange,
+    AudioOnlyExportRequest, AudioOnlyFormat, CutRange, DiscordExportRequest, ExportContainer,
+    ExportFps, ExportQuality, ExportResolution, GifExportRequest, TrimMode, TrimRequest,
+    VideoEditOptions, DEFAULT_DISCORD_TEMP_MAX_AGE, DEFAULT_FILMSTRIP_FRAMES,
+    DEFAULT_WAVEFORM_BUCKETS,
 };
 
 use crate::filter::{clip_display_title, format_size};
 use crate::gallery::{open_with_mpv, reveal_in_file_manager};
 use crate::mpv_ffi::{should_pause_at_trim_end, MpvPlayer};
-use crate::timeline::TrimTimeline;
+use crate::timeline::{cut_skip_target, TrackWaveform, TrimTimeline};
 
 pub const EDITOR_CSS: &str = include_str!("editor.css");
 
@@ -101,7 +103,12 @@ fn dispatch_gl_update(token: u64) {
     }
 }
 
-fn deliver_timeline_media(token: u64, peaks: Vec<f32>, frames: Vec<PathBuf>) {
+fn deliver_timeline_media(
+    token: u64,
+    peaks: Vec<f32>,
+    track_waveforms: Vec<TrackWaveform>,
+    frames: Vec<PathBuf>,
+) {
     let entry = MEDIA_READY_TARGETS.with(|map| map.borrow_mut().remove(&token));
     let Some((area_weak, timeline)) = entry else {
         return;
@@ -115,8 +122,49 @@ fn deliver_timeline_media(token: u64, peaks: Vec<f32>, frames: Vec<PathBuf>) {
     if !peaks.is_empty() {
         timeline.set_waveform(peaks);
     }
+    if track_waveforms.len() >= 2 {
+        timeline.set_track_waveforms(track_waveforms);
+    }
     if !frames.is_empty() {
         timeline.set_filmstrip_paths(&frames);
+    }
+}
+
+fn audio_track_label(
+    clip: &ClipMetadata,
+    stream_idx: usize,
+    vec_idx: usize,
+    total_editable: usize,
+) -> String {
+    clip.audio_streams
+        .get(stream_idx)
+        .and_then(|s| s.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| match (total_editable, vec_idx) {
+            (2, 0) => "Oyun / Masaüstü".to_string(),
+            (2, 1) => "Mikrofon".to_string(),
+            (3, 0) => "Oyun / Masaüstü".to_string(),
+            (3, 1) => "Sohbet / Uygulama".to_string(),
+            (3, 2) => "Mikrofon".to_string(),
+            _ => format!("Kanal {}", vec_idx + 1),
+        })
+}
+
+fn detect_mic_stream_index(clip: &ClipMetadata, editable_indices: &[usize]) -> Option<usize> {
+    for &idx in editable_indices {
+        if let Some(title) = clip.audio_streams.get(idx).and_then(|s| s.title.as_deref()) {
+            let lower = title.to_lowercase();
+            if lower.contains("mikrofon") || lower.contains("mic") {
+                return Some(idx);
+            }
+        }
+    }
+    if editable_indices.len() >= 2 {
+        editable_indices.last().copied()
+    } else {
+        None
     }
 }
 
@@ -248,6 +296,7 @@ fn format_speed_label(speed: f64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_export_summary(
     start_secs: f64,
     end_secs: f64,
@@ -256,27 +305,47 @@ fn format_export_summary(
     fade_secs: f64,
     normalize_audio: bool,
     include_crop: bool,
+    cut_ranges: &[CutRange],
+    mute_count: usize,
 ) -> String {
-    let raw_dur = (end_secs - start_secs).max(0.0);
+    let edit_probe = VideoEditOptions {
+        speed,
+        cut_ranges: cut_ranges.to_vec(),
+        ..VideoEditOptions::default()
+    };
+    let raw_kept = effective_output_duration(
+        start_secs,
+        end_secs,
+        &VideoEditOptions {
+            cut_ranges: cut_ranges.to_vec(),
+            ..VideoEditOptions::default()
+        },
+    );
     let safe_speed = if speed.is_finite() {
         speed.clamp(0.5, 2.0)
     } else {
         1.0
     };
-    let out_dur = raw_dur / safe_speed;
+    let out_dur = effective_output_duration(start_secs, end_secs, &edit_probe);
     let mut parts = vec![if (safe_speed - 1.0).abs() > 0.01 {
         format!(
-            "Aralık: {} – {} ({raw_dur:.1} sn → {out_dur:.1} sn)",
+            "Aralık: {} – {} ({raw_kept:.1} sn → {out_dur:.1} sn)",
             format_editor_time(start_secs),
             format_editor_time(end_secs)
         )
     } else {
         format!(
-            "Aralık: {} – {} ({raw_dur:.1} sn)",
+            "Aralık: {} – {} ({raw_kept:.1} sn)",
             format_editor_time(start_secs),
             format_editor_time(end_secs)
         )
     }];
+    if !cut_ranges.is_empty() {
+        parts.push(format!("{} kesit", cut_ranges.len()));
+    }
+    if mute_count > 0 {
+        parts.push(format!("{mute_count} susturma"));
+    }
     if (safe_speed - 1.0).abs() > 0.01 {
         parts.push(format_speed_label(safe_speed));
     }
@@ -363,6 +432,7 @@ pub fn build_editor_view(
     let player_cell: Rc<RefCell<Option<MpvPlayer>>> = Rc::new(RefCell::new(MpvPlayer::new().ok()));
     let audio_count = clip.audio_streams.len();
     let editable_indices = rustrec_media::editable_audio_indices(&clip.audio_streams);
+    let mic_stream_index = detect_mic_stream_index(clip, &editable_indices);
     let clip_state: Rc<RefCell<ClipMetadata>> = Rc::new(RefCell::new(clip.clone()));
     let edit_state: Rc<RefCell<VideoEditOptions>> = Rc::new(RefCell::new(VideoEditOptions::default()));
     let mixer_state: Rc<RefCell<Vec<AudioChannelMix>>> = Rc::new(RefCell::new(
@@ -595,9 +665,16 @@ pub fn build_editor_view(
     time_readout_box.append(&total_time_lbl);
 
     let range_pill_lbl = gtk4::Label::builder()
-        .label(format_range_summary(0.0, clip.duration_secs))
+        .label(format_range_summary(0.0, clip.duration_secs, &[]))
         .valign(gtk4::Align::Center)
         .css_classes(["editor-range-pill"])
+        .build();
+
+    let cut_btn = gtk4::Button::builder()
+        .label("Kesit Başlat")
+        .tooltip_text("Orta bölümü çıkarmak için kesit başlat / bitir (B)")
+        .valign(gtk4::Align::Center)
+        .css_classes(["editor-cut-btn"])
         .build();
 
     let undo_btn = gtk4::Button::builder()
@@ -625,7 +702,12 @@ pub fn build_editor_view(
         let cur_time_lbl = cur_time_lbl.clone();
         let play_pause_btn = play_pause_btn.clone();
         Rc::new(move |s: f64, e: f64| {
-            range_lbl_update.set_label(&format_range_summary(s, e));
+            let cuts = timeline_cell
+                .borrow()
+                .as_ref()
+                .map(|tl| tl.cut_ranges())
+                .unwrap_or_default();
+            range_lbl_update.set_label(&format_range_summary(s, e, &cuts));
             if let Some(tl) = timeline_cell.borrow().as_ref() {
                 undo_btn.set_visible(tl.can_undo());
                 reset_btn.set_visible(tl.is_trimmed());
@@ -707,6 +789,16 @@ pub fn build_editor_view(
         let dur_bg = clip.duration_secs;
         let wf_cache = waveform_cache_dir(config);
         let fs_cache = filmstrip_cache_dir(config);
+        let editable_bg = editable_indices.clone();
+        let track_meta_bg: Vec<(usize, String, bool)> = editable_indices
+            .iter()
+            .enumerate()
+            .map(|(vec_idx, &stream_idx)| {
+                let label = audio_track_label(clip, stream_idx, vec_idx, editable_indices.len());
+                let is_mic = mic_stream_index == Some(stream_idx);
+                (stream_idx, label, is_mic)
+            })
+            .collect();
         let cancel_bg = Arc::clone(&bg_cancel);
         let closed_bg = Rc::clone(&closed_flag);
         glib::timeout_add_local_once(Duration::from_millis(200), move || {
@@ -723,6 +815,36 @@ pub fn build_editor_view(
                 if cancel_bg.load(Ordering::Relaxed) {
                     return;
                 }
+                let track_waveforms = if editable_bg.len() >= 2 {
+                    let raw_tracks = extract_editable_track_waveforms(
+                        &path_bg,
+                        &wf_cache,
+                        &id_bg,
+                        &editable_bg,
+                        DEFAULT_WAVEFORM_BUCKETS,
+                    );
+                    raw_tracks
+                        .into_iter()
+                        .map(|(s_idx, t_peaks)| {
+                            let (label, is_mic) = track_meta_bg
+                                .iter()
+                                .find(|(i, _, _)| *i == s_idx)
+                                .map(|(_, l, m)| (l.clone(), *m))
+                                .unwrap_or_else(|| (format!("Kanal {}", s_idx + 1), false));
+                            TrackWaveform {
+                                stream_index: s_idx,
+                                label,
+                                peaks: t_peaks,
+                                is_mic,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if cancel_bg.load(Ordering::Relaxed) {
+                    return;
+                }
                 let frames = extract_filmstrip_frames(
                     &path_bg,
                     &fs_cache,
@@ -735,7 +857,7 @@ pub fn build_editor_view(
                     return;
                 }
                 glib::idle_add_once(move || {
-                    deliver_timeline_media(media_token, peaks, frames);
+                    deliver_timeline_media(media_token, peaks, track_waveforms, frames);
                 });
             });
         });
@@ -934,6 +1056,7 @@ pub fn build_editor_view(
 
     controls_row.append(&set_in_btn);
     controls_row.append(&set_out_btn);
+    controls_row.append(&cut_btn);
     controls_row.append(&range_pill_lbl);
     controls_row.append(&undo_btn);
     controls_row.append(&reset_btn);
@@ -952,6 +1075,214 @@ pub fn build_editor_view(
     timeline_deck.append(&controls_row);
     timeline_deck.append(timeline.widget());
 
+    // Kesit & bölgesel mikrofon susturma rozet çubuğu (yalnızca aktif aralık varken görünür)
+    let chip_bar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .visible(false)
+        .css_classes(["editor-chip-bar"])
+        .build();
+    let chip_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(4)
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .build();
+    let chip_clear_btn = gtk4::Button::builder()
+        .label("Temizle")
+        .tooltip_text("Tüm kesitleri ve bölgesel susturmaları temizle")
+        .valign(gtk4::Align::Center)
+        .css_classes(["editor-subtle-btn"])
+        .build();
+    chip_bar.append(&chip_flow);
+    chip_bar.append(&chip_clear_btn);
+    timeline_deck.append(&chip_bar);
+
+    let mic_mute_range_btn: Option<gtk4::Button> = mic_stream_index.map(|_| {
+        gtk4::Button::builder()
+            .label("Mikrofon Sustur")
+            .tooltip_text("Seçili aralıkta mikrofon sesini sustur (Başlat / Bitir)")
+            .valign(gtk4::Align::Center)
+            .css_classes(["editor-cut-btn"])
+            .build()
+    });
+
+    type RefreshChipsSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let refresh_chips_cell: RefreshChipsSlot = Rc::new(RefCell::new(None));
+    let refresh_chips: Rc<dyn Fn()> = {
+        let timeline = timeline.clone();
+        let chip_bar = chip_bar.clone();
+        let chip_flow = chip_flow.clone();
+        let cut_btn = cut_btn.clone();
+        let mic_mute_range_btn = mic_mute_range_btn.clone();
+        let range_pill_lbl = range_pill_lbl.clone();
+        let refresh_chips_cell = Rc::clone(&refresh_chips_cell);
+        Rc::new(move || {
+            let cuts = timeline.cut_ranges();
+            let pending_cut = timeline.pending_cut_start();
+            let mutes = timeline.mute_ranges();
+            let pending_mute = timeline.pending_mute_start();
+            let (s, e) = timeline.range();
+
+            range_pill_lbl.set_label(&format_range_summary(s, e, &cuts));
+
+            if pending_cut.is_some() {
+                cut_btn.set_label("Kesit Bitir");
+                cut_btn.add_css_class("active");
+            } else {
+                cut_btn.set_label("Kesit Başlat");
+                cut_btn.remove_css_class("active");
+            }
+            if let Some(ref btn) = mic_mute_range_btn {
+                if pending_mute.is_some() {
+                    btn.set_label("Susturmayı Bitir");
+                    btn.add_css_class("active");
+                } else {
+                    btn.set_label("Mikrofon Sustur");
+                    btn.remove_css_class("active");
+                }
+            }
+
+            while let Some(child) = chip_flow.first_child() {
+                chip_flow.remove(&child);
+            }
+
+            if let Some(ps) = pending_cut {
+                let chip = gtk4::Label::builder()
+                    .label(format!("Kesit başlangıcı: {} (B ile bitir)", format_editor_time(ps)))
+                    .css_classes(["editor-cut-chip"])
+                    .build();
+                chip_flow.insert(&chip, -1);
+            }
+
+            for (idx, cut) in cuts.iter().enumerate() {
+                let chip = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(4)
+                    .css_classes(["editor-cut-chip"])
+                    .build();
+                chip.append(&gtk4::Label::new(Some(&format!(
+                    "Kesit {}–{}",
+                    format_editor_time(cut.start_secs),
+                    format_editor_time(cut.end_secs)
+                ))));
+                let rm = gtk4::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .tooltip_text("Kesiti kaldır")
+                    .css_classes(["editor-chip-remove"])
+                    .build();
+                let tl_rm = timeline.clone();
+                let rc_cell = Rc::clone(&refresh_chips_cell);
+                rm.connect_clicked(move |_| {
+                    if tl_rm.remove_cut(idx) {
+                        if let Some(cb) = rc_cell.borrow().as_ref() {
+                            cb();
+                        }
+                    }
+                });
+                chip.append(&rm);
+                chip_flow.insert(&chip, -1);
+            }
+
+            if let Some((_, ps)) = pending_mute {
+                let chip = gtk4::Label::builder()
+                    .label(format!("Mikrofon susturma: {} (bitir)", format_editor_time(ps)))
+                    .css_classes(["editor-mute-chip"])
+                    .build();
+                chip_flow.insert(&chip, -1);
+            }
+
+            for (idx, mute) in mutes.iter().enumerate() {
+                let chip = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(4)
+                    .css_classes(["editor-mute-chip"])
+                    .build();
+                chip.append(&gtk4::Label::new(Some(&format!(
+                    "Mikrofon Sessiz {}–{}",
+                    format_editor_time(mute.start_secs),
+                    format_editor_time(mute.end_secs)
+                ))));
+                let rm = gtk4::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .tooltip_text("Susturmayı kaldır")
+                    .css_classes(["editor-chip-remove"])
+                    .build();
+                let tl_rm = timeline.clone();
+                let rc_cell = Rc::clone(&refresh_chips_cell);
+                rm.connect_clicked(move |_| {
+                    if tl_rm.remove_mute(idx) {
+                        if let Some(cb) = rc_cell.borrow().as_ref() {
+                            cb();
+                        }
+                    }
+                });
+                chip.append(&rm);
+                chip_flow.insert(&chip, -1);
+            }
+
+            let has_any = !cuts.is_empty()
+                || pending_cut.is_some()
+                || !mutes.is_empty()
+                || pending_mute.is_some();
+            chip_bar.set_visible(has_any);
+        })
+    };
+    *refresh_chips_cell.borrow_mut() = Some(Rc::clone(&refresh_chips));
+
+    {
+        let player_cell = Rc::clone(&player_cell);
+        let timeline = timeline.clone();
+        let refresh_chips = Rc::clone(&refresh_chips);
+        let on_error = Rc::clone(&on_error);
+        cut_btn.connect_clicked(move |_| {
+            let pos = player_cell
+                .borrow()
+                .as_ref()
+                .map(|p| p.time_pos())
+                .unwrap_or(0.0);
+            if timeline.pending_cut_start().is_some() {
+                if timeline.finish_cut(pos).is_none() {
+                    on_error("Kesit aralığı çok kısa (en az 0.1 sn)".to_string());
+                }
+            } else {
+                timeline.start_cut(pos);
+            }
+            refresh_chips();
+        });
+    }
+    if let (Some(btn), Some(mic_idx)) = (mic_mute_range_btn.clone(), mic_stream_index) {
+        let player_cell = Rc::clone(&player_cell);
+        let timeline = timeline.clone();
+        let refresh_chips = Rc::clone(&refresh_chips);
+        let on_error = Rc::clone(&on_error);
+        btn.connect_clicked(move |_| {
+            let pos = player_cell
+                .borrow()
+                .as_ref()
+                .map(|p| p.time_pos())
+                .unwrap_or(0.0);
+            if timeline.pending_mute_start().is_some() {
+                if timeline.finish_mute(pos).is_none() {
+                    on_error("Susturma aralığı çok kısa (en az 0.1 sn)".to_string());
+                }
+            } else {
+                timeline.start_mute(mic_idx, pos);
+            }
+            refresh_chips();
+        });
+    }
+    {
+        let timeline = timeline.clone();
+        let refresh_chips = Rc::clone(&refresh_chips);
+        chip_clear_btn.connect_clicked(move |_| {
+            timeline.clear_cuts();
+            timeline.clear_mutes();
+            refresh_chips();
+        });
+    }
+
     // Kanal bazlı yerel PipeWire ses mikseri (önizleme + dışa aktarmada aktif)
     if audio_count >= 1 {
         let mixer_strip = gtk4::Box::builder()
@@ -969,23 +1300,10 @@ pub fn build_editor_view(
         mixer_strip.append(&strip_icon);
 
         for (vec_idx, &stream_idx) in editable_indices.iter().enumerate() {
-            let Some(stream) = clip.audio_streams.get(stream_idx) else {
+            if clip.audio_streams.get(stream_idx).is_none() {
                 continue;
-            };
-            let track_label = stream
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| match (editable_indices.len(), vec_idx) {
-                    (2, 0) => "Oyun / Masaüstü".to_string(),
-                    (2, 1) => "Mikrofon".to_string(),
-                    (3, 0) => "Oyun / Masaüstü".to_string(),
-                    (3, 1) => "Sohbet / Uygulama".to_string(),
-                    (3, 2) => "Mikrofon".to_string(),
-                    _ => format!("Kanal {}", vec_idx + 1),
-                });
+            }
+            let track_label = audio_track_label(clip, stream_idx, vec_idx, editable_indices.len());
 
             let ch_box = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Horizontal)
@@ -1058,11 +1376,15 @@ pub fn build_editor_view(
             mixer_strip.append(&ch_box);
         }
 
+        if let Some(ref btn) = mic_mute_range_btn {
+            mixer_strip.append(btn);
+        }
+
         timeline_deck.append(&mixer_strip);
     }
 
     let kbd_hint = gtk4::Label::builder()
-        .label("Space: Oynat  ·  ←/→: ±1 sn (Shift: kare)  ·  I/O: Kırp  ·  Ctrl+Z: Geri Al  ·  M: Sessiz  ·  F: Tam Ekran  ·  Esc: Çık")
+        .label("Space: Oynat  ·  ←/→: ±1 sn (Shift: kare)  ·  I/O: Kırp  ·  B: Kesit  ·  Ctrl+Z: Geri Al  ·  M: Sessiz  ·  F: Tam Ekran  ·  Esc: Çık")
         .halign(gtk4::Align::Start)
         .css_classes(["editor-kbd-hint"])
         .build();
@@ -2100,6 +2422,9 @@ pub fn build_editor_view(
         let mixer_state = Rc::clone(&mixer_state);
         fast_trim_btn.connect_clicked(move |_| {
             let (start_secs, end_secs) = timeline.range();
+            let cut_ranges = timeline.cut_ranges();
+            let mute_ranges = timeline.mute_ranges();
+            let has_edits = !cut_ranges.is_empty() || !mute_ranges.is_empty();
             let input_path = clip_state.borrow().file_path.clone();
             let output_path = suggest_trimmed_output_path(&input_path);
             let req = TrimRequest {
@@ -2107,11 +2432,19 @@ pub fn build_editor_view(
                 output_path,
                 start_secs,
                 end_secs,
-                mode: TrimMode::FastCopy,
+                mode: if has_edits {
+                    TrimMode::AccurateReencode
+                } else {
+                    TrimMode::FastCopy
+                },
                 audio_mode: AudioExportMode::KeepSeparateTracks,
                 audio_stream_count: audio_count,
                 audio_mixes: mixer_state.borrow().clone(),
-                edit: VideoEditOptions::default(),
+                edit: VideoEditOptions {
+                    cut_ranges,
+                    mute_ranges,
+                    ..VideoEditOptions::default()
+                },
             };
             launch_export(
                 "Hızlı Kırp…".to_string(),
@@ -2154,6 +2487,8 @@ pub fn build_editor_view(
                 .root()
                 .and_then(|r| r.downcast::<gtk4::Window>().ok());
             let (start_secs, end_secs) = timeline.range();
+            let cut_ranges: Vec<CutRange> = timeline.cut_ranges();
+            let mute_ranges: Vec<AudioMuteRange> = timeline.mute_ranges();
             let base_edit = edit_state.borrow().clone();
             let input_path = clip_state.borrow().file_path.clone();
             let mixes = mixer_state.borrow().clone();
@@ -2394,6 +2729,8 @@ pub fn build_editor_view(
                 let audio_fmt_row = audio_fmt_row.clone();
                 let audio_norm_row = audio_norm_row.clone();
                 let summary_lbl = summary_lbl.clone();
+                let cuts_for_summary = cut_ranges.clone();
+                let mute_count_for_summary = mute_ranges.len();
                 Rc::new(move || {
                     let p = preset_state.get();
                     let is_video = matches!(
@@ -2423,6 +2760,8 @@ pub fn build_editor_view(
                         fade_in_val.max(fade_out_val),
                         normalize_state.get(),
                         !is_audio,
+                        &cuts_for_summary,
+                        if is_gif { 0 } else { mute_count_for_summary },
                     ));
                 })
             };
@@ -2596,6 +2935,8 @@ pub fn build_editor_view(
                 let gif_fps_state = Rc::clone(&gif_fps_state);
                 let audio_fmt_state = Rc::clone(&audio_fmt_state);
                 let normalize_state = Rc::clone(&normalize_state);
+                let cuts_for_job = cut_ranges.clone();
+                let mutes_for_job = mute_ranges.clone();
                 Rc::new(move |output_path: PathBuf, kind: ExportKind, label: String| {
                     let status = format!("{label}…");
                     match preset_state.get() {
@@ -2609,6 +2950,7 @@ pub fn build_editor_view(
                                 fps: gif_fps_state.get(),
                                 speed: speed_val,
                                 aspect_crop: crop_state.get(),
+                                cut_ranges: cuts_for_job.clone(),
                             };
                             launch_export(
                                 status,
@@ -2642,6 +2984,8 @@ pub fn build_editor_view(
                                 fade_in_secs: fade_in_val,
                                 fade_out_secs: fade_out_val,
                                 normalize_audio: normalize_state.get(),
+                                cut_ranges: cuts_for_job.clone(),
+                                mute_ranges: mutes_for_job.clone(),
                             };
                             launch_export(
                                 status,
@@ -2675,6 +3019,8 @@ pub fn build_editor_view(
                                 resolution: res_state.get(),
                                 fps: fps_state.get(),
                                 quality: quality_state.get(),
+                                cut_ranges: cuts_for_job.clone(),
+                                mute_ranges: mutes_for_job.clone(),
                             };
                             let req = TrimRequest {
                                 input_path: input_path.clone(),
@@ -2787,6 +3133,8 @@ pub fn build_editor_view(
             discord_card.set_visible(false);
 
             let (s, e) = timeline.range();
+            let cuts_for_job = timeline.cut_ranges();
+            let mutes_for_job = timeline.mute_ranges();
             let input_for_job = clip_state.borrow().file_path.clone();
             let mixes_for_job = mixer_state.borrow().clone();
             let cfg_for_job = cfg_for_discord.clone();
@@ -2802,6 +3150,8 @@ pub fn build_editor_view(
                         target_mb,
                         audio_kbps,
                         audio_mixes: mixes_for_job,
+                        cut_ranges: cuts_for_job,
+                        mute_ranges: mutes_for_job,
                     };
                     match export_for_discord(&req, &cancel, |p| {
                         let _ = tx.send(ExportMsg::Progress(p));
@@ -2861,7 +3211,16 @@ pub fn build_editor_view(
                 let raw_pos = player.time_pos();
                 let raw_paused = player.is_paused();
                 let (_trim_s, trim_e) = timeline.range();
-                let pos = if should_pause_at_trim_end(raw_pos, raw_paused, trim_e) {
+                let cuts = timeline.cut_ranges();
+                let pos = if let Some((target, pause_now)) =
+                    cut_skip_target(raw_pos, raw_paused, trim_e, &cuts)
+                {
+                    if pause_now {
+                        player.set_pause(true);
+                    }
+                    player.seek_absolute(target);
+                    target
+                } else if should_pause_at_trim_end(raw_pos, raw_paused, trim_e) {
                     player.set_pause(true);
                     player.seek_absolute(trim_e);
                     trim_e
@@ -3039,6 +3398,7 @@ pub fn build_editor_view(
         let mute_btn = mute_btn.clone();
         let set_in_btn = set_in_btn.clone();
         let set_out_btn = set_out_btn.clone();
+        let cut_btn = cut_btn.clone();
         let is_fullscreen = Rc::clone(&is_fullscreen);
         let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
         let trigger_close = Rc::clone(&trigger_close);
@@ -3134,6 +3494,10 @@ pub fn build_editor_view(
                 }
                 gdk::Key::o | gdk::Key::O => {
                     set_out_btn.emit_clicked();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::b | gdk::Key::B => {
+                    cut_btn.emit_clicked();
                     glib::Propagation::Stop
                 }
                 gdk::Key::m | gdk::Key::M => {
@@ -3286,14 +3650,32 @@ pub fn format_editor_time(secs: f64) -> String {
     }
 }
 
-fn format_range_summary(start: f64, end: f64) -> String {
-    let dur = (end - start).max(0.0);
-    format!(
-        "{} – {} · {:.1} sn",
-        format_editor_time(start),
-        format_editor_time(end),
-        dur
-    )
+fn format_range_summary(start: f64, end: f64, cut_ranges: &[CutRange]) -> String {
+    let raw_dur = (end - start).max(0.0);
+    if cut_ranges.is_empty() {
+        format!(
+            "{} – {} · {:.1} sn",
+            format_editor_time(start),
+            format_editor_time(end),
+            raw_dur
+        )
+    } else {
+        let kept = effective_output_duration(
+            start,
+            end,
+            &VideoEditOptions {
+                cut_ranges: cut_ranges.to_vec(),
+                ..VideoEditOptions::default()
+            },
+        );
+        format!(
+            "{} – {} · Çıktı {:.1} sn ({} kesit)",
+            format_editor_time(start),
+            format_editor_time(end),
+            kept,
+            cut_ranges.len()
+        )
+    }
 }
 
 fn format_duration_human(secs: f64) -> String {
@@ -3540,8 +3922,27 @@ mod tests {
         assert_eq!(speed_index_for_value(1.5), 3);
         assert_eq!(speed_index_for_value(2.0), 4);
 
-        let plain = format_export_summary(12.0, 28.0, 1.0, AspectCrop::Original, 0.0, false, true);
+        let plain =
+            format_export_summary(12.0, 28.0, 1.0, AspectCrop::Original, 0.0, false, true, &[], 0);
         assert_eq!(plain, "Aralık: 0:12 – 0:28 (16.0 sn)");
+
+        let with_cuts = format_export_summary(
+            0.0,
+            20.0,
+            1.0,
+            AspectCrop::Original,
+            0.0,
+            false,
+            true,
+            &[CutRange {
+                start_secs: 5.0,
+                end_secs: 10.0,
+            }],
+            1,
+        );
+        assert!(with_cuts.contains("15.0 sn"));
+        assert!(with_cuts.contains("1 kesit"));
+        assert!(with_cuts.contains("1 susturma"));
 
         let rich = format_export_summary(
             12.0,
@@ -3551,6 +3952,8 @@ mod tests {
             0.5,
             true,
             true,
+            &[],
+            0,
         );
         assert!(rich.contains("16.0 sn → 8.0 sn"));
         assert!(rich.contains("2×"));
@@ -3559,9 +3962,56 @@ mod tests {
         assert!(rich.contains("Ses Dengele"));
 
         let audio_only =
-            format_export_summary(0.0, 10.0, 1.0, AspectCrop::Portrait9x16, 1.0, true, false);
+            format_export_summary(0.0, 10.0, 1.0, AspectCrop::Portrait9x16, 1.0, true, false, &[], 0);
         assert!(!audio_only.contains("9:16"));
         assert!(audio_only.contains("Geçiş 1 sn"));
         assert!(audio_only.contains("Ses Dengele"));
+    }
+
+    #[test]
+    fn detect_mic_stream_index_prefers_mic_title_then_last_editable() {
+        let make_clip = |titles: &[&str]| ClipMetadata {
+            id: "c1".to_string(),
+            file_path: PathBuf::from("/tmp/test.mp4"),
+            thumbnail_path: None,
+            game: rustrec_core::GameInfo {
+                name: "Test".to_string(),
+                folder_name: "Test".to_string(),
+                steam_app_id: None,
+                window_class: None,
+                window_title: None,
+                pid: None,
+            },
+            created_at: Utc::now(),
+            duration_secs: 30.0,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            file_size_bytes: 1024,
+            video_codec: "h264".to_string(),
+            audio_streams: titles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| rustrec_core::AudioStreamInfo {
+                    index: i as u32,
+                    codec: "opus".to_string(),
+                    channels: 2,
+                    sample_rate: 48_000,
+                    title: Some((*t).to_string()),
+                })
+                .collect(),
+            favorite: false,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+
+        let c_named = make_clip(&["Mikrofon", "Oyun / Masaüstü"]);
+        assert_eq!(detect_mic_stream_index(&c_named, &[0, 1]), Some(0));
+
+        let c_fallback = make_clip(&["Track 1", "Track 2"]);
+        assert_eq!(detect_mic_stream_index(&c_fallback, &[0, 1]), Some(1));
+
+        let c_single = make_clip(&["Oyun / Masaüstü"]);
+        assert_eq!(detect_mic_stream_index(&c_single, &[0]), None);
     }
 }

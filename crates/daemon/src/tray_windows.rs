@@ -27,6 +27,7 @@ const MENU_SAVE_CLIP: usize = 1001;
 const MENU_TOGGLE_REPLAY: usize = 1002;
 const MENU_OPEN_GUI: usize = 1003;
 const MENU_QUIT: usize = 1004;
+const MENU_TOGGLE_MANUAL: usize = 1005;
 
 static TRAY_SERVICE: OnceLock<Mutex<Option<Arc<DaemonService>>>> = OnceLock::new();
 static TRAY_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
@@ -100,11 +101,16 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
 
 unsafe fn update_tray_icon(hwnd: HWND, svc: &DaemonService, add: bool) {
     let (state, _, _) = svc.status();
-    let (r, g, b, tip) = match state {
-        RecorderState::Recording { .. } => (224, 79, 79, "RustRec — Kayıt aktif"),
-        RecorderState::Starting => (245, 185, 66, "RustRec — Başlatılıyor"),
-        RecorderState::Error { .. } => (217, 72, 72, "RustRec — Hata"),
-        RecorderState::Stopped => (45, 212, 191, "RustRec — Hazır"),
+    let (manual_recording, _) = svc.manual_status();
+    let (r, g, b, tip) = if manual_recording {
+        (224, 79, 79, "RustRec — Uzun kayıt aktif")
+    } else {
+        match state {
+            RecorderState::Recording { .. } => (224, 79, 79, "RustRec — Kayıt aktif"),
+            RecorderState::Starting => (245, 185, 66, "RustRec — Başlatılıyor"),
+            RecorderState::Error { .. } => (217, 72, 72, "RustRec — Hata"),
+            RecorderState::Stopped => (45, 212, 191, "RustRec — Hazır"),
+        }
     };
 
     let hicon = create_dot_icon(r, g, b);
@@ -155,16 +161,23 @@ unsafe fn show_context_menu(hwnd: HWND, svc: &DaemonService) {
         return;
     }
     let (state, _, _) = svc.status();
+    let (manual_recording, _) = svc.manual_status();
     let toggle_label = if matches!(state, RecorderState::Recording { .. } | RecorderState::Starting)
     {
         "Kaydı Durdur"
     } else {
         "Kaydı Başlat"
     };
+    let manual_label = if manual_recording {
+        "Uzun Kaydı Bitir"
+    } else {
+        "Uzun Kaydı Başlat"
+    };
 
     for (id, label) in [
         (MENU_SAVE_CLIP, "Klip Kaydet"),
         (MENU_TOGGLE_REPLAY, toggle_label),
+        (MENU_TOGGLE_MANUAL, manual_label),
         (MENU_OPEN_GUI, "Arayüzü Aç"),
         (MENU_QUIT, "Çıkış"),
     ] {
@@ -210,6 +223,18 @@ unsafe fn show_context_menu(hwnd: HWND, svc: &DaemonService) {
                         crate::notify::send_notification(
                             "RustRec",
                             &format!("Kayıt durumu değiştirilemedi: {err}"),
+                            None,
+                        );
+                    }
+                });
+            }
+            MENU_TOGGLE_MANUAL => {
+                thread::spawn(move || {
+                    if let Err(err) = svc.toggle_manual_record() {
+                        tracing::error!(error = %err, "Tepsi menüsünden uzun kayıt durumu değiştirilemedi");
+                        crate::notify::send_notification(
+                            "RustRec",
+                            &format!("Uzun kayıt durumu değiştirilemedi: {err}"),
                             None,
                         );
                     }

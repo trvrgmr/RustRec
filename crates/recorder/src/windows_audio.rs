@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::discover::AudioDeviceInfo;
+use crate::mic_monitor::{apply_mic_dsp_s16le, MicDspSettings, MicGateState};
 
 pub const CAPTURE_SAMPLE_RATE: usize = 48_000;
 pub const CAPTURE_CHANNELS: usize = 2;
@@ -370,6 +371,16 @@ pub fn spawn_audio_pipe_for_target(
     target: WindowsAudioCaptureTarget,
     muted: Arc<AtomicBool>,
 ) -> Result<AudioCaptureHandle, String> {
+    spawn_audio_pipe_for_target_with_dsp(role, target, muted, None, None)
+}
+
+pub fn spawn_audio_pipe_for_target_with_dsp(
+    role: &'static str,
+    target: WindowsAudioCaptureTarget,
+    muted: Arc<AtomicBool>,
+    mic_dsp: Option<MicDspSettings>,
+    ptt_held: Option<Arc<AtomicBool>>,
+) -> Result<AudioCaptureHandle, String> {
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pipe_name = format!(
         r"\\.\pipe\rustrec-audio-{role}-{}-{seq}",
@@ -401,7 +412,14 @@ pub fn spawn_audio_pipe_for_target(
     let join = thread::Builder::new()
         .name(format!("wasapi-{role}"))
         .spawn(move || {
-            run_capture_thread(raw_handle as HANDLE, target, stop_clone, muted_clone);
+            run_capture_thread(
+                raw_handle as HANDLE,
+                target,
+                stop_clone,
+                muted_clone,
+                mic_dsp.unwrap_or_default(),
+                ptt_held,
+            );
         })
         .map_err(|e| {
             unsafe { CloseHandle(pipe_handle) };
@@ -519,18 +537,25 @@ fn open_process_loopback_capture(
     Ok((audio_client, capture_client))
 }
 
+struct DeviceMicControl<'a> {
+    muted: &'a AtomicBool,
+    dsp: MicDspSettings,
+    ptt_held: Option<&'a AtomicBool>,
+}
+
 fn run_device_loop(
     pipe: HANDLE,
     source: &str,
     is_input: bool,
     stop: &AtomicBool,
-    muted: &AtomicBool,
+    mic: DeviceMicControl<'_>,
     silence: &[u8],
 ) -> Result<(), String> {
     let (audio_client, capture_client) = open_device_capture(source, is_input)?;
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(BYTES_PER_SEC / 2);
     let mut chunk = Vec::with_capacity(32_768);
     let mut last_packet_at = Instant::now();
+    let mut gate = MicGateState::default();
 
     while !stop.load(Ordering::Acquire) {
         queue.clear();
@@ -539,11 +564,12 @@ fn run_device_loop(
         if got_audio && !queue.is_empty() {
             last_packet_at = Instant::now();
             chunk.clear();
-            if is_input && muted.load(Ordering::Acquire) {
-                // Canlı mikrofon susturma: süreci yeniden başlatmadan PCM verisini sıfırla.
-                chunk.resize(queue.len(), 0);
-            } else {
-                chunk.extend(queue.iter().copied());
+            chunk.extend(queue.iter().copied());
+            if is_input {
+                // Canlı mikrofon DSP: susturma, bas-konuş (PTT), kazanç (gain) ve gürültü kapısı.
+                let is_muted = mic.muted.load(Ordering::Acquire);
+                let is_ptt_held = mic.ptt_held.is_some_and(|p| p.load(Ordering::Acquire));
+                apply_mic_dsp_s16le(&mut chunk, &mic.dsp, &mut gate, is_muted, is_ptt_held);
             }
             if !write_all_pipe(pipe, &chunk) {
                 break;
@@ -838,6 +864,8 @@ fn run_capture_thread(
     target: WindowsAudioCaptureTarget,
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    mic_dsp: MicDspSettings,
+    ptt_held: Option<Arc<AtomicBool>>,
 ) {
     let connected = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
     if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
@@ -860,9 +888,18 @@ fn run_capture_thread(
         WindowsAudioCaptureTarget::Device { is_input: true, .. }
     );
     let capture_res = match target {
-        WindowsAudioCaptureTarget::Device { source, is_input } => {
-            run_device_loop(pipe, &source, is_input, &stop, &muted, &silence)
-        }
+        WindowsAudioCaptureTarget::Device { source, is_input } => run_device_loop(
+            pipe,
+            &source,
+            is_input,
+            &stop,
+            DeviceMicControl {
+                muted: &muted,
+                dsp: mic_dsp,
+                ptt_held: ptt_held.as_deref(),
+            },
+            &silence,
+        ),
         WindowsAudioCaptureTarget::DesktopExcludeApps {
             fallback_device,
             excluded_apps,

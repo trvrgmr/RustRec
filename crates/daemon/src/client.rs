@@ -91,3 +91,24 @@ pub fn send_request(
     let response = IpcResponse::from_json_line(&line)?;
     Ok(response)
 }
+
+pub fn start_manual_record(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<IpcResponse, DaemonError> {
+    send_request(socket_path, &IpcRequest::StartManualRecord, timeout)
+}
+
+pub fn stop_manual_record(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<IpcResponse, DaemonError> {
+    send_request(socket_path, &IpcRequest::StopManualRecord, timeout)
+}
+
+pub fn toggle_manual_record(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<IpcResponse, DaemonError> {
+    send_request(socket_path, &IpcRequest::ToggleManualRecord, timeout)
+}

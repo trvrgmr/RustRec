@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use rustrec_core::{AppConfig, RecorderState};
 
-use crate::args::{build_replay_args, LaunchOptions};
+use crate::args::{build_manual_record_args, build_replay_args, LaunchOptions};
 use crate::error::RecorderError;
 use crate::gsr_ipc;
 
@@ -312,6 +312,215 @@ impl Drop for ReplayRecorder {
     }
 }
 
+/// Linux `gpu-screen-recorder` ile tam oturum / uzun manuel kayıt yöneticisi.
+pub struct ManualRecorder {
+    binary: PathBuf,
+    child: Option<Child>,
+    started_at: Option<DateTime<Utc>>,
+    output_file: Option<PathBuf>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Default for ManualRecorder {
+    fn default() -> Self {
+        Self::new(DEFAULT_GSR_BIN)
+    }
+}
+
+impl ManualRecorder {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            child: None,
+            started_at: None,
+            output_file: None,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
+        }
+    }
+
+    fn stderr_summary(&self) -> String {
+        let logs = self
+            .stderr_tail
+            .lock()
+            .map(|buf| buf.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if logs.is_empty() {
+            "çıktı yok".to_string()
+        } else {
+            logs.join("\n")
+        }
+    }
+
+    fn poll_running_pid(&mut self) -> Option<u32> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => Some(child.id()),
+            Ok(Some(_)) | Err(_) => {
+                self.child = None;
+                self.started_at = None;
+                None
+            }
+        }
+    }
+
+    pub fn is_recording(&mut self) -> bool {
+        self.poll_running_pid().is_some()
+    }
+
+    pub fn started_at(&mut self) -> Option<DateTime<Utc>> {
+        if self.poll_running_pid().is_some() {
+            self.started_at
+        } else {
+            None
+        }
+    }
+
+    pub fn set_mic_muted(&self, _muted: bool) {}
+
+    pub fn set_ptt_active(&self, _active: bool) {}
+
+    pub fn start(
+        &mut self,
+        config: &AppConfig,
+        output_file: PathBuf,
+        portal_token_path: Option<PathBuf>,
+    ) -> Result<u32, RecorderError> {
+        if let Some(pid) = self.poll_running_pid() {
+            return Err(RecorderError::AlreadyRunning { pid });
+        }
+
+        let args = build_manual_record_args(config, &output_file, portal_token_path.as_deref())?;
+        if let Some(parent) = output_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(mut buf) = self.stderr_tail.lock() {
+            buf.clear();
+        }
+
+        tracing::info!(
+            binary = %self.binary.display(),
+            args = ?args,
+            output = %output_file.display(),
+            "gpu-screen-recorder manuel kayıt başlatılıyor"
+        );
+
+        let mut child = Command::new(&self.binary)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    RecorderError::BinaryNotFound(self.binary.to_string_lossy().into_owned())
+                } else {
+                    RecorderError::Io(e)
+                }
+            })?;
+
+        let stderr_thread = child.stderr.take().map(|stderr| {
+            let tail = Arc::clone(&self.stderr_tail);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    tracing::debug!(target: "gsr-manual", "{line}");
+                    if let Ok(mut buf) = tail.lock() {
+                        if buf.len() >= MAX_STDERR_LINES {
+                            buf.pop_front();
+                        }
+                        buf.push_back(line);
+                    }
+                }
+            })
+        });
+
+        let pid = child.id();
+        let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Some(handle) = stderr_thread {
+                        let _ = handle.join();
+                    }
+                    return Err(RecorderError::ProcessExitedEarly {
+                        code: status.code(),
+                        stderr: self.stderr_summary(),
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stderr_thread {
+                        let _ = handle.join();
+                    }
+                    return Err(RecorderError::Io(err));
+                }
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+
+        self.started_at = Some(Utc::now());
+        self.output_file = Some(output_file);
+        self.child = Some(child);
+        Ok(pid)
+    }
+
+    pub fn stop(&mut self, timeout: Duration) -> Result<Option<PathBuf>, RecorderError> {
+        let Some(pid) = self.poll_running_pid() else {
+            self.child = None;
+            self.started_at = None;
+            let saved = self.output_file.take().filter(|p| {
+                fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+            });
+            return Ok(saved);
+        };
+
+        // MP4/MKV moov atom başlığının temiz yazılması için önce SIGINT gönder.
+        let _ = send_signal(pid, libc::SIGINT, "SIGINT");
+        if !self.wait_for_exit(timeout) {
+            let _ = send_signal(pid, libc::SIGTERM, "SIGTERM");
+            if !self.wait_for_exit(SIGTERM_GRACE) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        self.child = None;
+        self.started_at = None;
+        let saved = self.output_file.take().filter(|p| {
+            fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        });
+        Ok(saved)
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return true,
+                    Ok(None) => {}
+                }
+            } else {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+impl Drop for ManualRecorder {
+    fn drop(&mut self) {
+        let _ = self.stop(Duration::from_secs(3));
+    }
+}
+
 fn send_signal(pid: u32, signal: libc::c_int, signal_name: &'static str) -> Result<(), RecorderError> {
     // SAFETY: `pid` geçerli bir alt süreç kimliği ve `signal` standart POSIX sinyal sabitidir.
     let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
@@ -450,5 +659,36 @@ mod tests {
             recorder.save_replay(None, Duration::from_secs(1)),
             Err(RecorderError::NotRunning)
         ));
+    }
+
+    #[test]
+    fn manual_recorder_start_sigint_stop_returns_output_file() {
+        let temp = TempDir::new().unwrap();
+        let output_file = temp.path().join("manual_dir").join("session.mp4");
+        let script = write_mock_script(
+            &temp,
+            "mock_manual_gsr.sh",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 trap 'echo mp4data > \"{}\"; exit 0' INT TERM\n\
+                 while true; do sleep 0.05; done\n",
+                output_file.display()
+            ),
+        );
+
+        let mut manual = ManualRecorder::new(script);
+        assert!(!manual.is_recording());
+        assert!(manual.started_at().is_none());
+
+        let cfg = AppConfig::default();
+        let pid = manual.start(&cfg, output_file.clone(), None).unwrap();
+        assert!(pid > 0);
+        assert!(manual.is_recording());
+        assert!(manual.started_at().is_some());
+
+        let saved = manual.stop(Duration::from_secs(3)).unwrap();
+        assert_eq!(saved.as_deref(), Some(output_file.as_path()));
+        assert!(!manual.is_recording());
+        assert!(manual.started_at().is_none());
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rustrec_core::{configure_background_command, resolve_bundled_binary};
-use rustrec_media::{build_mixed_audio_filter, AudioChannelMix};
+use rustrec_media::{AudioChannelMix, AudioMuteRange};
 
 const MIN_PREVIEW_W: u32 = 640;
 const MIN_PREVIEW_H: u32 = 360;
@@ -173,6 +174,7 @@ pub struct EmbeddedPlayer {
     live_volume_bits: Arc<AtomicU32>,
     live_muted: Arc<AtomicBool>,
     mixes: Vec<AudioChannelMix>,
+    mute_ranges: Vec<AudioMuteRange>,
     clock_anchor: Instant,
     clock_pos: f64,
     last_scrub_restart: Option<Instant>,
@@ -223,6 +225,7 @@ impl EmbeddedPlayer {
             live_volume_bits: Arc::new(AtomicU32::new(initial_vol.to_bits())),
             live_muted: Arc::new(AtomicBool::new(false)),
             mixes,
+            mute_ranges: Vec::new(),
             clock_anchor: Instant::now(),
             clock_pos: 0.0,
             last_scrub_restart: None,
@@ -382,6 +385,16 @@ impl EmbeddedPlayer {
 
     pub fn set_audio_mixer(&mut self, mixes: Vec<AudioChannelMix>) {
         self.mixes = mixes;
+        if !self.paused && !self.muted {
+            self.restart_stream(self.position, true, true);
+        }
+    }
+
+    pub fn set_mute_ranges(&mut self, mute_ranges: Vec<AudioMuteRange>) {
+        if self.mute_ranges == mute_ranges {
+            return;
+        }
+        self.mute_ranges = mute_ranges;
         if !self.paused && !self.muted {
             self.restart_stream(self.position, true, true);
         }
@@ -564,6 +577,8 @@ impl EmbeddedPlayer {
             let stop_a = Arc::clone(&stop);
             let first_a = Arc::clone(&first_frame_ready);
             let mixes = self.mixes.clone();
+            let mute_ranges = self.mute_ranges.clone();
+            let duration = self.duration;
             let count = self.audio_stream_count;
             let live_vol = Arc::clone(&self.live_volume_bits);
             let live_muted = Arc::clone(&self.live_muted);
@@ -574,11 +589,13 @@ impl EmbeddedPlayer {
                     run_audio_pipe(
                         &path_a,
                         start_secs,
+                        duration,
                         speed,
                         live_vol,
                         live_muted,
                         count,
                         &mixes,
+                        &mute_ranges,
                         stop_a,
                         first_a,
                         child_a,
@@ -780,16 +797,120 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn build_preview_audio_filter(
+    audio_count: usize,
+    mixes: &[AudioChannelMix],
+    mute_ranges: &[AudioMuteRange],
+    start_secs: f64,
+    duration: f64,
+    speed: f64,
+) -> Option<String> {
+    if audio_count == 0 {
+        return None;
+    }
+    let active: Vec<(usize, f64)> = if mixes.is_empty() {
+        (0..audio_count).map(|i| (i, 1.0)).collect()
+    } else {
+        let mut seen = HashSet::new();
+        mixes
+            .iter()
+            .filter(|m| {
+                m.stream_index < audio_count
+                    && !m.muted
+                    && m.volume.is_finite()
+                    && m.volume > 0.001
+                    && seen.insert(m.stream_index)
+            })
+            .map(|m| (m.stream_index, m.volume.clamp(0.0, 2.0)))
+            .collect()
+    };
+    if active.is_empty() {
+        return None;
+    }
+
+    let win_start = if start_secs.is_finite() {
+        start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let win_end = if duration.is_finite() && duration > win_start {
+        duration
+    } else {
+        f64::INFINITY
+    };
+
+    let format_stream = |idx: usize, vol: f64| -> String {
+        let mut ranges: Vec<(f64, f64)> = mute_ranges
+            .iter()
+            .filter(|m| m.stream_index == idx && m.start_secs.is_finite() && m.end_secs.is_finite())
+            .map(|m| (m.start_secs.clamp(win_start, win_end), m.end_secs.clamp(win_start, win_end)))
+            .filter(|&(s, e)| e - s > 0.001)
+            .collect();
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 + 1e-6 {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let mut filters: Vec<String> = merged
+            .into_iter()
+            .map(|(s, e)| {
+                let rs = (s - win_start).max(0.0);
+                let re = (e - win_start).max(0.0);
+                format!("volume=enable='between(t,{rs:.3},{re:.3})':volume=0")
+            })
+            .collect();
+        filters.push(format!("volume={vol:.2}"));
+        format!("[0:a:{idx}]{}", filters.join(","))
+    };
+
+    let base_filter = if active.len() == 1 {
+        let (idx, vol) = active[0];
+        format!("{}[aout]", format_stream(idx, vol))
+    } else {
+        let mut parts = Vec::with_capacity(active.len());
+        let mut labels = String::new();
+        for (pos, &(idx, vol)) in active.iter().enumerate() {
+            parts.push(format!("{}[a{pos}]", format_stream(idx, vol)));
+            labels.push_str(&format!("[a{pos}]"));
+        }
+        format!(
+            "{};{labels}amix=inputs={}:duration=longest:normalize=0[aout]",
+            parts.join(";"),
+            active.len()
+        )
+    };
+
+    if (speed - 1.0).abs() > 0.01 {
+        Some(format!(
+            "{base_filter};[aout]atempo={:.2}[final]",
+            speed.clamp(0.5, 2.0)
+        ))
+    } else {
+        Some(format!("{base_filter};[aout]anull[final]"))
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn run_audio_pipe(
     path: &Path,
     start_secs: f64,
+    duration: f64,
     speed: f64,
     live_volume_bits: Arc<AtomicU32>,
     live_muted: Arc<AtomicBool>,
     audio_count: usize,
     mixes: &[AudioChannelMix],
+    mute_ranges: &[AudioMuteRange],
     stop: Arc<AtomicBool>,
     first_frame_ready: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
@@ -803,16 +924,10 @@ fn run_audio_pipe(
         return;
     }
 
-    let Some(base_filter) = build_mixed_audio_filter(audio_count, mixes) else {
+    let Some(filter) =
+        build_preview_audio_filter(audio_count, mixes, mute_ranges, start_secs, duration, speed)
+    else {
         return;
-    };
-    let filter = if (speed - 1.0).abs() > 0.01 {
-        format!(
-            "{base_filter};[aout]atempo={:.2}[final]",
-            speed.clamp(0.5, 2.0)
-        )
-    } else {
-        format!("{base_filter};[aout]anull[final]")
     };
 
     let ffmpeg = resolve_bundled_binary("ffmpeg");
@@ -991,11 +1106,13 @@ fn run_audio_pipe(
 fn run_audio_pipe(
     _path: &Path,
     _start_secs: f64,
+    _duration: f64,
     _speed: f64,
     _live_volume_bits: Arc<AtomicU32>,
     _live_muted: Arc<AtomicBool>,
     _audio_count: usize,
     _mixes: &[AudioChannelMix],
+    _mute_ranges: &[AudioMuteRange],
     _stop: Arc<AtomicBool>,
     _first_frame_ready: Arc<AtomicBool>,
     _child_slot: Arc<Mutex<Option<Child>>>,
@@ -1032,5 +1149,40 @@ mod tests {
         assert_eq!(VideoDecodeBackend::D3d11va.label(), "GPU (D3D11)");
         assert_eq!(VideoDecodeBackend::Dxva2.label(), "GPU (DXVA2)");
         assert_eq!(VideoDecodeBackend::Cpu.label(), "CPU");
+    }
+
+    #[test]
+    fn preview_audio_filter_shifts_regional_mutes_by_start_secs() {
+        let mixes = vec![
+            AudioChannelMix {
+                stream_index: 0,
+                volume: 1.0,
+                muted: false,
+            },
+            AudioChannelMix {
+                stream_index: 1,
+                volume: 0.8,
+                muted: false,
+            },
+        ];
+        let mutes = vec![
+            AudioMuteRange {
+                stream_index: 1,
+                start_secs: 2.0,
+                end_secs: 4.0,
+            },
+            AudioMuteRange {
+                stream_index: 1,
+                start_secs: 10.0,
+                end_secs: 14.0,
+            },
+        ];
+        let f = build_preview_audio_filter(2, &mixes, &mutes, 3.0, 20.0, 1.0)
+            .unwrap_or_default();
+        assert!(f.contains("[0:a:0]volume=1.00[a0]"));
+        assert!(f.contains("volume=enable='between(t,0.000,1.000)':volume=0"));
+        assert!(f.contains("volume=enable='between(t,7.000,11.000)':volume=0"));
+        assert!(f.contains("volume=0.80[a1]"));
+        assert!(f.contains("amix=inputs=2:duration=longest:normalize=0[aout]"));
     }
 }
